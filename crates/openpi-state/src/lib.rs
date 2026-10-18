@@ -53,7 +53,10 @@ impl SessionStateManager {
     }
 
     pub fn list_checkpoints(&self, session_id: &str) -> Vec<Checkpoint> {
-        self.checkpoints.get(session_id).cloned().unwrap_or_default()
+        self.checkpoints
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn rollback_to(&mut self, session_id: &str, step_index: usize) -> Option<Checkpoint> {
@@ -99,8 +102,18 @@ mod tests {
     #[test]
     fn test_checkpoint_and_rollback() {
         let mut mgr = SessionStateManager::new();
-        mgr.save_checkpoint("s1", 1, "Initial file read", serde_json::json!({"file": "a.txt"}));
-        mgr.save_checkpoint("s1", 2, "Edited file", serde_json::json!({"file": "a.txt", "lines": 10}));
+        mgr.save_checkpoint(
+            "s1",
+            1,
+            "Initial file read",
+            serde_json::json!({"file": "a.txt"}),
+        );
+        mgr.save_checkpoint(
+            "s1",
+            2,
+            "Edited file",
+            serde_json::json!({"file": "a.txt", "lines": 10}),
+        );
         mgr.save_checkpoint("s1", 3, "Ran tests", serde_json::json!({"passed": false}));
 
         let list = mgr.list_checkpoints("s1");

@@ -10,7 +10,6 @@ pub enum SessionMode {
     Code,
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -42,11 +41,21 @@ pub struct HealthInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ClientRequest {
-    Health { id: String },
-    Shutdown { id: String },
-    ListSessions { id: String },
+    Health {
+        id: String,
+    },
+    Shutdown {
+        id: String,
+    },
+    ListSessions {
+        id: String,
+    },
     CreateSession {
         id: String,
         cwd: String,
@@ -59,12 +68,32 @@ pub enum ClientRequest {
         #[serde(default)]
         in_memory: Option<bool>,
     },
-    StopSession { id: String, session_id: String },
-    DeleteSession { id: String, session_id: String },
-    RenameSession { id: String, session_id: String, name: String },
-    UpdateSessionWorkspace { id: String, session_id: String, cwd: String },
-    Subscribe { id: String, session_id: String },
-    Unsubscribe { id: String, session_id: String },
+    StopSession {
+        id: String,
+        session_id: String,
+    },
+    DeleteSession {
+        id: String,
+        session_id: String,
+    },
+    RenameSession {
+        id: String,
+        session_id: String,
+        name: String,
+    },
+    UpdateSessionWorkspace {
+        id: String,
+        session_id: String,
+        cwd: String,
+    },
+    Subscribe {
+        id: String,
+        session_id: String,
+    },
+    Unsubscribe {
+        id: String,
+        session_id: String,
+    },
     Rpc {
         id: String,
         session_id: String,
@@ -105,16 +134,8 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ServerResponse {
-    Ok {
-        id: String,
-        ok: bool,
-        data: Value,
-    },
-    Err {
-        id: String,
-        ok: bool,
-        error: String,
-    },
+    Ok { id: String, ok: bool, data: Value },
+    Err { id: String, ok: bool, error: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,7 +190,12 @@ mod tests {
         let raw_rpc = r#"{"id":"req-2","type":"rpc","sessionId":"s1","command":{"type":"prompt","text":"hello"}}"#;
         let req_rpc: ClientRequest = serde_json::from_str(raw_rpc).unwrap();
         assert_eq!(req_rpc.id(), "req-2");
-        if let ClientRequest::Rpc { session_id, command, .. } = req_rpc {
+        if let ClientRequest::Rpc {
+            session_id,
+            command,
+            ..
+        } = req_rpc
+        {
             assert_eq!(session_id, "s1");
             assert_eq!(command["type"], "prompt");
         } else {
@@ -185,13 +211,18 @@ mod tests {
         assert!(line.contains(r#""id":"req-1""#));
         assert!(line.ends_with('\n'));
 
-        let event = ServerMessage::event("s1", serde_json::json!({"type": "token", "content": "hi"}));
+        let event =
+            ServerMessage::event("s1", serde_json::json!({"type": "token", "content": "hi"}));
         let event_line = event.to_json_line().unwrap();
         assert!(event_line.contains(r#""sessionId":"s1""#));
         assert!(event_line.contains(r#""type":"event""#));
 
         let parsed: Result<ServerMessage, _> = serde_json::from_str(line.trim());
         println!("PARSED_RESULT: {:?}", parsed);
-        assert!(parsed.is_ok(), "Failed to parse ServerMessage: {:?}", parsed.err());
+        assert!(
+            parsed.is_ok(),
+            "Failed to parse ServerMessage: {:?}",
+            parsed.err()
+        );
     }
 }

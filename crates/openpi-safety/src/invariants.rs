@@ -47,7 +47,10 @@ pub struct InvariantGuard;
 
 impl InvariantGuard {
     /// Invariant 1: 验证任务是否持有可终止路径
-    pub fn assert_cancellable(has_cancellation_token: bool, timeout_ms: u64) -> Result<(), InvariantViolation> {
+    pub fn assert_cancellable(
+        has_cancellation_token: bool,
+        timeout_ms: u64,
+    ) -> Result<(), InvariantViolation> {
         if !has_cancellation_token || timeout_ms == 0 {
             return Err(InvariantViolation::Invariant1NoCancellablePath(
                 "Missing cancellation token or non-zero timeout".into(),
@@ -76,17 +79,26 @@ impl InvariantGuard {
     }
 
     /// Invariant 3: 验证长期学习条目附带有效溯源链
-    pub fn assert_evidence_chain(id: &str, evidence: &[EvidenceRef]) -> Result<(), InvariantViolation> {
+    pub fn assert_evidence_chain(
+        id: &str,
+        evidence: &[EvidenceRef],
+    ) -> Result<(), InvariantViolation> {
         if evidence.is_empty() {
-            return Err(InvariantViolation::Invariant3MissingEvidenceChain(id.to_string()));
+            return Err(InvariantViolation::Invariant3MissingEvidenceChain(
+                id.to_string(),
+            ));
         }
         Ok(())
     }
 
     /// Invariant 4: 验证 User Model 更新具备版本和回滚能力
-    pub fn assert_rollback_capable(record: &UserPreferenceRecord) -> Result<(), InvariantViolation> {
+    pub fn assert_rollback_capable(
+        record: &UserPreferenceRecord,
+    ) -> Result<(), InvariantViolation> {
         if record.version == 0 || record.id.is_empty() {
-            return Err(InvariantViolation::Invariant4NotRollbackCapable(record.id.clone()));
+            return Err(InvariantViolation::Invariant4NotRollbackCapable(
+                record.id.clone(),
+            ));
         }
         Ok(())
     }
@@ -135,7 +147,10 @@ impl InvariantGuard {
     }
 
     /// Invariant 9: 验证自触发衍生事件深度 <= 1
-    pub fn assert_recursion_depth(current_depth: u32, max_depth: u32) -> Result<(), InvariantViolation> {
+    pub fn assert_recursion_depth(
+        current_depth: u32,
+        max_depth: u32,
+    ) -> Result<(), InvariantViolation> {
         if current_depth > max_depth {
             return Err(InvariantViolation::Invariant9RecursionDepthExceeded {
                 depth: current_depth,
@@ -215,7 +230,9 @@ mod tests {
     #[test]
     fn test_invariant_10_degrade_state() {
         let cb = CircuitBreaker::with_default_config();
-        assert!(InvariantGuard::assert_degrade_state(&cb, &DiscreteDecisionAction::Execute).is_ok());
+        assert!(
+            InvariantGuard::assert_degrade_state(&cb, &DiscreteDecisionAction::Execute).is_ok()
+        );
 
         // 强行触发熔断
         for _ in 0..6 {
@@ -224,8 +241,12 @@ mod tests {
         assert!(matches!(cb.state(), CircuitState::Open { .. }));
 
         // 熔断态禁止 Execute
-        assert!(InvariantGuard::assert_degrade_state(&cb, &DiscreteDecisionAction::Execute).is_err());
+        assert!(
+            InvariantGuard::assert_degrade_state(&cb, &DiscreteDecisionAction::Execute).is_err()
+        );
         // 允许 Remember / Ignore
-        assert!(InvariantGuard::assert_degrade_state(&cb, &DiscreteDecisionAction::Remember).is_ok());
+        assert!(
+            InvariantGuard::assert_degrade_state(&cb, &DiscreteDecisionAction::Remember).is_ok()
+        );
     }
 }

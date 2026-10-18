@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { BrainCircuit, Plus, Trash2, RefreshCw, X, Sparkles } from "../../../icons.tsx";
 import type { PersonalMemoryRecord } from "../../../../lib/app-types.ts";
 import { desktopApi } from "../../../../api.ts";
+import { clampPage } from "../../../../lib/frontend-fixes.ts";
 
 const CATEGORIES = [
 	{ id: "all", label: "全部" },
@@ -16,14 +17,22 @@ const CATEGORIES = [
 
 export function PersonalTab({
 	memories,
+	total,
+	page,
+	category,
+	onQueryChange,
 	loading,
 	onRefresh,
 }: {
 	memories: PersonalMemoryRecord[];
+	total: number;
+	page: number;
+	category: string;
+	onQueryChange: (category: string, page: number) => void;
 	loading: boolean;
 	onRefresh: () => void;
 }) {
-	const [categoryFilter, setCategoryFilter] = useState<string>("all");
+	const categoryFilter = category;
 	const [showNewMemory, setShowNewMemory] = useState(false);
 	const [newCategory, setNewCategory] = useState<any>("preference");
 	const [newContent, setNewContent] = useState("");
@@ -31,10 +40,12 @@ export function PersonalTab({
 	const [newTags, setNewTags] = useState("");
 	const [submitting, setSubmitting] = useState(false);
 
-	const filteredMemories = memories.filter((m) => {
-		if (categoryFilter === "all") return true;
-		return m.category === categoryFilter;
-	});
+	const visibleMemories = memories;
+	const pageCount = Math.max(1, Math.ceil(total / 12));
+	const safePage = clampPage(page, total);
+	useEffect(() => {
+		if (page !== safePage) onQueryChange(category, safePage);
+	}, [page, safePage, category, onQueryChange]);
 
 	const handleCreateMemory = async () => {
 		if (!newContent.trim()) return;
@@ -130,13 +141,13 @@ export function PersonalTab({
 					const count =
 						cat.id === "all"
 							? memories.length
-							: memories.filter((m) => m.category === cat.id).length;
+								: "—";
 					return (
 						<button
 							key={cat.id}
 							type="button"
 							className={`context-tab ${categoryFilter === cat.id ? "active" : ""}`}
-							onClick={() => setCategoryFilter(cat.id)}
+								onClick={() => onQueryChange(cat.id, 0)}
 							style={{ fontSize: 12, padding: "5px 10px" }}
 						>
 							<span>{cat.label}</span>
@@ -275,13 +286,13 @@ export function PersonalTab({
 			)}
 
 			{/* Memory Cards */}
-			{filteredMemories.length === 0 ? (
+				{visibleMemories.length === 0 ? (
 				<div className="glass-card" style={{ padding: 32, textAlign: "center", color: "var(--text-secondary)" }}>
 					暂无此分类的结构化记忆。可以在此手动添加，或等待 Agent 在对话中自适应沉淀。
 				</div>
 			) : (
 				<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 12 }}>
-					{filteredMemories.map((mem) => {
+					{visibleMemories.map((mem) => {
 						const catObj = CATEGORIES.find((c) => c.id === mem.category);
 						const catColor = catObj?.color || "var(--accent)";
 
@@ -371,10 +382,34 @@ export function PersonalTab({
 									)}
 								</div>
 							</div>
-						);
-					})}
-				</div>
-			)}
-		</div>
+							);
+						})}
+					</div>
+				)}
+
+				{total > 0 && pageCount > 1 && (
+					<div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 10 }}>
+						<button
+							type="button"
+							className="button secondary"
+							disabled={safePage === 0}
+							onClick={() => onQueryChange(categoryFilter, Math.max(0, safePage - 1))}
+						>
+							上一页
+						</button>
+						<span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+							第 {safePage + 1} / {pageCount} 页 · 共 {total} 条
+						</span>
+						<button
+							type="button"
+							className="button secondary"
+							disabled={safePage === pageCount - 1}
+							onClick={() => onQueryChange(categoryFilter, Math.min(pageCount - 1, safePage + 1))}
+						>
+							下一页
+						</button>
+					</div>
+				)}
+			</div>
 	);
 }

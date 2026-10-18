@@ -37,6 +37,8 @@ pub struct CloudAuth {
     pub anon_key: String,
     pub access_token: String,
     pub expires_at: i64,
+    /// Verified by GET /auth/v1/user; never supplied by the renderer.
+    pub user_id: String,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -77,19 +79,81 @@ impl CloudSync {
         }
     }
 
-    pub async fn set_auth(&self, auth: CloudAuth) {
+    pub async fn set_auth(&self, mut auth: CloudAuth) -> Result<()> {
+        // Auth changes and syncs share one mutex: an old request can never finish
+        // after a new account has been installed.
+        let _guard = self.lock.lock().await;
+        let user_id = self.verify_user(&auth).await?;
+        auth.user_id = user_id;
+        let owner = account_owner(&auth);
+        if let Some(previous) = self.storage.get_kv("cloud:owner")? {
+            if !previous.is_empty() && previous != owner {
+                return Err(anyhow!("cloud account switch refused: local data belongs to another account; use a separate data directory"));
+            }
+        } else if self.has_legacy_cloud_state()? {
+            return Err(anyhow!("cloud legacy state has no verified owner; refusing to mix it with an account (use a separate data directory)"));
+        }
+        self.storage.set_kv("cloud:owner", &owner)?;
         *self.auth.write().await = Some(auth);
         let mut s = self.status.write().await;
         s.configured = true;
         s.signed_in = true;
         s.auth_required = false;
         s.last_error = None;
+        Ok(())
     }
 
     pub async fn clear_auth(&self) {
+        let _guard = self.lock.lock().await;
         *self.auth.write().await = None;
         let mut s = self.status.write().await;
         s.signed_in = false;
+    }
+
+    async fn verify_user(&self, auth: &CloudAuth) -> Result<String> {
+        let url = format!("{}/auth/v1/user", base_url(auth));
+        let res = self
+            .http
+            .get(url)
+            .header("apikey", &auth.anon_key)
+            .header("Authorization", format!("Bearer {}", auth.access_token))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(anyhow!("auth verification failed: {}", res.status()));
+        }
+        let body: Value = res
+            .json()
+            .await
+            .map_err(|e| anyhow!("auth verification invalid response: {}", e))?;
+        let id = body
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("auth verification response has no user id"))?;
+        Ok(id.to_string())
+    }
+
+    fn has_legacy_cloud_state(&self) -> Result<bool> {
+        Ok(self.storage.list_kv()?.iter().any(|r| {
+            r.key.starts_with("cloud:")
+                && !r.key.starts_with("cloud:acct:")
+                && r.key != "cloud:owner"
+        }))
+    }
+
+    fn scoped_key(&self, key: &str) -> String {
+        let owner = self
+            .storage
+            .get_kv("cloud:owner")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        format!(
+            "cloud:acct:{:08x}:{}",
+            fnv1a32(&owner),
+            key.trim_start_matches("cloud:")
+        )
     }
 
     pub async fn is_signed_in(&self) -> bool {
@@ -109,9 +173,12 @@ impl CloudSync {
         if pass.is_empty() {
             return Err(anyhow!("passphrase must not be empty"));
         }
-        self.storage.set_kv(SECRET_PASS_KEY, pass)?;
+        self.storage
+            .set_kv(&self.scoped_key(SECRET_PASS_KEY), pass)?;
         // force an encrypted re-push on the next sync
-        let _ = self.storage.set_kv("cloud:push:wm:cloud_secrets", "");
+        let _ = self
+            .storage
+            .set_kv(&self.scoped_key("cloud:push:wm:cloud_secrets"), "");
         // A new passphrase has to re-encrypt the whole history, not just the messages
         // that come after it: rows already uploaded stay encrypted under the previous
         // key forever otherwise, and every device with the new passphrase reports
@@ -119,7 +186,10 @@ impl CloudSync {
         // the next sync re-push every message, overwriting those rows.
         if let Ok(rows) = self.storage.list_kv() {
             for record in rows {
-                if record.key.starts_with("cloud:conv:wm:") {
+                if record
+                    .key
+                    .starts_with(&format!("{}cloud:conv:wm:", self.scoped_key("")))
+                {
                     let _ = self.storage.set_kv(&record.key, "");
                 }
             }
@@ -128,13 +198,13 @@ impl CloudSync {
     }
 
     pub fn clear_passphrase(&self) -> Result<()> {
-        self.storage.set_kv(SECRET_PASS_KEY, "")?;
+        self.storage.set_kv(&self.scoped_key(SECRET_PASS_KEY), "")?;
         Ok(())
     }
 
     pub fn has_passphrase(&self) -> bool {
         self.storage
-            .get_kv(SECRET_PASS_KEY)
+            .get_kv(&self.scoped_key(SECRET_PASS_KEY))
             .ok()
             .flatten()
             .map(|s| !s.is_empty())
@@ -143,13 +213,14 @@ impl CloudSync {
 
     /// Record a local deletion so it propagates on the next push.
     pub fn tombstone(&self, table: &str, id: &str) {
-        let _ = self
-            .storage
-            .set_kv(&format!("cloud:tomb:{}:{}", table, id), &now_iso());
+        let _ = self.storage.set_kv(
+            &self.scoped_key(&format!("cloud:tomb:{}:{}", table, id)),
+            &now_iso(),
+        );
     }
 
     pub async fn sync_now(&self) -> Result<CloudStatus> {
-        let _guard = self.lock.lock().await; // serialize syncs
+        let _guard = self.lock.lock().await; // serialize auth changes and syncs
 
         let auth = match self.auth.read().await.clone() {
             Some(a) => a,
@@ -282,7 +353,9 @@ impl CloudSync {
             }
             rows.push(task_to_json(&t));
         }
-        let pushed = self.push_rows(auth, TASKS_TABLE, "user_id,id", &rows).await?;
+        let pushed = self
+            .push_rows(auth, TASKS_TABLE, "user_id,id", &rows)
+            .await?;
         if let Some(last) = rows.last().and_then(|r| r["updated_at"].as_str()) {
             let _ = self.set_wm("push", TASKS_TABLE, last);
         }
@@ -295,7 +368,9 @@ impl CloudSync {
                 }
                 if let Some(del) = row["deleted_at"].as_str() {
                     if !del.is_empty() {
-                        let _ = self.storage.delete_task(&id);
+                        self.storage
+                            .delete_task(&id)
+                            .map_err(|e| anyhow!("delete task {}: {}", id, e))?;
                         return Ok(true);
                     }
                 }
@@ -330,7 +405,9 @@ impl CloudSync {
             }
             rows.push(run_to_json(&r, &ts));
         }
-        let pushed = self.push_rows(auth, RUNS_TABLE, "user_id,id", &rows).await?;
+        let pushed = self
+            .push_rows(auth, RUNS_TABLE, "user_id,id", &rows)
+            .await?;
         if newest != wm {
             let _ = self.set_wm("push", RUNS_TABLE, &newest);
         }
@@ -356,7 +433,8 @@ impl CloudSync {
     async fn push_tombstones(&self, auth: &CloudAuth) -> Result<(u64, u64)> {
         let mut done = 0u64;
         for rec in self.storage.list_kv()? {
-            let Some(rest) = rec.key.strip_prefix("cloud:tomb:") else {
+            let tomb_prefix = format!("{}cloud:tomb:", self.scoped_key(""));
+            let Some(rest) = rec.key.strip_prefix(&tomb_prefix) else {
                 continue;
             };
             let rest = rest.to_string();
@@ -455,59 +533,75 @@ impl CloudSync {
         F: FnMut(&Value) -> Result<bool>,
     {
         let wm = self.wm(wm_prefix, table);
-        let mut url = format!(
-            "{}/rest/v1/{}?select=*&order=updated_at.asc&limit=500",
-            base_url(auth),
-            table
-        );
-        if !wm.is_empty() {
-            url.push_str(&format!("&updated_at=gt.{}", urlencoding(&to_iso(&wm))));
-        }
-        let res = self
-            .http
-            .get(url)
-            .header("apikey", &auth.anon_key)
-            .header("Authorization", format!("Bearer {}", auth.access_token))
-            .send()
-            .await?;
-        let status = res.status();
-        if status.as_u16() == 401 {
-            return Err(anyhow!("401 auth_required"));
-        }
-        if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
-            return Err(anyhow!("pull {} failed: {} {}", table, status, body));
-        }
-        let rows: Vec<Value> = res.json().await.unwrap_or_default();
         let mut applied = 0u64;
-        let mut max_ts = wm.clone();
-        for row in &rows {
-            if let Some(ts) = row["updated_at"].as_str() {
-                if newer(ts, &max_ts) {
-                    max_ts = ts.to_string();
+        let mut next_wm = wm.clone();
+        let mut offset = 0usize;
+        loop {
+            // Offset pagination is deliberately retained alongside updated_at ordering:
+            // rows sharing a timestamp must not be dropped at a page boundary.
+            let mut url = format!(
+                "{}/rest/v1/{}?select=*&order=updated_at.asc,id.asc&limit=500&offset={}",
+                base_url(auth),
+                table,
+                offset
+            );
+            if !wm.is_empty() {
+                url.push_str(&format!("&updated_at=gte.{}", urlencoding(&to_iso(&wm))));
+            }
+            let res = self
+                .http
+                .get(url)
+                .header("apikey", &auth.anon_key)
+                .header("Authorization", format!("Bearer {}", auth.access_token))
+                .send()
+                .await?;
+            let status = res.status();
+            if status.as_u16() == 401 {
+                return Err(anyhow!("401 auth_required"));
+            }
+            if !status.is_success() {
+                let body = res.text().await.unwrap_or_default();
+                return Err(anyhow!("pull {} failed: {} {}", table, status, body));
+            }
+            let rows: Vec<Value> = res.json().await.unwrap_or_default();
+            let page_len = rows.len();
+            if page_len == 0 {
+                break;
+            }
+            for row in &rows {
+                if apply(row)? {
+                    applied += 1;
+                    if let Some(ts) = row["updated_at"].as_str() {
+                        if newer(ts, &next_wm) {
+                            next_wm = ts.to_string();
+                        }
+                    }
                 }
             }
-            if apply(row).unwrap_or(false) {
-                applied += 1;
+            offset += page_len;
+            if page_len < 500 {
+                break;
             }
         }
-        if max_ts != wm {
-            let _ = self.set_wm(wm_prefix, table, &max_ts);
+        if next_wm != wm {
+            let _ = self.set_wm(wm_prefix, table, &next_wm);
         }
         Ok(applied)
     }
 
     fn wm(&self, prefix: &str, table: &str) -> String {
         self.storage
-            .get_kv(&format!("cloud:wm:{}:{}", prefix, table))
+            .get_kv(&self.scoped_key(&format!("cloud:wm:{}:{}", prefix, table)))
             .ok()
             .flatten()
             .unwrap_or_default()
     }
 
     fn set_wm(&self, prefix: &str, table: &str, ts: &str) -> Result<()> {
-        self.storage
-            .set_kv(&format!("cloud:wm:{}:{}", prefix, table), ts)
+        self.storage.set_kv(
+            &self.scoped_key(&format!("cloud:wm:{}:{}", prefix, table)),
+            ts,
+        )
     }
 
     // ── files: memories / skills / preferences ──────────────────
@@ -522,7 +616,7 @@ impl CloudSync {
         // Deletions: paths we pushed before that no longer exist locally.
         let manifest: Vec<String> = self
             .storage
-            .get_kv("cloud:files:manifest")
+            .get_kv(&self.scoped_key("cloud:files:manifest"))
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -561,7 +655,9 @@ impl CloudSync {
         }
         let manifest_json =
             serde_json::to_string(&current.iter().cloned().collect::<Vec<_>>()).unwrap_or_default();
-        let _ = self.storage.set_kv("cloud:files:manifest", &manifest_json);
+        let _ = self
+            .storage
+            .set_kv(&self.scoped_key("cloud:files:manifest"), &manifest_json);
 
         let pulled = self
             .pull_rows(auth, "pull", FILES_TABLE, |row| {
@@ -571,7 +667,8 @@ impl CloudSync {
                 }
                 if let Some(del) = row["deleted_at"].as_str() {
                     if !del.is_empty() {
-                        let _ = std::fs::remove_file(root.join(&rel));
+                        std::fs::remove_file(root.join(&rel))
+                            .map_err(|e| anyhow!("remove cloud file {}: {}", rel, e))?;
                         return Ok(true);
                     }
                 }
@@ -611,7 +708,7 @@ impl CloudSync {
         // transcript encrypted; otherwise we fall back to lossy redaction.
         let pass = self
             .storage
-            .get_kv(SECRET_PASS_KEY)
+            .get_kv(&self.scoped_key(SECRET_PASS_KEY))
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -652,7 +749,7 @@ impl CloudSync {
             };
             let wm: i64 = self
                 .storage
-                .get_kv(&format!("cloud:conv:wm:{}:{}", sid, mode))
+                .get_kv(&self.scoped_key(&format!("cloud:conv:wm:{}:{}", sid, mode)))
                 .ok()
                 .flatten()
                 .and_then(|s| s.parse::<i64>().ok())
@@ -678,12 +775,19 @@ impl CloudSync {
                                 .get("message")
                                 .and_then(|m| m.get("content"))
                                 .and_then(|c| c.as_array())
-                                .and_then(|a| a.iter().find_map(|b| b.get("text").and_then(|t| t.as_str())))
+                                .and_then(|a| {
+                                    a.iter()
+                                        .find_map(|b| b.get("text").and_then(|t| t.as_str()))
+                                })
                             {
                                 first_user = txt.chars().take(48).collect();
                             }
                         }
-                        if let Some(m) = v.get("message").and_then(|m| m.get("model")).and_then(|m| m.as_str()) {
+                        if let Some(m) = v
+                            .get("message")
+                            .and_then(|m| m.get("model"))
+                            .and_then(|m| m.as_str())
+                        {
                             model = m.to_string();
                         }
                     }
@@ -712,7 +816,8 @@ impl CloudSync {
                     _ => {
                         // No passphrase: redact before it ever leaves the machine.
                         let redacted = self.leak.scan_and_sanitize(line).sanitized_text;
-                        serde_json::from_str(&redacted).unwrap_or_else(|_| json!({ "raw": redacted }))
+                        serde_json::from_str(&redacted)
+                            .unwrap_or_else(|_| json!({ "raw": redacted }))
                     }
                 };
                 rows.push(json!({
@@ -736,12 +841,17 @@ impl CloudSync {
                     .await?;
             }
             if last_seq > wm {
-                let _ = self
-                    .storage
-                    .set_kv(&format!("cloud:conv:wm:{}:{}", sid, mode), &last_seq.to_string());
+                let _ = self.storage.set_kv(
+                    &self.scoped_key(&format!("cloud:conv:wm:{}:{}", sid, mode)),
+                    &last_seq.to_string(),
+                );
             }
 
-            let conv_ts = if last_ts.is_empty() { now_iso() } else { to_iso(&last_ts) };
+            let conv_ts = if last_ts.is_empty() {
+                now_iso()
+            } else {
+                to_iso(&last_ts)
+            };
             let conv = json!({
                 "id": sid,
                 "name": if first_user.is_empty() { Value::Null } else { json!(first_user) },
@@ -755,44 +865,52 @@ impl CloudSync {
 
         // ---- pull ----
         let conv_wm = self.wm("pull", CONV_TABLE);
-        let mut url = format!(
-            "{}/rest/v1/{}?select=id,updated_at&order=updated_at.asc&limit=500",
-            base_url(auth),
-            CONV_TABLE
-        );
-        if !conv_wm.is_empty() {
-            url.push_str(&format!("&updated_at=gt.{}", urlencoding(&to_iso(&conv_wm))));
-        }
-        let res = self
-            .http
-            .get(url)
-            .header("apikey", &auth.anon_key)
-            .header("Authorization", format!("Bearer {}", auth.access_token))
-            .send()
-            .await?;
-        let status = res.status();
-        if status.as_u16() == 401 {
-            return Err(anyhow!("401 auth_required"));
-        }
-        if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
-            return Err(anyhow!("pull {} failed: {} {}", CONV_TABLE, status, body));
-        }
-        let convs: Vec<Value> = res.json().await.unwrap_or_default();
         let mut max_conv_ts = conv_wm.clone();
-        for c in &convs {
-            let sid = c["id"].as_str().unwrap_or_default().to_string();
-            if sid.is_empty() || !is_user_session_id(&sid) {
-                continue;
+        let mut conv_offset = 0usize;
+        loop {
+            let mut url = format!(
+                "{}/rest/v1/{}?select=id,updated_at&order=updated_at.asc,id.asc&limit=500&offset={}",
+                base_url(auth), CONV_TABLE, conv_offset
+            );
+            if !conv_wm.is_empty() {
+                url.push_str(&format!(
+                    "&updated_at=gt.{}",
+                    urlencoding(&to_iso(&conv_wm))
+                ));
             }
-            if let Some(ts) = c["updated_at"].as_str() {
-                if newer(ts, &max_conv_ts) {
-                    max_conv_ts = ts.to_string();
+            let res = self
+                .http
+                .get(url)
+                .header("apikey", &auth.anon_key)
+                .header("Authorization", format!("Bearer {}", auth.access_token))
+                .send()
+                .await?;
+            let status = res.status();
+            if status.as_u16() == 401 {
+                return Err(anyhow!("401 auth_required"));
+            }
+            if !status.is_success() {
+                let body = res.text().await.unwrap_or_default();
+                return Err(anyhow!("pull {} failed: {} {}", CONV_TABLE, status, body));
+            }
+            let convs: Vec<Value> = res.json().await.unwrap_or_default();
+            let page_len = convs.len();
+            for c in &convs {
+                let sid = c["id"].as_str().unwrap_or_default().to_string();
+                if sid.is_empty() || !is_user_session_id(&sid) {
+                    continue;
                 }
+                if let Some(ts) = c["updated_at"].as_str() {
+                    if newer(ts, &max_conv_ts) {
+                        max_conv_ts = ts.to_string();
+                    }
+                }
+                pulled += self.pull_messages(auth, &sid, &pass).await?;
             }
-            if let Ok(n) = self.pull_messages(auth, &sid, &pass).await {
-                pulled += n;
+            if page_len < 500 {
+                break;
             }
+            conv_offset += page_len;
         }
         if max_conv_ts != conv_wm {
             let _ = self.set_wm("pull", CONV_TABLE, &max_conv_ts);
@@ -802,43 +920,54 @@ impl CloudSync {
     }
 
     async fn pull_messages(&self, auth: &CloudAuth, sid: &str, pass: &str) -> Result<u64> {
-        let path = openpi_root().join("sessions").join(format!("{}.jsonl", sid));
+        let path = openpi_root()
+            .join("sessions")
+            .join(format!("{}.jsonl", sid));
         let local_count = std::fs::read_to_string(&path)
             .map(|c| c.lines().count())
             .unwrap_or(0);
-        let url = format!(
-            "{}/rest/v1/{}?conversation_id=eq.{}&seq=gte.{}&order=seq.asc&limit=1000&select=seq,payload",
-            base_url(auth),
-            MSG_TABLE,
-            urlencoding(sid),
-            local_count
-        );
-        let res = self
-            .http
-            .get(url)
-            .header("apikey", &auth.anon_key)
-            .header("Authorization", format!("Bearer {}", auth.access_token))
-            .send()
-            .await?;
-        let status = res.status();
-        if status.as_u16() == 401 {
-            return Err(anyhow!("401 auth_required"));
+        let mut offset = 0usize;
+        let mut rows: Vec<Value> = Vec::new();
+        loop {
+            let url = format!("{}/rest/v1/{}?conversation_id=eq.{}&seq=gte.{}&order=seq.asc&limit=1000&offset={}&select=seq,payload",
+                base_url(auth), MSG_TABLE, urlencoding(sid), local_count, offset);
+            let res = self
+                .http
+                .get(url)
+                .header("apikey", &auth.anon_key)
+                .header("Authorization", format!("Bearer {}", auth.access_token))
+                .send()
+                .await?;
+            let status = res.status();
+            if status.as_u16() == 401 {
+                return Err(anyhow!("401 auth_required"));
+            }
+            if !status.is_success() {
+                let body = res.text().await.unwrap_or_default();
+                return Err(anyhow!("pull {} failed: {} {}", MSG_TABLE, status, body));
+            }
+            let page: Vec<Value> = res.json().await.unwrap_or_default();
+            let n = page.len();
+            rows.extend(page);
+            if n < 1000 {
+                break;
+            }
+            offset += n;
         }
-        if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
-            return Err(anyhow!("pull {} failed: {} {}", MSG_TABLE, status, body));
-        }
-        let rows: Vec<Value> = res.json().await.unwrap_or_default();
         if rows.is_empty() {
             return Ok(0);
         }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
         use std::io::Write;
         let mut n = 0u64;
-        let mut keys: std::collections::HashMap<String, [u8; 32]> = std::collections::HashMap::new();
+        let mut keys: std::collections::HashMap<String, [u8; 32]> =
+            std::collections::HashMap::new();
         for r in &rows {
             let Some(payload) = r.get("payload") else {
                 continue;
@@ -847,8 +976,15 @@ impl CloudSync {
                 if pass.is_empty() {
                     continue; // encrypted row, but no passphrase on this device
                 }
-                let salt = enc.get("salt").and_then(|s| s.as_str()).unwrap_or_default().to_string();
-                let nonce = enc.get("nonce").and_then(|s| s.as_str()).unwrap_or_default();
+                let salt = enc
+                    .get("salt")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let nonce = enc
+                    .get("nonce")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default();
                 let ct = enc.get("ct").and_then(|s| s.as_str()).unwrap_or_default();
                 if salt.is_empty() || nonce.is_empty() || ct.is_empty() {
                     continue;
@@ -879,7 +1015,7 @@ impl CloudSync {
     async fn sync_secrets(&self, auth: &CloudAuth) -> Result<(u64, u64)> {
         let pass = self
             .storage
-            .get_kv(SECRET_PASS_KEY)
+            .get_kv(&self.scoped_key(SECRET_PASS_KEY))
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -899,7 +1035,7 @@ impl CloudSync {
             .unwrap_or_else(now_iso);
         let last = self
             .storage
-            .get_kv("cloud:push:wm:cloud_secrets")
+            .get_kv(&self.scoped_key("cloud:push:wm:cloud_secrets"))
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -931,9 +1067,16 @@ impl CloudSync {
                 "updated_at": ts.clone(),
             });
             pushed += self
-                .push_rows(auth, SECRETS_TABLE, "user_id,name", std::slice::from_ref(&row))
+                .push_rows(
+                    auth,
+                    SECRETS_TABLE,
+                    "user_id,name",
+                    std::slice::from_ref(&row),
+                )
                 .await?;
-            let _ = self.storage.set_kv("cloud:push:wm:cloud_secrets", &mtime);
+            let _ = self
+                .storage
+                .set_kv(&self.scoped_key("cloud:push:wm:cloud_secrets"), &mtime);
             let _ = self.set_wm("pull", SECRETS_TABLE, &ts);
         }
 
@@ -960,7 +1103,12 @@ impl CloudSync {
         }
         if !status.is_success() {
             let body = res.text().await.unwrap_or_default();
-            return Err(anyhow!("pull {} failed: {} {}", SECRETS_TABLE, status, body));
+            return Err(anyhow!(
+                "pull {} failed: {} {}",
+                SECRETS_TABLE,
+                status,
+                body
+            ));
         }
         let rows: Vec<Value> = res.json().await.unwrap_or_default();
         let mut max_ts = wm.clone();
@@ -1031,12 +1179,16 @@ impl CloudSync {
         let abs = std::fs::canonicalize(cwd)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| cwd.to_string());
-        if !std::path::Path::new(&abs).join(".pi").join("memory").is_dir() {
+        if !std::path::Path::new(&abs)
+            .join(".pi")
+            .join("memory")
+            .is_dir()
+        {
             return;
         }
         let mut list: Vec<String> = self
             .storage
-            .get_kv("cloud:projects")
+            .get_kv(&self.scoped_key("cloud:projects"))
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -1049,7 +1201,9 @@ impl CloudSync {
             list.remove(0);
         }
         if let Ok(ser) = serde_json::to_string(&list) {
-            let _ = self.storage.set_kv("cloud:projects", &ser);
+            let _ = self
+                .storage
+                .set_kv(&self.scoped_key("cloud:projects"), &ser);
         }
     }
 
@@ -1057,7 +1211,7 @@ impl CloudSync {
     async fn sync_projects(&self, auth: &CloudAuth) -> Result<(u64, u64)> {
         let roots: Vec<String> = self
             .storage
-            .get_kv("cloud:projects")
+            .get_kv(&self.scoped_key("cloud:projects"))
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -1068,14 +1222,18 @@ impl CloudSync {
 
         let pass = self
             .storage
-            .get_kv(SECRET_PASS_KEY)
+            .get_kv(&self.scoped_key(SECRET_PASS_KEY))
             .ok()
             .flatten()
             .unwrap_or_default();
         let salt: Option<String> = if pass.is_empty() {
             None
         } else {
-            self.fetch_secret_salt(auth).await.ok().flatten().filter(|s| !s.is_empty())
+            self.fetch_secret_salt(auth)
+                .await
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
         };
         let enc_key: Option<[u8; 32]> = match (&salt, pass.is_empty()) {
             (Some(s), false) => derive_key(&pass, s).ok(),
@@ -1108,7 +1266,8 @@ impl CloudSync {
                     (Some(k), Some(s)) => {
                         let nonce = random_b64(12);
                         let ct = encrypt(k, &nonce, f.content.as_bytes())?;
-                        json!({ "__enc": { "v": 1, "salt": s, "nonce": nonce, "ct": ct } }).to_string()
+                        json!({ "__enc": { "v": 1, "salt": s, "nonce": nonce, "ct": ct } })
+                            .to_string()
                     }
                     _ => f.content.clone(),
                 };
@@ -1129,10 +1288,8 @@ impl CloudSync {
         }
 
         // ---- pull ----
-        let roots_by_key: std::collections::HashMap<String, String> = roots
-            .iter()
-            .map(|r| (project_key(r), r.clone()))
-            .collect();
+        let roots_by_key: std::collections::HashMap<String, String> =
+            roots.iter().map(|r| (project_key(r), r.clone())).collect();
         pulled += self
             .pull_rows(auth, "pull-projects", FILES_TABLE, |row| {
                 let Some(path) = row["path"].as_str() else {
@@ -1150,7 +1307,17 @@ impl CloudSync {
                 let Some(root) = roots_by_key.get(key) else {
                     return Ok(false); // project not present on this machine
                 };
-                let abs = std::path::Path::new(root).join(".pi").join("memory").join(rel);
+                let abs = std::path::Path::new(root)
+                    .join(".pi")
+                    .join("memory")
+                    .join(rel);
+                if let Some(del) = row["deleted_at"].as_str() {
+                    if !del.is_empty() {
+                        std::fs::remove_file(&abs)
+                            .map_err(|e| anyhow!("remove project file {}: {}", path, e))?;
+                        return Ok(true);
+                    }
+                }
                 let updated = row["updated_at"].as_str().unwrap_or_default();
                 let local_mtime = std::fs::metadata(&abs)
                     .ok()
@@ -1222,6 +1389,11 @@ impl CloudSync {
         if res.status().as_u16() == 401 {
             return Err(anyhow!("401 auth_required"));
         }
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(anyhow!("delete {} failed: {} {}", table, status, body));
+        }
         Ok(1)
     }
 }
@@ -1250,6 +1422,17 @@ pub async fn run_cloud_sync_loop(cloud: CloudSync) {
 }
 
 // ── helpers ─────────────────────────────────────────────────────
+
+fn account_owner(auth: &CloudAuth) -> String {
+    format!(
+        "{:08x}",
+        fnv1a32(&format!(
+            "{}\0{}",
+            auth.url.trim_end_matches('/'),
+            auth.user_id
+        ))
+    )
+}
 
 fn base_url(auth: &CloudAuth) -> String {
     auth.url.trim_end_matches('/').to_string()
@@ -1499,7 +1682,13 @@ fn project_key(root: &str) -> String {
     };
     let safe: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("{}-{:08x}", safe, fnv1a32(&basis))
 }
@@ -1550,7 +1739,11 @@ fn collect_project_files(dir: &std::path::Path, base: &std::path::Path, out: &mu
             .ok()
             .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
             .unwrap_or_else(now_iso);
-        out.push(SyncFile { rel, content, mtime });
+        out.push(SyncFile {
+            rel,
+            content,
+            mtime,
+        });
     }
 }
 
@@ -1614,7 +1807,11 @@ fn walk_dir(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<SyncFil
             .ok()
             .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
             .unwrap_or_else(now_iso);
-        out.push(SyncFile { rel, content, mtime });
+        out.push(SyncFile {
+            rel,
+            content,
+            mtime,
+        });
     }
 }
 
@@ -1664,6 +1861,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_owner_binds_url_and_verified_user() {
+        let base = CloudAuth {
+            url: "https://one.example".into(),
+            anon_key: "a".into(),
+            access_token: "t".into(),
+            expires_at: 0,
+            user_id: "user-a".into(),
+        };
+        let mut other_user = base.clone();
+        other_user.user_id = "user-b".into();
+        let mut other_url = base.clone();
+        other_url.url = "https://two.example".into();
+        assert_ne!(account_owner(&base), account_owner(&other_user));
+        assert_ne!(account_owner(&base), account_owner(&other_url));
+    }
+
+    #[test]
     fn nul_bytes_are_detected_and_stripped() {
         assert!(!has_nul("plain markdown"));
         assert!(has_nul("payload file\u{0}with embedded nul"));
@@ -1680,7 +1894,10 @@ mod tests {
             "size": 12,
         });
         let (clean, count) = sanitize_nul(&row);
-        assert_eq!(count, 3, "content / tags[0] / meta.raw 三处共 3 个 NUL 都应被计入");
+        assert_eq!(
+            count, 3,
+            "content / tags[0] / meta.raw 三处共 3 个 NUL 都应被计入"
+        );
         assert!(!clean.to_string().contains('\u{0}'));
         assert_eq!(clean["content"], json!("line\u{FFFD}one"));
         assert_eq!(clean["meta"]["note"], json!("ok"));
@@ -1796,7 +2013,12 @@ mod tests {
             std::fs::create_dir_all(dir).ok()?;
             for args in [
                 vec!["init"],
-                vec!["remote", "add", "origin", "https://example.com/acme/rocket.git"],
+                vec![
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://example.com/acme/rocket.git",
+                ],
             ] {
                 let ok = std::process::Command::new("git")
                     .arg("-C")

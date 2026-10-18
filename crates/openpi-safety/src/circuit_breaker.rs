@@ -52,17 +52,17 @@ pub struct ExecutionConstraint {
     pub timeout_ms: u64,
     /// CPU 相对配额
     pub cpu_quota: Option<f32>,
-    /// 内存硬阈值 (超限直接隔离退出)
+    /// 内存硬阈值；0 表示未请求。当前共享进程执行器拒绝非零值。
     pub memory_limit_mb: u64,
-    /// 最大重试次数 (默认 <= 2 次，指数退避)
+    /// 网关级动作重试次数；当前仅支持 0（不重放动作）。
     pub retry_budget: u32,
     /// 并发限制 (全局 <= 3, 会话 <= 1)
     pub concurrency_limit: u32,
-    /// 最大输出大小 (默认 <= 2MB, 防终端爆内存)
+    /// 请求的精确聚合输出限制；0 表示未请求，非零值须由隔离执行器支持。
     pub output_limit_bytes: u64,
     /// 单轮工具最大调用次数 (<= 15)
     pub tool_call_limit: u32,
-    /// 子 Agent 递归深度 (<= 2)
+    /// 子 Agent 递归深度；当前网关不支持递归分派，仅接受 0。
     pub recursive_agent_depth: u32,
     /// 全局强停标志
     pub global_kill_switch: bool,
@@ -73,12 +73,12 @@ impl Default for ExecutionConstraint {
         Self {
             timeout_ms: 60_000,
             cpu_quota: None,
-            memory_limit_mb: 512,
-            retry_budget: 2,
+            memory_limit_mb: 0,
+            retry_budget: 0,
             concurrency_limit: 3,
-            output_limit_bytes: 2 * 1024 * 1024,
+            output_limit_bytes: 0,
             tool_call_limit: 15,
-            recursive_agent_depth: 2,
+            recursive_agent_depth: 0,
             global_kill_switch: false,
         }
     }
@@ -108,7 +108,11 @@ impl CircuitBreaker {
     pub fn state(&self) -> CircuitState {
         let now = chrono::Utc::now().timestamp_millis();
         let mut state_guard = self.state.write().unwrap();
-        if let CircuitState::Open { opened_at, cooldown_ms } = *state_guard {
+        if let CircuitState::Open {
+            opened_at,
+            cooldown_ms,
+        } = *state_guard
+        {
             if (now - opened_at) as u64 >= cooldown_ms {
                 *state_guard = CircuitState::Recovery {
                     probe_successes: 0,
@@ -259,7 +263,13 @@ mod tests {
 
         // 恢复探针 1 次成功
         cb.record_success();
-        assert!(matches!(cb.state(), CircuitState::Recovery { probe_successes: 1, .. }));
+        assert!(matches!(
+            cb.state(),
+            CircuitState::Recovery {
+                probe_successes: 1,
+                ..
+            }
+        ));
 
         // 恢复探针 2 次成功 -> Healthy
         cb.record_success();

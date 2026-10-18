@@ -33,7 +33,9 @@ impl OutputCompressor {
         let lines: Vec<&str> = raw_output.lines().collect();
         let total_lines = lines.len();
 
-        if total_lines <= self.max_uncompressed_lines && original_chars <= self.max_uncompressed_chars {
+        if total_lines <= self.max_uncompressed_lines
+            && original_chars <= self.max_uncompressed_chars
+        {
             return CompressedOutput {
                 content: raw_output.to_string(),
                 original_chars,
@@ -70,7 +72,8 @@ impl OutputCompressor {
             }
         }
 
-        let lines_omitted = (tail_start.saturating_sub(head_count)).saturating_sub(middle_error_lines.len());
+        let lines_omitted =
+            (tail_start.saturating_sub(head_count)).saturating_sub(middle_error_lines.len());
 
         let mut result = String::with_capacity(self.max_uncompressed_chars);
         for l in head_lines {
@@ -79,14 +82,20 @@ impl OutputCompressor {
         }
 
         if !middle_error_lines.is_empty() {
-            result.push_str(&format!("\n--- [Jev 智能提取核心错误信息 (省略中途正常日志 {} 行)] ---\n", lines_omitted));
+            result.push_str(&format!(
+                "\n--- [Jev 智能提取核心错误信息 (省略中途正常日志 {} 行)] ---\n",
+                lines_omitted
+            ));
             for l in &middle_error_lines {
                 result.push_str(l);
                 result.push('\n');
             }
             result.push_str("--- [错误段落提取结束] ---\n\n");
         } else if lines_omitted > 0 {
-            result.push_str(&format!("\n[... ⚡ Jev 已自动省略 {} 行构建与正常信息，节约上下文 Token ...]\n\n", lines_omitted));
+            result.push_str(&format!(
+                "\n[... ⚡ Jev 已自动省略 {} 行构建与正常信息，节约上下文 Token ...]\n\n",
+                lines_omitted
+            ));
         }
 
         for l in tail_lines {
@@ -145,7 +154,8 @@ impl OutputCompressor {
         let dense_content = format!("[DENSE SYNTAX]\n{}", dense_lines.join("\n"));
         let dense_chars = dense_content.len();
         let original_chars = raw.len();
-        let extra_saved = (original_chars.saturating_sub(dense_chars) as f64 / 3.5).round() as usize;
+        let extra_saved =
+            (original_chars.saturating_sub(dense_chars) as f64 / 3.5).round() as usize;
 
         CompressedOutput {
             content: dense_content,
@@ -177,6 +187,8 @@ error: could not compile `openpi-jev` (lib) due to 1 previous error
         let dense = compressor.compress_dense(verbose_log);
         assert!(dense.was_compressed);
         assert!(dense.content.contains("[DENSE SYNTAX]"));
-        assert!(dense.content.contains("FAIL loc:crates/openpi-jev/src/pillars/gate.rs:226"));
+        assert!(dense
+            .content
+            .contains("FAIL loc:crates/openpi-jev/src/pillars/gate.rs:226"));
     }
 }

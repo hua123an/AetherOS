@@ -21,13 +21,16 @@ import "../today/styles/today-os-dashboard.css";
 
 interface ActivitySurfaceProps extends GitSurfaceProps {
 	taskRuns?: TaskRun[];
+	/** All runs for the activity overview; taskRuns remains the selected-task view. */
+	allTaskRuns?: TaskRun[];
 }
 
 export function ActivitySurface(props: ActivitySurfaceProps) {
 	const [activeTab, setActiveTab] = useState<"timeline" | "git" | "runs">("timeline");
-	// 因果链的数据来源是**真实的**行动卡片 + 任务运行；此前这里挂的是写死的演示事件。
-	const { actionCards, loading: osLoading } = useAgentOS({ taskRuns: props.taskRuns });
-	const causalEvents = buildCausalChain(actionCards, props.taskRuns ?? []);
+	const activityTaskRuns = props.allTaskRuns ?? props.taskRuns ?? [];
+		// 因果链的数据来源是**真实的**行动卡片 + 任务运行；此前这里挂的是写死的演示事件。
+		const { actionCards, loading: osLoading } = useAgentOS({ taskRuns: activityTaskRuns });
+		const causalEvents = buildCausalChain(actionCards, activityTaskRuns);
 
 	return (
 		<div style={{ flex: 1, height: "100%", display: "flex", flexDirection: "column", background: "var(--bg)", color: "var(--text)", overflow: "hidden" }}>
@@ -209,7 +212,7 @@ export function ActivitySurface(props: ActivitySurfaceProps) {
 										{/* 5. RESULT */}
 										<div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
 											<span style={{ fontSize: 10.5, fontWeight: 700, color: "var(--ok, #10b981)", width: 90, flexShrink: 0 }}>RESULT</span>
-											<span style={{ color: "var(--text)" }}>{item.result}</span>
+								<span style={{ color: "var(--text)", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{item.result}</span>
 										</div>
 										<div style={{ paddingLeft: 40, color: "var(--text-tertiary)", fontSize: 10 }}>↓</div>
 
@@ -234,8 +237,8 @@ export function ActivitySurface(props: ActivitySurfaceProps) {
 							智能体运行与任务轨迹记录
 						</h3>
 						<div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-							{props.taskRuns && props.taskRuns.length > 0 ? (
-								props.taskRuns.map((run) => (
+								{activityTaskRuns.length > 0 ? (
+									activityTaskRuns.map((run) => (
 									<div
 										key={run.id}
 										style={{

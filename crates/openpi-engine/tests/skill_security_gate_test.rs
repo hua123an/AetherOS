@@ -44,7 +44,11 @@ async fn skill_security_gate_end_to_end() {
 
     // 1) skill_scan 内联恶意内容 → 命中 High
     let r = reg
-        .execute("skill_scan", &json!({"content": MALICIOUS, "min": "high"}), ".")
+        .execute(
+            "skill_scan",
+            &json!({"content": MALICIOUS, "min": "high"}),
+            ".",
+        )
         .await
         .unwrap();
     assert!(!r.is_error);
@@ -57,7 +61,11 @@ async fn skill_security_gate_end_to_end() {
 
     // 2) skill_scan 内联干净内容 → 无命中
     let r = reg
-        .execute("skill_scan", &json!({"content": CLEAN, "min": "medium"}), ".")
+        .execute(
+            "skill_scan",
+            &json!({"content": CLEAN, "min": "medium"}),
+            ".",
+        )
         .await
         .unwrap();
     assert!(!r.is_error);
@@ -112,7 +120,11 @@ async fn skill_security_gate_end_to_end() {
 
     // 6) 非法 min → 明示错误
     let r = reg
-        .execute("skill_scan", &json!({"content": CLEAN, "min": "bogus"}), ".")
+        .execute(
+            "skill_scan",
+            &json!({"content": CLEAN, "min": "bogus"}),
+            ".",
+        )
         .await
         .unwrap();
     assert!(r.is_error, "非法 min 应报错");
@@ -128,7 +140,11 @@ async fn skill_security_gate_end_to_end() {
         .await
         .unwrap();
     assert!(r.is_error, "未对齐工具引用的技能必须被拒绝: {}", r.output);
-    assert!(r.output.contains("TOOL-ALIGN-01") || r.output.contains("unaligned"), "应拦截工具幻觉: {}", r.output);
+    assert!(
+        r.output.contains("TOOL-ALIGN-01") || r.output.contains("unaligned"),
+        "应拦截工具幻觉: {}",
+        r.output
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

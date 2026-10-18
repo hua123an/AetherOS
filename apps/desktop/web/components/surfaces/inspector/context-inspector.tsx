@@ -1,4 +1,5 @@
 import { useState } from "react";
+import "../../../styles/context-inspector.css";
 import type { SafetyStatus, InspectorTarget } from "../../../lib/app-types";
 import {
 	Target,
@@ -47,13 +48,14 @@ export function ContextInspector({
 					: "OpenPI Personal Agent OS";
 
 	return (
-		<aside className="pa-inspector-sidebar">
+		<aside id="workspace-context-inspector" className="pa-inspector-sidebar" aria-label="上下文与检查器">
 			{/* Top Tabs */}
 			<div className="pa-inspector-header">
-				<div className="pa-inspector-tabs">
+				<div className="pa-inspector-tabs" role="group" aria-label="右侧栏视图">
 					<button
 						type="button"
 						className={`pa-inspector-tab ${activeTab === "context" ? "active" : ""}`}
+						aria-pressed={activeTab === "context"}
 						onClick={() => setActiveTab("context")}
 					>
 						上下文
@@ -61,6 +63,7 @@ export function ContextInspector({
 					<button
 						type="button"
 						className={`pa-inspector-tab ${activeTab === "inspector" ? "active" : ""}`}
+						aria-pressed={activeTab === "inspector"}
 						onClick={() => setActiveTab("inspector")}
 					>
 						检查器
@@ -70,7 +73,8 @@ export function ContextInspector({
 					<button
 						type="button"
 						className="pa-inspector-icon-btn"
-						title="在新窗口中查看"
+						title="查看智能体"
+						aria-label="查看智能体"
 						onClick={() => onNavigate?.("agent")}
 					>
 						<ExternalLink size={14} />
@@ -80,6 +84,7 @@ export function ContextInspector({
 							type="button"
 							className="pa-inspector-icon-btn close-btn"
 							title="关闭侧边栏"
+							aria-label="关闭侧边栏"
 							onClick={onClose}
 						>
 							<X size={14} />
@@ -117,7 +122,8 @@ export function ContextInspector({
 								<Folder size={14} className="pa-section-icon" />
 								<span className="pa-section-label">当前项目</span>
 							</div>
-							<div
+							<button
+								type="button"
 								className="pa-project-card"
 								onClick={() => onNavigate?.("projects")}
 							>
@@ -126,7 +132,7 @@ export function ContextInspector({
 									<ChevronRight size={13} className="pa-chevron" />
 								</div>
 								<div className="pa-project-desc">个人项目 · 主要开发仓库</div>
-							</div>
+							</button>
 						</section>
 
 						{/* 3. 相关记忆 */}
@@ -215,7 +221,8 @@ export function ContextInspector({
 
 						{/* 5. 相关活动 */}
 						<section className="pa-inspector-section">
-							<div
+							<button
+								type="button"
 								className="pa-activity-link-card"
 								onClick={() => onNavigate?.("activity")}
 							>
@@ -224,7 +231,7 @@ export function ContextInspector({
 									<span className="pa-activity-label">相关活动</span>
 								</div>
 								<ChevronRight size={14} className="pa-chevron" />
-							</div>
+							</button>
 						</section>
 					</>
 				) : (

@@ -27,14 +27,17 @@ impl HardwareInspector {
     /// 校验统一内存 (Unified Memory) 零拷贝直接寻址可行性
     #[inline]
     pub fn is_zero_copy_available() -> bool {
-        matches!(Self::detect_backend(), AcceleratorBackend::AppleSiliconMetalUnified)
+        matches!(
+            Self::detect_backend(),
+            AcceleratorBackend::AppleSiliconMetalUnified
+        )
     }
 
     /// 高性能零拷贝向量内积计算 (借鉴 ds4 纯计算流水线)
     /// 避免任何堆内存分配与数据拷贝，切片直接寻址计算
     pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len(), "Vector lengths must match");
-        
+
         #[cfg(target_arch = "aarch64")]
         {
             use std::arch::aarch64::*;
@@ -112,6 +115,9 @@ mod tests {
         assert!((dot - 204.0).abs() < 1e-4, "Dot product mismatch: {}", dot);
 
         let sim = HardwareInspector::cosine_similarity(&v1, &v2);
-        assert!((sim - 1.0).abs() < 1e-4, "Cosine similarity must be 1.0 for identical vectors");
+        assert!(
+            (sim - 1.0).abs() < 1e-4,
+            "Cosine similarity must be 1.0 for identical vectors"
+        );
     }
 }

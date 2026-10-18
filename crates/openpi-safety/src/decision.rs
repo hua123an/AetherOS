@@ -135,7 +135,10 @@ mod tests {
             interruption_cost: 0,
             action_cost: 1,
         };
-        assert_eq!(DeterministicDecisionEngine::evaluate(&m), DiscreteDecisionAction::Execute);
+        assert_eq!(
+            DeterministicDecisionEngine::evaluate(&m),
+            DiscreteDecisionAction::Execute
+        );
     }
 
     #[test]
@@ -150,7 +153,10 @@ mod tests {
             interruption_cost: 0,
             action_cost: 1,
         };
-        assert_eq!(DeterministicDecisionEngine::evaluate(&m1), DiscreteDecisionAction::Ask);
+        assert_eq!(
+            DeterministicDecisionEngine::evaluate(&m1),
+            DiscreteDecisionAction::Ask
+        );
 
         // 不重要且高风险 -> IGNORE
         let m2 = DecisionMetrics {
@@ -162,7 +168,10 @@ mod tests {
             interruption_cost: 0,
             action_cost: 1,
         };
-        assert_eq!(DeterministicDecisionEngine::evaluate(&m2), DiscreteDecisionAction::Ignore);
+        assert_eq!(
+            DeterministicDecisionEngine::evaluate(&m2),
+            DiscreteDecisionAction::Ignore
+        );
     }
 
     #[test]
@@ -176,7 +185,10 @@ mod tests {
             interruption_cost: 2,
             action_cost: 1,
         };
-        assert_eq!(DeterministicDecisionEngine::evaluate(&m), DiscreteDecisionAction::Prepare);
+        assert_eq!(
+            DeterministicDecisionEngine::evaluate(&m),
+            DiscreteDecisionAction::Prepare
+        );
     }
 
     #[test]
@@ -190,6 +202,9 @@ mod tests {
             interruption_cost: 0,
             action_cost: 0,
         };
-        assert_eq!(DeterministicDecisionEngine::evaluate(&m), DiscreteDecisionAction::Remember);
+        assert_eq!(
+            DeterministicDecisionEngine::evaluate(&m),
+            DiscreteDecisionAction::Remember
+        );
     }
 }

@@ -22,10 +22,12 @@ import {
 	toolCalls,
 	toolCallSummary,
 	type ToolCallBlock,
+	visibleMessageText,
 } from "../../../lib/helpers";
 import { MarkdownText } from "../../../lib/markdown";
 import type { ConversationMessage } from "../../../types";
 import { MessageImages } from "./message-images";
+import { MessageDocuments } from "./message-documents";
 
 function BlockRenderer({
 	content,
@@ -94,7 +96,8 @@ export const MessageItem = memo(function MessageItem({
 	onRemember?(text: string): void;
 }) {
 	const rawText = contentText(message.content);
-	const text = rawText.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "").trim();
+	const text = (message.role === "user" ? visibleMessageText(rawText) : rawText)
+		.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "").trim();
 	const images = contentImages(message.content);
 	const calls = hideAssistantTools ? [] : toolCalls(message);
 	const blockCounts = message.role !== "user" ? messageBlockCounts(message.content) : undefined;
@@ -316,6 +319,7 @@ export const MessageItem = memo(function MessageItem({
 						</details>
 					)}
 					{images.length > 0 && <MessageImages images={images} />}
+					{isUser && <MessageDocuments content={message.content} />}
 					{text && <div className="message-text">{isUser ? text : <MarkdownText text={text} />}</div>}
 					{message.errorMessage && <div className="message-error">{message.errorMessage}</div>}
 					{calls.map((call, index) => (

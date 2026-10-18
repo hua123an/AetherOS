@@ -12,6 +12,7 @@ import {
 } from "../../icons.tsx";
 import type { TaskDefinition, TaskRun } from "../../../types";
 import { useTheme } from "../../../lib/theme-manager";
+import { formatShortcut } from "../../../lib/platform";
 
 export type MoreView = "today" | "tasks" | "capabilities" | "memory" | "intelligence" | "daemon" | "git";
 
@@ -94,8 +95,8 @@ export function AppRail({
 				<button
 					type="button"
 					className="rail-button"
-					data-label={effectiveMode === "dark" ? "切换浅色 (⌘⇧T)" : "切换深色 (⌘⇧T)"}
-					title={effectiveMode === "dark" ? "切换浅色模式 (⌘⇧T)" : "切换深色模式 (⌘⇧T)"}
+					data-label={effectiveMode === "dark" ? `切换浅色 (${formatShortcut("⌘⇧T")})` : `切换深色 (${formatShortcut("⌘⇧T")})`}
+					title={effectiveMode === "dark" ? `切换浅色模式 (${formatShortcut("⌘⇧T")})` : `切换深色模式 (${formatShortcut("⌘⇧T")})`}
 					onClick={toggleTheme}
 				>
 					{effectiveMode === "dark" ? <Sun size={18} /> : <Moon size={18} />}

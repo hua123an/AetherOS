@@ -4,8 +4,10 @@
 //! 1. 改变“空输入框发呆”的困境，向 C 端主动管家跃迁。
 //! 2. 每天自动梳理：活跃长程目标 (Active Goals)、高优先级个人准则 (Key Memories) 与可交互行动卡片 (Action Cards)。
 
-use openpi_storage::{PersonalGoalRecord, PersonalMemoryRecord, Storage};
+use openpi_storage::{ActionCardRecord, PersonalGoalRecord, PersonalMemoryRecord, Storage};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,7 +48,30 @@ impl ProactiveEngine {
     /// 从存储聚合上下文并生成《Today 今日简报与行动卡片》。
     pub fn generate_briefing(storage: &Storage) -> anyhow::Result<TodayBriefing> {
         let input = Self::collect_input(storage);
-        Ok(Self::generate_briefing_from(&input))
+        let briefing = Self::generate_briefing_from(&input);
+        for card in &briefing.action_cards {
+            storage.upsert_action_card(&ActionCardRecord {
+                id: card.id.clone(),
+                title: card.title.clone(),
+                summary: card.summary.clone(),
+                action_type: card.action_type.clone(),
+                payload: card.payload.to_string(),
+                status: "open".to_string(),
+                created_at: card.created_at.clone(),
+                execution: None,
+            })?;
+        }
+        let open_ids = storage
+            .list_action_cards(Some("open"), 1000)?
+            .into_iter()
+            .map(|card| card.id)
+            .collect::<std::collections::HashSet<_>>();
+        let mut filtered = briefing;
+        let mut seen = std::collections::HashSet::new();
+        filtered
+            .action_cards
+            .retain(|card| open_ids.contains(&card.id) && seen.insert(card.id.clone()));
+        Ok(filtered)
     }
 
     /// 采集真实上下文（活跃目标 / 高置信记忆 / 未处理卡片 / 未提交目录 / 昵称）。
@@ -129,21 +154,21 @@ impl ProactiveEngine {
         }
 
         // 2. 未提交变更 → 代码审查
-        if !input.uncommitted_dirs.is_empty() {
+        for dir in &input.uncommitted_dirs {
+            let mut hasher = DefaultHasher::new();
+            dir.hash(&mut hasher);
+            let digest = hasher.finish();
             action_cards.push(ActionCard {
-                id: "card-uncommitted".to_string(),
-                title: "工作区存在未提交变更".to_string(),
-                summary: format!(
-                    "{} 个目录有未提交改动，建议审查后再继续",
-                    input.uncommitted_dirs.len()
-                ),
-                action_type: "review_diff".to_string(),
-                payload: serde_json::json!({
-                    "prompt": "请帮我审查当前工作区的未提交变更（git diff），梳理改动并指出潜在隐患。",
-                    "dirs": input.uncommitted_dirs,
-                }),
-                created_at: now_iso.clone(),
-            });
+				id: format!("card-uncommitted-{digest:016x}"),
+				title: format!("审查未提交变更：{dir}"),
+				summary: format!("{dir} 有未提交改动，建议审查后再继续"),
+				action_type: "review_diff".to_string(),
+				payload: serde_json::json!({
+					"prompt": format!("请帮我审查 {dir} 的未提交变更（git diff），梳理改动并指出潜在隐患。"),
+					"cwd": dir,
+				}),
+				created_at: now_iso.clone(),
+			});
         }
 
         // 3. 续接尚未处理的行动卡片（最多 3 张）
@@ -208,5 +233,56 @@ mod tests {
             .action_cards
             .iter()
             .any(|c| c.action_type == "review_diff"));
+    }
+
+    #[test]
+    fn generated_cards_are_persisted_and_terminal_cards_stay_out_of_briefing() {
+        let storage = Storage::in_memory().unwrap();
+        storage
+            .set_kv(
+                "proactive:uncommitted_dirs",
+                &serde_json::json!(["/repo-a", "/repo-b"]).to_string(),
+            )
+            .unwrap();
+
+        let first = ProactiveEngine::generate_briefing(&storage).unwrap();
+        assert_eq!(first.action_cards.len(), 2);
+        let first_card = &first.action_cards[0];
+        let first_record = storage.get_action_card(&first_card.id).unwrap().unwrap();
+        assert_eq!(first_record.status, "open");
+        assert!(first_record.execution.is_none());
+        assert_eq!(first_card.payload["cwd"].as_str().unwrap(), "/repo-a");
+        assert_eq!(
+            first.action_cards[1].payload["cwd"].as_str().unwrap(),
+            "/repo-b"
+        );
+
+        let started = chrono::Utc::now().to_rfc3339();
+        assert!(storage.claim_action_card(&first_card.id, &started).unwrap());
+        storage
+            .finish_action_card(
+                &first_card.id,
+                true,
+                Some("done"),
+                None,
+                0,
+                1,
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        let second = ProactiveEngine::generate_briefing(&storage).unwrap();
+        assert_eq!(second.action_cards.len(), 1);
+        assert!(!second
+            .action_cards
+            .iter()
+            .any(|card| card.id == first_card.id));
+        assert_eq!(
+            storage
+                .get_action_card(&first_card.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "acted"
+        );
     }
 }

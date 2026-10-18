@@ -2,7 +2,7 @@
 //!
 //! 核心原则：
 //! 1. Principle 1 冻结底层 Execution Core，所有个人智能层的意图必须且只能通过此网关穿透。
-//! 2. 注入 ExecutionConstraint 硬约束包（超时、并发、内存、工具调用次数、强停开销）。
+//! 2. 强制超时、并发、工具调用次数和强停；拒绝尚未支持的 CPU/内存/精确输出隔离请求。
 //! 3. 联动 CircuitBreaker 与 ResourceBudgetManager：
 //!    - 熔断期严禁非人工确认的行动；
 //!    - 预算不足直接阻断并拒绝。
@@ -14,17 +14,25 @@ use openpi_safety::{
     invariants::InvariantGuard,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 /// 底层执行核心的异步分发器：由 daemon 在启动后注入，返回真实 token 消耗。
+#[derive(Debug, Clone)]
+pub struct DispatchOutput {
+    pub text: String,
+    pub tokens_used: u64,
+}
+
 pub type DispatcherFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, String>> + Send>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<DispatchOutput, String>> + Send>>;
 pub type Dispatcher = Arc<dyn Fn(PersonalExecutionRequest) -> DispatcherFuture + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalExecutionRequest {
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub goal_id: Option<String>,
     pub action: String,
     pub priority: String,
@@ -41,6 +49,7 @@ pub struct PersonalExecutionRequest {
 pub struct ExecutionGatewayResult {
     pub success: bool,
     pub message: String,
+    pub result: Option<String>,
     pub tokens_used: u64,
     pub duration_ms: u64,
 }
@@ -49,8 +58,46 @@ pub struct ExecutionGatewayResult {
 pub struct ExecutionGateway {
     pub circuit_breaker: Arc<CircuitBreaker>,
     pub budget_manager: Arc<ResourceBudgetManager>,
-    /// 底层执行核心的分发器；未注入时退化为受控空转（保持既有语义）。
+    /// 底层执行核心的分发器；未注入时拒绝执行，不报告虚假成功。
     dispatcher: Arc<RwLock<Option<Dispatcher>>>,
+    active_limits: Arc<Mutex<Vec<u32>>>,
+}
+
+struct GatewayPermit {
+    active: Arc<Mutex<Vec<u32>>>,
+    limit: u32,
+}
+impl Drop for GatewayPermit {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            if let Some(index) = active.iter().position(|n| *n == self.limit) {
+                active.remove(index);
+            }
+        }
+    }
+}
+struct ReservationGuard {
+    budget: Arc<ResourceBudgetManager>,
+    id: String,
+}
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        let _ = self.budget.release(&self.id);
+    }
+}
+fn validate_resource_envelope(c: &ExecutionConstraint) -> Result<(), String> {
+    if c.cpu_quota.is_some() || c.memory_limit_mb != 0 || c.output_limit_bytes != 0 {
+        return Err("unsupported resource isolation: CPU, memory and exact aggregate output limits require an isolated worker; request refused".into());
+    }
+    if c.retry_budget != 0 || c.recursive_agent_depth != 0 {
+        return Err(
+            "unsupported action retry or recursive-agent constraint; request refused".into(),
+        );
+    }
+    if c.concurrency_limit == 0 || c.concurrency_limit > 3 {
+        return Err("concurrency limit must be between 1 and 3".into());
+    }
+    Ok(())
 }
 
 impl ExecutionGateway {
@@ -62,6 +109,7 @@ impl ExecutionGateway {
             circuit_breaker,
             budget_manager,
             dispatcher: Arc::new(RwLock::new(None)),
+            active_limits: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -78,6 +126,36 @@ impl ExecutionGateway {
         request: PersonalExecutionRequest,
     ) -> Result<ExecutionGatewayResult, String> {
         let start = Instant::now();
+        if request.constraint.global_kill_switch {
+            return Err("global kill switch is enabled".into());
+        }
+        if request.constraint.tool_call_limit == 0 {
+            return Err("tool call limit must be positive".into());
+        }
+
+        validate_resource_envelope(&request.constraint)?;
+        let dispatcher = self
+            .dispatcher
+            .read()
+            .map_err(|_| "dispatcher lock poisoned")?
+            .clone()
+            .ok_or("execution dispatcher is not configured")?;
+        let _permit = {
+            let mut active = self
+                .active_limits
+                .lock()
+                .map_err(|_| "concurrency lock poisoned")?;
+            let limit = request.constraint.concurrency_limit;
+            let effective = active.iter().copied().min().unwrap_or(3).min(limit).min(3);
+            if active.len() >= effective as usize {
+                return Err("gateway concurrency limit reached".into());
+            }
+            active.push(limit);
+            GatewayPermit {
+                active: self.active_limits.clone(),
+                limit,
+            }
+        };
 
         // 1. Invariant 7: 确保来自网关
         InvariantGuard::assert_gateway_execution(true)
@@ -110,38 +188,26 @@ impl ExecutionGateway {
             .reserve(BudgetCategory::AgentLoop, request.estimated_tokens)
             .map_err(|e| format!("Budget reservation failed: {}", e))?;
 
-        // 6. 穿透执行核心（超时受控）
-        let timeout_duration = std::time::Duration::from_millis(request.constraint.timeout_ms);
-        let estimated = request.estimated_tokens;
-        let action_name = request.action.clone();
-        let dispatcher = self.dispatcher.read().ok().and_then(|g| g.clone());
-
-        let execution_fut = async move {
-            match dispatcher {
-                // 真实分发：调用底层执行核心，返回真实 token 消耗
-                Some(disp) => disp(request).await,
-                // 未注入 dispatcher 时退化为受控空转（保持既有测试语义）
-                None => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    Ok(0u64)
-                }
-            }
+        let _reservation_guard = ReservationGuard {
+            budget: self.budget_manager.clone(),
+            id: reservation_id.clone(),
         };
+        // Dispatcher and all its children are dropped on timeout/cancellation.
+        let timeout_duration = std::time::Duration::from_millis(request.constraint.timeout_ms);
+        let action_name = request.action.clone();
+        let execution_fut = dispatcher(request);
 
         let result = match tokio::time::timeout(timeout_duration, execution_fut).await {
-            Ok(Ok(reported_tokens)) => {
+            Ok(Ok(output)) => {
                 // 成功：上报计量 Meter（真实消耗优先，缺省回退到预估）
-                let actual_used = if reported_tokens == 0 {
-                    estimated.min(500)
-                } else {
-                    reported_tokens
-                };
+                let actual_used = output.tokens_used;
                 let _ = self.budget_manager.meter(&reservation_id, actual_used);
                 self.circuit_breaker.record_success();
 
                 Ok(ExecutionGatewayResult {
                     success: true,
                     message: format!("Successfully dispatched action: {}", action_name),
+                    result: Some(output.text),
                     tokens_used: actual_used,
                     duration_ms: start.elapsed().as_millis() as u64,
                 })
@@ -179,6 +245,7 @@ mod tests {
         let gateway = ExecutionGateway::new(cb, budget);
 
         let req = PersonalExecutionRequest {
+            cwd: None,
             goal_id: Some("goal_1".into()),
             action: "read_analysis".into(),
             priority: "high".into(),
@@ -190,12 +257,26 @@ mod tests {
             constraint: ExecutionConstraint::default(),
         };
 
+        assert!(gateway
+            .execute(req.clone())
+            .await
+            .unwrap_err()
+            .contains("not configured"));
+        gateway.set_dispatcher(Arc::new(|_| {
+            Box::pin(async {
+                Ok(DispatchOutput {
+                    text: String::new(),
+                    tokens_used: 0,
+                })
+            })
+        }));
         let res = gateway.execute(req).await.unwrap();
         assert!(res.success);
     }
 
     fn read_only_req() -> PersonalExecutionRequest {
         PersonalExecutionRequest {
+            cwd: None,
             goal_id: None,
             action: "proactive:test".into(),
             priority: "normal".into(),
@@ -216,12 +297,18 @@ mod tests {
 
         // 注入一个返回真实 token 数的分发器
         gateway.set_dispatcher(Arc::new(|_req: PersonalExecutionRequest| {
-            Box::pin(async { Ok::<u64, String>(1234) })
+            Box::pin(async {
+                Ok::<DispatchOutput, String>(DispatchOutput {
+                    text: "real answer".into(),
+                    tokens_used: 1234,
+                })
+            })
         }));
 
         let res = gateway.execute(read_only_req()).await.unwrap();
         assert!(res.success);
         assert_eq!(res.tokens_used, 1234);
+        assert_eq!(res.result.as_deref(), Some("real answer"));
         // 真实消耗已通过 Meter 入账（不再是 0）
         assert!(gateway.budget_manager.report().execution_used >= 1234);
     }
@@ -235,6 +322,14 @@ mod tests {
         let budget = Arc::new(ResourceBudgetManager::new(100_000));
         let gateway = ExecutionGateway::new(cb, budget);
 
+        gateway.set_dispatcher(Arc::new(|_| {
+            Box::pin(async {
+                Ok(DispatchOutput {
+                    text: String::new(),
+                    tokens_used: 0,
+                })
+            })
+        }));
         // 写操作（Execute）在熔断态被阻断
         let mut write_req = read_only_req();
         write_req.is_read_only = false;
@@ -254,6 +349,129 @@ mod tests {
         let gateway = ExecutionGateway::new(cb, budget);
 
         // 只读观察在熔断态仍被允许（不变量 10：只观察、不行动）
+        gateway.set_dispatcher(Arc::new(|_| {
+            Box::pin(async {
+                Ok(DispatchOutput {
+                    text: String::new(),
+                    tokens_used: 0,
+                })
+            })
+        }));
         assert!(gateway.execute(read_only_req()).await.is_ok());
+    }
+    #[tokio::test]
+    async fn unsupported_resources_fail_before_dispatch() {
+        let gateway = ExecutionGateway::new(
+            Arc::new(CircuitBreaker::with_default_config()),
+            Arc::new(ResourceBudgetManager::new(100_000)),
+        );
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = called.clone();
+        gateway.set_dispatcher(Arc::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(DispatchOutput {
+                    text: String::new(),
+                    tokens_used: 0,
+                })
+            })
+        }));
+        for field in 0..6 {
+            let mut req = read_only_req();
+            match field {
+                0 => req.constraint.cpu_quota = Some(0.0),
+                1 => req.constraint.memory_limit_mb = 1,
+                2 => req.constraint.output_limit_bytes = 1,
+                3 => req.constraint.concurrency_limit = 0,
+                4 => req.constraint.retry_budget = 1,
+                _ => req.constraint.recursive_agent_depth = 1,
+            }
+            assert!(gateway.execute(req).await.is_err());
+        }
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(gateway.budget_manager.report().execution_reserved, 0);
+    }
+    #[tokio::test]
+    async fn concurrency_cap_and_cancel_release_resources() {
+        let gateway = ExecutionGateway::new(
+            Arc::new(CircuitBreaker::with_default_config()),
+            Arc::new(ResourceBudgetManager::new(100_000)),
+        );
+        gateway.set_dispatcher(Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok(DispatchOutput {
+                    text: String::new(),
+                    tokens_used: 0,
+                })
+            })
+        }));
+        let mut req = read_only_req();
+        req.constraint.concurrency_limit = 1;
+        let clone = gateway.clone();
+        let running = tokio::spawn(async move { clone.execute(req).await });
+        for _ in 0..100 {
+            if gateway.budget_manager.report().execution_reserved > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(gateway
+            .execute(read_only_req())
+            .await
+            .unwrap_err()
+            .contains("concurrency"));
+        running.abort();
+        let _ = running.await;
+        assert_eq!(gateway.budget_manager.report().execution_reserved, 0);
+        assert!(gateway.active_limits.lock().unwrap().is_empty());
+        gateway.set_dispatcher(Arc::new(|_| {
+            Box::pin(async {
+                Ok(DispatchOutput {
+                    text: String::new(),
+                    tokens_used: 0,
+                })
+            })
+        }));
+        assert_eq!(
+            gateway.execute(read_only_req()).await.unwrap().tokens_used,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatcher_error_is_not_reported_as_success() {
+        let gateway = ExecutionGateway::new(
+            Arc::new(CircuitBreaker::with_default_config()),
+            Arc::new(ResourceBudgetManager::new(100_000)),
+        );
+        gateway.set_dispatcher(Arc::new(|_| {
+            Box::pin(async { Err::<DispatchOutput, String>("worker failed".into()) })
+        }));
+        let error = gateway.execute(read_only_req()).await.unwrap_err();
+        assert!(error.contains("worker failed"));
+        assert_eq!(gateway.budget_manager.report().execution_reserved, 0);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_timeout_is_reported_and_releases_budget() {
+        let gateway = ExecutionGateway::new(
+            Arc::new(CircuitBreaker::with_default_config()),
+            Arc::new(ResourceBudgetManager::new(100_000)),
+        );
+        gateway.set_dispatcher(Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Ok(DispatchOutput {
+                    text: "late".into(),
+                    tokens_used: 1,
+                })
+            })
+        }));
+        let mut request = read_only_req();
+        request.constraint.timeout_ms = 5;
+        let error = gateway.execute(request).await.unwrap_err();
+        assert!(error.contains("timed out"));
+        assert_eq!(gateway.budget_manager.report().execution_reserved, 0);
     }
 }

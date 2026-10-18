@@ -84,7 +84,9 @@ impl LoopBreaker {
             let last = self.recent_history.last().unwrap();
             for prev in self.recent_history.iter().rev().skip(1) {
                 if prev.cmd == last.cmd
-                    || (prev.is_error && last.is_error && prev.output_summary == last.output_summary)
+                    || (prev.is_error
+                        && last.is_error
+                        && prev.output_summary == last.output_summary)
                 {
                     loop_count += 1;
                 } else {
@@ -98,7 +100,10 @@ impl LoopBreaker {
         if self.recent_history.len() >= 4 {
             let n = self.recent_history.len();
             let h = &self.recent_history;
-            if h[n - 1].cmd == h[n - 3].cmd && h[n - 2].cmd == h[n - 4].cmd && h[n - 1].cmd != h[n - 2].cmd {
+            if h[n - 1].cmd == h[n - 3].cmd
+                && h[n - 2].cmd == h[n - 4].cmd
+                && h[n - 1].cmd != h[n - 2].cmd
+            {
                 is_ping_pong = true;
                 loop_count = loop_count.max(4);
             }
@@ -128,7 +133,13 @@ impl LoopBreaker {
         self.recent_history.clear();
     }
 
-    fn generate_corrective_hint(&self, cmd: &str, output: &str, is_error: bool, is_ping_pong: bool) -> String {
+    fn generate_corrective_hint(
+        &self,
+        cmd: &str,
+        output: &str,
+        is_error: bool,
+        is_ping_pong: bool,
+    ) -> String {
         if is_ping_pong {
             return "🛑 [Jev 熔断器介入]: 检测到 Agent 在两条交替指令之间反复震荡调用（Ping-Pong Loop）。请立即停止重复尝试，结合现有信息重新规划策略！".into();
         }
@@ -136,7 +147,11 @@ impl LoopBreaker {
         let lower = output.to_lowercase();
         let cmd_lower = cmd.to_lowercase();
 
-        if !is_error && (cmd_lower.starts_with("grep") || cmd_lower.contains("find") || cmd_lower.contains("cat")) {
+        if !is_error
+            && (cmd_lower.starts_with("grep")
+                || cmd_lower.contains("find")
+                || cmd_lower.contains("cat"))
+        {
             return format!(
                 "🛑 [Jev 熔断器介入]: 检测到相同检索/只读命令被连续重复调用多次（`{}`）。目标信息可能不存在或已被读取完毕，请立即停止盲目重复 grep/find，分析已有信息或更换关键词！",
                 cmd.chars().take(60).collect::<String>()

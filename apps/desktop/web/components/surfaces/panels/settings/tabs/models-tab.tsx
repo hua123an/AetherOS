@@ -247,7 +247,6 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			const activeProv = settings?.defaultProvider || (providerKeys.includes("自建") ? "自建" : providerKeys[0] || "");
 			if (activeProv) {
 				setDefaultProvider(activeProv);
-				setExpandedProviders((prev) => (prev.size === 0 ? new Set([activeProv]) : prev));
 			}
 			if (settings) {
 				setAppSettings(settings);
@@ -745,6 +744,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 						<div className="hero-select-wrapper">
 							<select
 								className="hero-select"
+								aria-label="主力模型"
 								value={defaultModel}
 								onChange={(e) => {
 									const nextModel = e.target.value;
@@ -793,17 +793,17 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 				<div className="thinking-budget-row">
 					<div className="thinking-budget-left">
 						<strong>
-							<Cpu size={14} /> 思考预算等级 (Thinking Level)
+							<Cpu size={14} /> 思考强度
 						</strong>
 						<span>控制模型深度思考推导的上下文配额</span>
 					</div>
 					<div className="segmented-pill-group">
 						{[
-							{ id: "off", label: "Off 极速" },
-							{ id: "low", label: "Low 轻度" },
-							{ id: "medium", label: "Medium 标准" },
-							{ id: "high", label: "High 深度" },
-							{ id: "max", label: "Max 极客" },
+							{ id: "off", label: "关闭" },
+							{ id: "low", label: "轻度" },
+							{ id: "medium", label: "标准" },
+							{ id: "high", label: "深度" },
+							{ id: "max", label: "最高" },
 						].map((item) => (
 							<button
 								key={item.id}
@@ -816,149 +816,13 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 						))}
 					</div>
 				</div>
-			</section>
+				</section>
 
-			{/* ── 1.5 Third-Party Model Reviewer Card (Actor-Critic) ── */}
-			<section className={`hero-reviewer-card ${!reviewerSettings.enabled ? "disabled" : ""}`}>
-				<div className="hero-model-top">
-					<div className="hero-model-info">
-						<div className="hero-reviewer-avatar">
-							<Shield size={24} />
-						</div>
-						<div className="hero-model-details">
-							<span className="hero-model-tag" style={{ color: "#8b5cf6" }}>
-								<Sparkles size={12} /> 第三方独立模型评审 (Actor-Critic)
-							</span>
-							<span className="hero-model-name">
-								{reviewerSettings.model || "(未指定评审模型)"}
-							</span>
-							<span className="hero-model-provider">
-								服务商: {reviewerSettings.provider || "(跟随模型)"} · {reviewerSettings.enabled ? "状态: 质检拦截已生效" : "状态: 暂未开启 (仅主模型独断)"}
-							</span>
-						</div>
-					</div>
-
-					<div className="hero-model-actions">
-						<button
-							type="button"
-							className={`button ${reviewerSettings.enabled ? "primary" : "secondary"}`}
-							style={{
-								padding: "8px 14px",
-								fontSize: "12px",
-								background: reviewerSettings.enabled ? "#8b5cf6" : undefined,
-								borderColor: reviewerSettings.enabled ? "#8b5cf6" : undefined,
-								color: reviewerSettings.enabled ? "#ffffff" : undefined,
-							}}
-							onClick={() => handleUpdateReviewer({ enabled: !reviewerSettings.enabled })}
-						>
-							{reviewerSettings.enabled ? "✓ 独立评审生效中" : "点击开启评审机制"}
-						</button>
-
-						<div className="hero-select-wrapper">
-							<select
-								className="hero-select"
-								value={reviewerSettings.model || ""}
-								onChange={(e) => {
-									const nextModel = e.target.value;
-									const match = allModels.find((m) => m.id === nextModel);
-									if (match) {
-										void handleSelectReviewerModel(match.id, match.provider);
-									} else {
-										void handleUpdateReviewer({ model: nextModel, enabled: true });
-									}
-								}}
-							>
-								<option value="">选择独立评审模型…</option>
-								{allModels.map((m) => (
-									<option key={`reviewer-${m.provider}/${m.id}`} value={m.id}>
-										{m.name} ({m.provider})
-									</option>
-								))}
-							</select>
-							<ChevronDown size={14} className="hero-select-icon" />
-						</div>
-
-						{reviewerSettings.provider && (
-							<button
-								type="button"
-								className="button secondary"
-								style={{ padding: "8px 12px", fontSize: "12px", display: "flex", alignItems: "center", gap: "6px" }}
-								disabled={pingingId === reviewerSettings.provider}
-								onClick={() => handlePing(reviewerSettings.provider!)}
-								title="测试评审模型服务商连接"
-							>
-								<Activity size={14} className={pingingId === reviewerSettings.provider ? "spin" : ""} />
-								<span>{pingingId === reviewerSettings.provider ? "测试中…" : "连通性测试"}</span>
-							</button>
-						)}
-					</div>
-				</div>
-
-				{reviewerSettings.provider && pingResults[reviewerSettings.provider] && (
-					<div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-						<span className={`latency-pill ${pingResults[reviewerSettings.provider].ok ? "ok" : "fail"}`}>
-							<span className="latency-dot" />
-							{pingResults[reviewerSettings.provider].ok
-								? `评审端点正常 · ${pingResults[reviewerSettings.provider].latencyMs}ms (HTTP ${pingResults[reviewerSettings.provider].status})`
-								: `评审端点异常 · ${pingResults[reviewerSettings.provider].message || "无法访问"}`}
-						</span>
-					</div>
-				)}
-
-				<div className="thinking-budget-row">
-					<div className="thinking-budget-left">
-						<strong>
-							<Shield size={14} /> 评审触发策略 (Review Trigger Mode)
-						</strong>
-						<span>对抗主模型的确认偏误与假装完成，执行双盲质量把关</span>
-					</div>
-					<div className="segmented-pill-group">
-						{[
-							{ id: "code_changes", label: "代码/工具产生变更时质检 (推荐)" },
-							{ id: "always", label: "每轮对话终局均强制审查" },
-						].map((item) => (
-							<button
-								key={item.id}
-								type="button"
-								className={`segmented-pill-btn ${(reviewerSettings.mode || "code_changes") === item.id ? "active" : ""}`}
-								onClick={() => handleUpdateReviewer({ mode: item.id as "code_changes" | "always" })}
-							>
-								{item.label}
-							</button>
-						))}
-					</div>
-				</div>
-
-				<div className="thinking-budget-row" style={{ marginTop: "14px", paddingTop: "14px", borderTop: "1px dashed rgba(168, 85, 247, 0.15)" }}>
-					<div className="thinking-budget-left">
-						<strong>
-							<Zap size={14} /> 评审执行方式 (Execution Pipeline)
-						</strong>
-						<span>后台并发质检秒级交付不阻塞任务，严格门禁会阻断等待</span>
-					</div>
-					<div className="segmented-pill-group">
-						{[
-							{ id: "async", label: "⚡ 后台并发异步质检 (推荐，秒级交付不卡顿)" },
-							{ id: "blocking", label: "🛑 严格门禁同步阻断 (等待质检通过才放行)" },
-						].map((item) => (
-							<button
-								key={item.id}
-								type="button"
-								className={`segmented-pill-btn ${(reviewerSettings.executionMode || "async") === item.id ? "active" : ""}`}
-								onClick={() => handleUpdateReviewer({ executionMode: item.id as "async" | "blocking" })}
-							>
-								{item.label}
-							</button>
-						))}
-					</div>
-				</div>
-			</section>
-
-			{/* ── 2. Configured Providers & Model Pool ── */}
-			<section className="settings-section-card">
-				<div className="settings-section-card-header">
-					<div className="settings-section-card-header-left">
-						<div className="settings-section-card-icon">
+				{/* ── 2. Configured Providers & Model Pool ── */}
+				<section className="settings-section-card settings-model-providers">
+					<div className="settings-section-card-header">
+						<div className="settings-section-card-header-left">
+							<div className="settings-section-card-icon">
 							<Server size={18} />
 						</div>
 						<div className="settings-section-card-title">
@@ -1093,14 +957,21 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 													title="删除服务商"
 													onClick={() => handleDeleteProvider(pId)}
 												>
-													<Trash2 size={14} />
-												</button>
+												<Trash2 size={14} />
+											</button>
 
-												<div style={{ marginLeft: "4px", color: "var(--text-tertiary)" }}>
-													{isExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-												</div>
-											</div>
+											<button
+												type="button"
+												className="icon-button quiet"
+												title={isExpanded ? "收起模型列表" : "展开模型列表"}
+												aria-label={`${isExpanded ? "收起" : "展开"}${pCfg.name || pId}的模型列表`}
+												aria-expanded={isExpanded}
+												onClick={() => toggleExpand(pId)}
+											>
+												{isExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+											</button>
 										</div>
+									</div>
 
 										{/* Provider Expanded Body (Model Pool Grid) */}
 										{isExpanded && (
@@ -1520,17 +1391,158 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 						</div>
 					)}
 				</div>
-			</section>
+				</section>
 
-			{/* ── 3. Vision Fallback Card ── */}
-			<section className="settings-section-card">
-				<div className="settings-section-card-header">
-					<div className="settings-section-card-header-left">
-						<div className="settings-section-card-icon">
+				{/* ── 1.5 Third-Party Model Reviewer Card (Actor-Critic) ── */}
+				<details className="settings-section-card settings-disclosure settings-model-advanced">
+					<summary>独立模型评审<span className="settings-summary-value">{reviewerSettings.enabled ? `已启用 · ${reviewerSettings.model || "未指定模型"}` : "未启用"}</span></summary>
+				<section className={`hero-reviewer-card ${!reviewerSettings.enabled ? "disabled" : ""}`}>
+					<div className="hero-model-top">
+						<div className="hero-model-info">
+							<div className="hero-reviewer-avatar">
+							<Shield size={24} />
+						</div>
+						<div className="hero-model-details">
+							<span className="hero-model-tag" style={{ color: "#8b5cf6" }}>
+								<Sparkles size={12} /> 独立模型评审
+							</span>
+							<span className="hero-model-name">
+								{reviewerSettings.model || "(未指定评审模型)"}
+							</span>
+							<span className="hero-model-provider">
+								服务商: {reviewerSettings.provider || "(跟随模型)"} · {reviewerSettings.enabled ? "状态: 质检拦截已生效" : "状态: 暂未开启 (仅主模型独断)"}
+							</span>
+						</div>
+					</div>
+
+					<div className="hero-model-actions">
+						<button
+							type="button"
+							className={`button ${reviewerSettings.enabled ? "primary" : "secondary"}`}
+							style={{
+								padding: "8px 14px",
+								fontSize: "12px",
+								background: reviewerSettings.enabled ? "#8b5cf6" : undefined,
+								borderColor: reviewerSettings.enabled ? "#8b5cf6" : undefined,
+								color: reviewerSettings.enabled ? "#ffffff" : undefined,
+							}}
+							onClick={() => handleUpdateReviewer({ enabled: !reviewerSettings.enabled })}
+						>
+							{reviewerSettings.enabled ? "关闭评审" : "开启评审"}
+						</button>
+
+						<div className="hero-select-wrapper">
+							<select
+								className="hero-select"
+								value={reviewerSettings.model || ""}
+								onChange={(e) => {
+									const nextModel = e.target.value;
+									const match = allModels.find((m) => m.id === nextModel);
+									if (match) {
+										void handleSelectReviewerModel(match.id, match.provider);
+									} else {
+										void handleUpdateReviewer({ model: nextModel, enabled: true });
+									}
+								}}
+							>
+								<option value="">选择独立评审模型…</option>
+								{allModels.map((m) => (
+									<option key={`reviewer-${m.provider}/${m.id}`} value={m.id}>
+										{m.name} ({m.provider})
+									</option>
+								))}
+							</select>
+							<ChevronDown size={14} className="hero-select-icon" />
+						</div>
+
+						{reviewerSettings.provider && (
+							<button
+								type="button"
+								className="button secondary"
+								style={{ padding: "8px 12px", fontSize: "12px", display: "flex", alignItems: "center", gap: "6px" }}
+								disabled={pingingId === reviewerSettings.provider}
+								onClick={() => handlePing(reviewerSettings.provider!)}
+								title="测试评审模型服务商连接"
+							>
+								<Activity size={14} className={pingingId === reviewerSettings.provider ? "spin" : ""} />
+								<span>{pingingId === reviewerSettings.provider ? "测试中…" : "连通性测试"}</span>
+							</button>
+						)}
+					</div>
+				</div>
+
+				{reviewerSettings.provider && pingResults[reviewerSettings.provider] && (
+					<div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+						<span className={`latency-pill ${pingResults[reviewerSettings.provider].ok ? "ok" : "fail"}`}>
+							<span className="latency-dot" />
+							{pingResults[reviewerSettings.provider].ok
+								? `评审端点正常 · ${pingResults[reviewerSettings.provider].latencyMs}ms (HTTP ${pingResults[reviewerSettings.provider].status})`
+								: `评审端点异常 · ${pingResults[reviewerSettings.provider].message || "无法访问"}`}
+						</span>
+					</div>
+				)}
+
+				<div className="thinking-budget-row">
+					<div className="thinking-budget-left">
+						<strong>
+							<Shield size={14} /> 评审时机
+						</strong>
+						<span>对抗主模型的确认偏误与假装完成，执行双盲质量把关</span>
+					</div>
+					<div className="segmented-pill-group">
+						{[
+							{ id: "code_changes", label: "产生变更时（推荐）" },
+							{ id: "always", label: "每轮对话结束时" },
+						].map((item) => (
+							<button
+								key={item.id}
+								type="button"
+								className={`segmented-pill-btn ${(reviewerSettings.mode || "code_changes") === item.id ? "active" : ""}`}
+								onClick={() => handleUpdateReviewer({ mode: item.id as "code_changes" | "always" })}
+							>
+								{item.label}
+							</button>
+						))}
+					</div>
+				</div>
+
+				<div className="thinking-budget-row" style={{ marginTop: "14px", paddingTop: "14px", borderTop: "1px dashed rgba(168, 85, 247, 0.15)" }}>
+					<div className="thinking-budget-left">
+						<strong>
+							<Zap size={14} /> 执行方式
+						</strong>
+						<span>后台并发质检秒级交付不阻塞任务，严格门禁会阻断等待</span>
+					</div>
+					<div className="segmented-pill-group">
+						{[
+							{ id: "async", label: "后台评审（推荐）" },
+							{ id: "blocking", label: "等待评审通过" },
+						].map((item) => (
+							<button
+								key={item.id}
+								type="button"
+								className={`segmented-pill-btn ${(reviewerSettings.executionMode || "async") === item.id ? "active" : ""}`}
+								onClick={() => handleUpdateReviewer({ executionMode: item.id as "async" | "blocking" })}
+							>
+								{item.label}
+							</button>
+						))}
+						</div>
+					</div>
+				</section>
+				</details>
+
+				{/* ── 3. Vision Fallback Card ── */}
+				<details className="settings-section-card settings-disclosure settings-model-advanced">
+					<summary>视觉辅助回退<span className="settings-summary-value">{visionConfig?.enabled ? "已启用" : "未启用"}</span></summary>
+				<section>
+					<div className="settings-section-card-header">
+						<div className="settings-section-card-header-left">
+							<div className="settings-section-card-icon">
 							<ImageIcon size={18} />
 						</div>
 						<div className="settings-section-card-title">
-							<h3>智谱视觉辅助回退 (GLM Vision Fallback)</h3>
+							<h3>智谱视觉配置</h3>
 							<span>当主力对话模型不支持多模态图片输入时，自动调度 GLM-4.6V 进行图像理解与 OCR</span>
 						</div>
 					</div>
@@ -1594,12 +1606,13 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 						<div style={{ marginTop: "10px", fontSize: "12px", color: "var(--accent)", fontWeight: 500 }}>
 							{visionNotice}
 						</div>
-					)}
-				</div>
-			</section>
+						)}
+					</div>
+				</section>
+				</details>
 
-			{/* ── Modal: Edit / Add Provider ── */}
-			{(editingProviderId || isNewProvider) && (
+				{/* ── Modal: Edit / Add Provider ── */}
+				{(editingProviderId || isNewProvider) && (
 				<div
 					style={{
 						position: "fixed",

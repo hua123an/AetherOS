@@ -38,7 +38,7 @@ impl MemoryAccessRecord {
     pub fn compute_retention(&self, half_life_secs: f32) -> f32 {
         let now = now_epoch_secs();
         let delta_t = (now.saturating_sub(self.last_accessed_at)) as f32;
-        
+
         // 强度强化因子 S：每被重复访问一次，记忆抗衰减强度提升 25% (上限 4.0x)
         let strength = (1.0 + (self.access_count as f32 - 1.0) * 0.25).min(4.0);
         let tau = half_life_secs * strength;
@@ -77,7 +77,7 @@ mod tests {
         rec.last_accessed_at = now_epoch_secs() - 7200; // 模拟 2 小时前
 
         let r1 = rec.compute_retention(3600.0);
-        
+
         // 模拟多次重复 touch 强化记忆
         rec.touch();
         rec.last_accessed_at = now_epoch_secs() - 7200; // 同样放置 2 小时

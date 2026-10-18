@@ -5,6 +5,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, emit } from "@tauri-apps/api/event";
+import { currentPlatform, isMacOS, macOSOnlyChannels } from "./platform";
 
 function safeListen(eventName: string, handler: (payload: any) => void): () => void {
 	let isDisposed = false;
@@ -66,9 +67,12 @@ if (typeof window !== "undefined") {
 
 	(window as any).openpi = {
 		isNative: true,
-		platform: "darwin",
+		platform: currentPlatform,
 
 		invoke: async (channel: string, args?: unknown): Promise<unknown> => {
+			if (!isMacOS && macOSOnlyChannels.has(channel)) {
+				throw new Error(`功能 ${channel} 仅支持 macOS，当前平台为 ${currentPlatform}`);
+			}
 			return await invoke("openpi_invoke", { channel, args: args ?? {} });
 		},
 

@@ -156,6 +156,7 @@ export interface ThemeConfig {
  */
 export function resolveEffectiveMode(mode: ThemeMode): "dark" | "light" {
 	if (mode === "dark") return "dark";
+	if (mode === "system" && typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) return "dark";
 	return "light";
 }
 

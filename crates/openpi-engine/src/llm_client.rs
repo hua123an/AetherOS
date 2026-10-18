@@ -8,8 +8,8 @@ use tracing::{debug, error, warn};
 
 use crate::config::ModelConfig;
 use crate::protocol::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatMessage, FunctionCall,
-    StreamOptions, TokenUsage, ToolCall, ToolDefinition,
+    ChatCompletionChunk, ChatCompletionRequest, ChatMessage, FunctionCall, StreamOptions,
+    TokenUsage, ToolCall, ToolDefinition,
 };
 
 #[derive(Debug, Clone)]
@@ -24,6 +24,7 @@ pub struct AccumulatedResponse {
 #[derive(Clone)]
 pub struct LlmClient {
     client: reqwest::Client,
+    proxy_error: Option<String>,
 }
 
 /// Builds the streaming chat-completion payload.
@@ -94,6 +95,19 @@ pub fn is_reasoning_model(config: &ModelConfig) -> bool {
         || id.contains("o4")
 }
 
+/// Returns whether a completed streamed response may safely dispatch its tool
+/// calls. Some gateways omit `finish_reason` when they send `[DONE]`, so a
+/// missing reason remains compatible after arguments have been validated as
+/// complete JSON. A `stop` reason is not tool authorization: a length cutoff
+/// can leave an apparently valid prefix, and content filtering must never turn
+/// model output into an executable side effect.
+pub fn tool_calls_may_execute(finish_reason: Option<&str>) -> bool {
+    matches!(
+        finish_reason,
+        None | Some("tool_calls") | Some("function_call")
+    )
+}
+
 /// Inspects reasoning text for degenerative autoregressive repetition loops.
 /// Returns Some(pattern) if a repeating cycle is found.
 pub fn detect_reasoning_repetition(text: &str) -> Option<String> {
@@ -111,7 +125,11 @@ pub fn detect_reasoning_repetition(text: &str) -> Option<String> {
     let n = lines.len();
     if n >= 3 {
         // Test single line repeated 4 times consecutively (e.g. "Let me check." x 4)
-        if n >= 4 && lines[n - 1] == lines[n - 2] && lines[n - 2] == lines[n - 3] && lines[n - 3] == lines[n - 4] {
+        if n >= 4
+            && lines[n - 1] == lines[n - 2]
+            && lines[n - 2] == lines[n - 3]
+            && lines[n - 3] == lines[n - 4]
+        {
             return Some(lines[n - 1].to_string());
         }
 
@@ -199,13 +217,33 @@ pub trait StreamEventHandler: Send + Sync {
 
 impl LlmClient {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
+        let proxy = std::fs::read_to_string(crate::config::agent_dir().join("app_settings.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("httpProxy")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+            });
+        let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
             .connect_timeout(Duration::from_secs(15))
-            .tcp_keepalive(Duration::from_secs(60))
-            .build()
-            .expect("Failed to initialize HTTP client");
-        Self { client }
+            .tcp_keepalive(Duration::from_secs(60));
+        let mut proxy_error = None;
+        if let Some(proxy) = proxy {
+            builder = builder.no_proxy();
+            if !proxy.trim().is_empty() {
+                match reqwest::Proxy::all(proxy.trim()) {
+                    Ok(proxy) => builder = builder.proxy(proxy),
+                    Err(e) => proxy_error = Some(format!("invalid configured proxy: {}", e)),
+                }
+            }
+        }
+        let client = builder.build().expect("Failed to initialize HTTP client");
+        Self {
+            client,
+            proxy_error,
+        }
     }
 
     pub async fn stream_chat_completion(
@@ -216,6 +254,9 @@ impl LlmClient {
         cancel_token: CancellationToken,
         handler: &(dyn StreamEventHandler + 'static),
     ) -> Result<AccumulatedResponse> {
+        if let Some(error) = &self.proxy_error {
+            bail!("{}", error);
+        }
         let trimmed_base = config.base_url.trim().trim_end_matches('/');
         let url = if trimmed_base.ends_with("/chat/completions") {
             trimmed_base.to_string()
@@ -240,16 +281,20 @@ impl LlmClient {
             (Some(0.2), None)
         };
 
-        let (dyn_temperature, dyn_top_p) = if let Some(ref map) = config.sampling_params_by_thinking_level {
-            let key = if is_reasoning { "high" } else { "normal" };
-            if let Some(params) = map.get(key) {
-                (params.temperature.or(default_temp), params.top_p.or(default_top_p))
+        let (dyn_temperature, dyn_top_p) =
+            if let Some(ref map) = config.sampling_params_by_thinking_level {
+                let key = if is_reasoning { "high" } else { "normal" };
+                if let Some(params) = map.get(key) {
+                    (
+                        params.temperature.or(default_temp),
+                        params.top_p.or(default_top_p),
+                    )
+                } else {
+                    (default_temp, default_top_p)
+                }
             } else {
                 (default_temp, default_top_p)
-            }
-        } else {
-            (default_temp, default_top_p)
-        };
+            };
 
         let (req_body, mut cache_breakpoint) =
             build_request_body(config, messages, tools, dyn_temperature, dyn_top_p);
@@ -264,7 +309,12 @@ impl LlmClient {
         let mut req_body = req_body;
         while attempts < max_attempts {
             attempts += 1;
-            let req_future = self.client.post(&url).headers(headers.clone()).json(&req_body).send();
+            let req_future = self
+                .client
+                .post(&url)
+                .headers(headers.clone())
+                .json(&req_body)
+                .send();
             let res = tokio::select! {
                 _ = cancel_token.cancelled() => {
                     bail!("LLM request cancelled by user");
@@ -278,7 +328,10 @@ impl LlmClient {
                     if status.is_success() {
                         response_opt = Some(resp);
                         break;
-                    } else if status.as_u16() == 400 && !cache_retry_used && cache_breakpoint.is_some() {
+                    } else if status.as_u16() == 400
+                        && !cache_retry_used
+                        && cache_breakpoint.is_some()
+                    {
                         // A provider that validates strictly can reject the
                         // non-standard `cache_control` field. Roll it back and
                         // retry once so caching never becomes an outage — but
@@ -298,9 +351,21 @@ impl LlmClient {
                              Set \"promptCache\": \"off\" on this provider to avoid the extra round trip."
                         );
                         continue;
-                    } else if (status.as_u16() == 502 || status.as_u16() == 503 || status.as_u16() == 504 || status.as_u16() == 429) && attempts < max_attempts {
+                    } else if (status.as_u16() == 502
+                        || status.as_u16() == 503
+                        || status.as_u16() == 504
+                        || status.as_u16() == 429)
+                        && attempts < max_attempts
+                    {
                         let err_body = resp.text().await.unwrap_or_default();
-                        warn!("LLM API transient error {} (attempt {}/{}): {}, retrying in {}ms...", status, attempts, max_attempts, err_body, attempts * 1500);
+                        warn!(
+                            "LLM API transient error {} (attempt {}/{}): {}, retrying in {}ms...",
+                            status,
+                            attempts,
+                            max_attempts,
+                            err_body,
+                            attempts * 1500
+                        );
                         tokio::time::sleep(Duration::from_millis(1500 * attempts as u64)).await;
                         continue;
                     } else {
@@ -311,7 +376,13 @@ impl LlmClient {
                 }
                 Err(err) => {
                     if attempts < max_attempts && (err.is_timeout() || err.is_connect()) {
-                        warn!("LLM network error (attempt {}/{}): {}, retrying in {}ms...", attempts, max_attempts, err, attempts * 1500);
+                        warn!(
+                            "LLM network error (attempt {}/{}): {}, retrying in {}ms...",
+                            attempts,
+                            max_attempts,
+                            err,
+                            attempts * 1500
+                        );
                         tokio::time::sleep(Duration::from_millis(1500 * attempts as u64)).await;
                         continue;
                     } else {
@@ -321,10 +392,12 @@ impl LlmClient {
             }
         }
 
-        let response = response_opt.ok_or_else(|| anyhow::anyhow!("LLM request failed after {} attempts", max_attempts))?;
+        let response = response_opt
+            .ok_or_else(|| anyhow::anyhow!("LLM request failed after {} attempts", max_attempts))?;
 
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut received_bytes = 0usize;
 
         let mut accumulated_text = String::new();
         let mut accumulated_reasoning = String::new();
@@ -333,8 +406,11 @@ impl LlmClient {
         // Streaming tool calls are accumulated in arrival order. `index` is only a
         // grouping hint, and some OpenAI-compatible gateways reuse the same index
         // (often 0) for every call — so we additionally split by `id` to avoid
-        // merging distinct calls into a single broken invocation.
+        // merging distinct calls into a single broken invocation. Metadata is
+        // validated while streaming so malformed batches are rejected before the
+        // agent can execute any tool.
         let mut tool_calls_map: HashMap<usize, usize> = HashMap::new(); // stream index -> position in tool_calls_vec
+        let mut tool_call_ids: HashMap<String, usize> = HashMap::new(); // id -> stream index
         let mut tool_calls_vec: Vec<(String, String, String)> = Vec::new(); // (id, name, args)
         let mut finish_reason: Option<String> = None;
         let mut usage: Option<TokenUsage> = None;
@@ -342,6 +418,7 @@ impl LlmClient {
         let mut in_reasoning = false;
         let mut in_text = false;
         let mut stream_done = false;
+        let mut saw_finish_or_done = false;
 
         'stream_loop: while let Some(chunk_res) = tokio::select! {
             _ = cancel_token.cancelled() => {
@@ -361,22 +438,33 @@ impl LlmClient {
             }
         } {
             let chunk = chunk_res.context("Error reading response stream chunk from LLM")?;
-            let chunk_str = String::from_utf8_lossy(&chunk);
-            buffer.push_str(&chunk_str);
+            // SSE is byte framed: a UTF-8 codepoint may be split across HTTP chunks.
+            // Keep bytes until a complete line, then decode strictly (never lossy).
+            received_bytes = received_bytes.saturating_add(chunk.len());
+            if received_bytes > 32 * 1024 * 1024
+                || buffer.len().saturating_add(chunk.len()) > 2 * 1024 * 1024
+            {
+                bail!("LLM stream exceeded response/frame safety size limit");
+            }
+            buffer.extend_from_slice(&chunk);
 
-            while let Some(newline_pos) = buffer.find('\n') {
-                let line = buffer[..newline_pos].trim_end_matches('\r').to_string();
-                buffer.drain(..=newline_pos);
+            while let Some(newline_pos) = buffer.iter().position(|b| *b == b'\n') {
+                let line_bytes: Vec<u8> = buffer.drain(..=newline_pos).collect();
+                let line = std::str::from_utf8(&line_bytes[..line_bytes.len() - 1])
+                    .context("LLM SSE contained invalid UTF-8")?
+                    .trim_end_matches('\r')
+                    .to_string();
 
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with(':') {
                     continue;
                 }
 
-                if let Some(data) = trimmed.strip_prefix("data: ") {
+                if let Some(data) = trimmed.strip_prefix("data:") {
                     let data = data.trim();
                     if data == "[DONE]" {
                         stream_done = true;
+                        saw_finish_or_done = true;
                         break;
                     }
 
@@ -388,8 +476,13 @@ impl LlmClient {
 
                             for choice in chunk.choices {
                                 if let Some(fr) = choice.finish_reason {
-                                    if fr == "stop" || fr == "length" || fr == "tool_calls" || fr == "function_call" {
+                                    if fr == "stop"
+                                        || fr == "length"
+                                        || fr == "tool_calls"
+                                        || fr == "function_call"
+                                    {
                                         stream_done = true;
+                                        saw_finish_or_done = true;
                                     }
                                     finish_reason = Some(fr);
                                 }
@@ -413,13 +506,14 @@ impl LlmClient {
 
                                         // Safety guard 1: Check for degenerative repetition loop
                                         if accumulated_reasoning.len() > 60 {
-                                            if let Some(pat) = detect_reasoning_repetition(&accumulated_reasoning) {
+                                            if let Some(pat) =
+                                                detect_reasoning_repetition(&accumulated_reasoning)
+                                            {
                                                 warn!(
                                                     "OpenPI Guard: Degenerative reasoning repetition loop detected (pattern: {:?}). Breaking stream early.",
                                                     pat
                                                 );
                                                 loop_detected_pattern = Some(pat);
-                                                stream_done = true;
                                                 break 'stream_loop;
                                             }
                                         }
@@ -428,7 +522,6 @@ impl LlmClient {
                                         if let Some(st) = reasoning_start_time {
                                             if st.elapsed().as_secs() >= 75 {
                                                 warn!("OpenPI Guard: Reasoning stream exceeded 75s budget. Breaking stream early.");
-                                                stream_done = true;
                                                 break 'stream_loop;
                                             }
                                         }
@@ -436,7 +529,6 @@ impl LlmClient {
                                         // Safety guard 3: Reasoning character cap (40k chars)
                                         if accumulated_reasoning.len() >= 40_000 {
                                             warn!("OpenPI Guard: Reasoning stream exceeded 40,000 characters cap. Breaking stream early.");
-                                            stream_done = true;
                                             break 'stream_loop;
                                         }
                                     }
@@ -470,9 +562,14 @@ impl LlmClient {
                                     }
 
                                     for tc in tcs {
-                                        let incoming_id = tc.id.clone().filter(|s| !s.is_empty());
-
                                         let existing = tool_calls_map.get(&tc.index).copied();
+                                        let existing_id =
+                                            existing.map(|pos| tool_calls_vec[pos].0.as_str());
+                                        let incoming_id = validate_tool_call_metadata(
+                                            &tc,
+                                            existing_id,
+                                            &tool_call_ids,
+                                        )?;
                                         // A new tool call has started when the incoming id
                                         // differs from the entry currently owning this index.
                                         let starts_new = matches!(
@@ -484,17 +581,28 @@ impl LlmClient {
                                             Some(existing_pos) if !starts_new => existing_pos,
                                             _ => {
                                                 let p = tool_calls_vec.len();
-                                                let id = incoming_id.clone().unwrap_or_else(|| {
-                                                    format!("call_{}_{}", tc.index, uuid::Uuid::new_v4().simple())
-                                                });
-                                                tool_calls_vec.push((id, String::new(), String::new()));
+                                                let id = incoming_id.clone().ok_or_else(|| {
+                                                    anyhow::anyhow!(
+                                                        "LLM returned a new tool call at index {} without an id",
+                                                        tc.index
+                                                    )
+                                                })?;
+                                                tool_calls_vec.push((
+                                                    id,
+                                                    String::new(),
+                                                    String::new(),
+                                                ));
                                                 tool_calls_map.insert(tc.index, p);
+                                                tool_call_ids
+                                                    .insert(tool_calls_vec[p].0.clone(), tc.index);
                                                 p
                                             }
                                         };
 
                                         if let Some(id) = incoming_id {
                                             tool_calls_vec[pos].0 = id;
+                                            tool_call_ids
+                                                .insert(tool_calls_vec[pos].0.clone(), tc.index);
                                         }
 
                                         if let Some(fn_call) = tc.function {
@@ -503,14 +611,20 @@ impl LlmClient {
                                                     tool_calls_vec[pos].1.push_str(&name);
                                                     let id = tool_calls_vec[pos].0.clone();
                                                     let acc_name = tool_calls_vec[pos].1.clone();
-                                                    handler.on_tool_call_start(tc.index, &id, &acc_name);
+                                                    handler.on_tool_call_start(
+                                                        tc.index, &id, &acc_name,
+                                                    );
                                                 }
                                             }
                                             if let Some(args_chunk) = fn_call.arguments {
                                                 if !args_chunk.is_empty() {
                                                     tool_calls_vec[pos].2.push_str(&args_chunk);
                                                     let id = tool_calls_vec[pos].0.clone();
-                                                    handler.on_tool_call_delta(tc.index, &id, &args_chunk);
+                                                    handler.on_tool_call_delta(
+                                                        tc.index,
+                                                        &id,
+                                                        &args_chunk,
+                                                    );
                                                 }
                                             }
                                         }
@@ -519,7 +633,7 @@ impl LlmClient {
                             }
                         }
                         Err(e) => {
-                            warn!("Failed to parse SSE JSON chunk: {} (raw: {})", e, data);
+                            bail!("Invalid LLM SSE JSON chunk: {} (raw: {})", e, data);
                         }
                     }
                 }
@@ -533,16 +647,24 @@ impl LlmClient {
         if let Some(ref pat) = loop_detected_pattern {
             clean_repetitive_reasoning_tail(&mut accumulated_reasoning, pat);
         } else if accumulated_reasoning.len() >= 40_000 {
-            accumulated_reasoning.push_str("\n\n[OpenPI Guard: Terminated excessive thinking (budget cap reached)]");
-        } else if reasoning_start_time.map(|st| st.elapsed().as_secs() >= 75).unwrap_or(false)
+            accumulated_reasoning
+                .push_str("\n\n[OpenPI Guard: Terminated excessive thinking (budget cap reached)]");
+        } else if reasoning_start_time
+            .map(|st| st.elapsed().as_secs() >= 75)
+            .unwrap_or(false)
             && accumulated_text.is_empty()
             && tool_calls_vec.is_empty()
         {
-            accumulated_reasoning.push_str("\n\n[OpenPI Guard: Terminated excessive thinking (75s time budget reached)]");
+            accumulated_reasoning.push_str(
+                "\n\n[OpenPI Guard: Terminated excessive thinking (75s time budget reached)]",
+            );
         }
 
-        if !stream_done && accumulated_text.is_empty() && tool_calls_vec.is_empty() {
-            bail!("LLM stream closed prematurely by provider without returning any content or tool calls");
+        if !saw_finish_or_done {
+            bail!("LLM stream closed without finish_reason or [DONE]");
+        }
+        if accumulated_text.is_empty() && tool_calls_vec.is_empty() {
+            bail!("LLM completed without returning any content or tool calls");
         }
 
         if in_reasoning {
@@ -555,6 +677,14 @@ impl LlmClient {
         // Notify tool call ends (arrival order, which matches the model's call order)
         let mut tool_calls = Vec::new();
         for (index, (id, name, args)) in tool_calls_vec.into_iter().enumerate() {
+            if name.trim().is_empty() {
+                bail!("LLM returned a tool call with an empty function name");
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&args)
+                .with_context(|| format!("invalid JSON arguments for tool {}", name))?;
+            if !parsed.is_object() {
+                bail!("tool {} arguments must be a complete JSON object", name);
+            }
             handler.on_tool_call_end(index, &id);
             tool_calls.push(ToolCall {
                 id,
@@ -587,7 +717,9 @@ impl Default for LlmClient {
 /// else must NOT trigger the rollback retry (an unrelated 400 should fail fast).
 fn is_cache_rejection(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
-    lower.contains("cache_control") || lower.contains("cach_control") || lower.contains("cachecontrol")
+    lower.contains("cache_control")
+        || lower.contains("cach_control")
+        || lower.contains("cachecontrol")
 }
 
 #[cfg(test)]
@@ -621,7 +753,13 @@ mod prompt_cache_tests {
 
     #[test]
     fn cache_breakpoint_lands_on_the_system_message_only() {
-        let (body, mark) = build_request_body(&model(PromptCacheMode::Auto), messages(), None, Some(0.2), None);
+        let (body, mark) = build_request_body(
+            &model(PromptCacheMode::Auto),
+            messages(),
+            None,
+            Some(0.2),
+            None,
+        );
         assert!(mark.is_some());
         let v = serde_json::to_value(&body).unwrap();
         assert_eq!(
@@ -637,26 +775,35 @@ mod prompt_cache_tests {
 
     #[test]
     fn prompt_cache_off_sends_no_breakpoint() {
-        let (body, mark) = build_request_body(&model(PromptCacheMode::Off), messages(), None, None, None);
+        let (body, mark) =
+            build_request_body(&model(PromptCacheMode::Off), messages(), None, None, None);
         assert!(mark.is_none());
         let v = serde_json::to_value(&body).unwrap();
-        assert_eq!(v["messages"][0]["content"], serde_json::json!("system prompt"));
+        assert_eq!(
+            v["messages"][0]["content"],
+            serde_json::json!("system prompt")
+        );
         assert!(v.to_string().find("cache_control").is_none());
     }
 
     #[test]
     fn rolling_the_breakpoint_back_restores_the_original_payload() {
-        let (mut body, mark) = build_request_body(&model(PromptCacheMode::Auto), messages(), None, None, None);
+        let (mut body, mark) =
+            build_request_body(&model(PromptCacheMode::Auto), messages(), None, None, None);
         let (idx, original) = mark.expect("breakpoint should be set");
         body.messages[idx] = original;
         let v = serde_json::to_value(&body).unwrap();
-        assert_eq!(v["messages"][0]["content"], serde_json::json!("system prompt"));
+        assert_eq!(
+            v["messages"][0]["content"],
+            serde_json::json!("system prompt")
+        );
     }
 
     #[test]
     fn a_conversation_without_a_system_message_is_untouched() {
         let msgs = vec![ChatMessage::user("hello"), ChatMessage::assistant("hi")];
-        let (body, mark) = build_request_body(&model(PromptCacheMode::Auto), msgs, None, None, None);
+        let (body, mark) =
+            build_request_body(&model(PromptCacheMode::Auto), msgs, None, None, None);
         assert!(mark.is_none());
         let v = serde_json::to_value(&body).unwrap();
         assert!(v.to_string().find("cache_control").is_none());
@@ -708,7 +855,10 @@ Go.\n\
 Let me write.";
 
         let detected = detect_reasoning_repetition(repetition_sample);
-        assert!(detected.is_some(), "Should detect the 4-line 3-cycle repetition loop");
+        assert!(
+            detected.is_some(),
+            "Should detect the 4-line 3-cycle repetition loop"
+        );
         let pattern = detected.unwrap();
         assert!(pattern.contains("OK."));
         assert!(pattern.contains("Let me write."));
@@ -737,7 +887,8 @@ Let me write.";
 
     #[test]
     fn test_detect_substring_inline_repetition() {
-        let text = "Initial steps. Hello world from loop! Hello world from loop! Hello world from loop! ";
+        let text =
+            "Initial steps. Hello world from loop! Hello world from loop! Hello world from loop! ";
         let detected = detect_reasoning_repetition(text);
         assert!(detected.is_some());
         assert!(detected.unwrap().contains("Hello world from loop!"));
@@ -758,8 +909,121 @@ fn only_cache_related_400s_trigger_the_rollback_retry() {
     assert!(is_cache_rejection(
         r#"{"error":{"message":"cache_control: Field 'content[0].cache_control' is not supported"}}"#
     ));
-    assert!(is_cache_rejection("Invalid request: unknown field cachecontrol"));
+    assert!(is_cache_rejection(
+        "Invalid request: unknown field cachecontrol"
+    ));
     // Unrelated 400s must fail fast instead of burning a retry round trip.
-    assert!(!is_cache_rejection(r#"{"error":{"message":"max_tokens is too large"}}"#));
+    assert!(!is_cache_rejection(
+        r#"{"error":{"message":"max_tokens is too large"}}"#
+    ));
     assert!(!is_cache_rejection(""));
+}
+
+/// Validate the metadata that identifies one streamed tool call.
+///
+/// Providers may omit `id` and `type` on continuation chunks, but a new call
+/// must have an id and every supplied type must be the supported `function`
+/// type. An id is globally unique within one response, not merely unique per
+/// stream index.
+fn validate_tool_call_metadata(
+    tc: &crate::protocol::ChunkToolCall,
+    existing_id: Option<&str>,
+    id_owners: &HashMap<String, usize>,
+) -> Result<Option<String>> {
+    if let Some(kind) = tc.r#type.as_deref() {
+        if kind != "function" {
+            bail!("LLM returned unsupported tool call type `{kind}`");
+        }
+    }
+    let incoming_id = tc.id.clone().filter(|id| !id.is_empty());
+    if incoming_id.is_none() && existing_id.is_none() {
+        bail!(
+            "LLM returned a new tool call at index {} without an id",
+            tc.index
+        );
+    }
+    if let Some(id) = incoming_id.as_deref() {
+        if let Some(owner) = id_owners.get(id) {
+            if *owner != tc.index || existing_id != Some(id) {
+                bail!(
+                    "LLM reused tool call id `{id}` at indices {} and {}",
+                    owner,
+                    tc.index
+                );
+            }
+        }
+    }
+    Ok(incoming_id)
+}
+
+#[cfg(test)]
+mod tool_dispatch_safety_tests {
+    use super::{tool_calls_may_execute, validate_tool_call_metadata};
+    use crate::protocol::ChunkToolCall;
+    use std::collections::HashMap;
+
+    #[test]
+    fn rejects_unknown_type_and_missing_new_id() {
+        let mut owners = HashMap::new();
+        let unknown = ChunkToolCall {
+            index: 0,
+            id: Some("call-1".into()),
+            r#type: Some("evil".into()),
+            function: None,
+        };
+        assert!(validate_tool_call_metadata(&unknown, None, &owners).is_err());
+        let missing = ChunkToolCall {
+            index: 0,
+            id: None,
+            r#type: Some("function".into()),
+            function: None,
+        };
+        assert!(validate_tool_call_metadata(&missing, None, &owners).is_err());
+        owners.insert("call-1".into(), 0);
+        let continuation = ChunkToolCall {
+            index: 0,
+            id: None,
+            r#type: None,
+            function: None,
+        };
+        assert_eq!(
+            validate_tool_call_metadata(&continuation, Some("call-1"), &owners).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_id_on_different_index_but_allows_index_split() {
+        let mut owners = HashMap::new();
+        owners.insert("call-1".into(), 0);
+        let duplicate = ChunkToolCall {
+            index: 1,
+            id: Some("call-1".into()),
+            r#type: Some("function".into()),
+            function: None,
+        };
+        assert!(validate_tool_call_metadata(&duplicate, None, &owners).is_err());
+        let second = ChunkToolCall {
+            index: 1,
+            id: Some("call-2".into()),
+            r#type: Some("function".into()),
+            function: None,
+        };
+        assert_eq!(
+            validate_tool_call_metadata(&second, None, &owners).unwrap(),
+            Some("call-2".into())
+        );
+    }
+
+    #[test]
+    fn only_complete_or_compatibility_finish_reasons_can_dispatch_tools() {
+        assert!(tool_calls_may_execute(Some("tool_calls")));
+        assert!(tool_calls_may_execute(Some("function_call")));
+        assert!(!tool_calls_may_execute(Some("stop")));
+        // A few OpenAI-compatible gateways send [DONE] without a reason.
+        assert!(tool_calls_may_execute(None));
+        assert!(!tool_calls_may_execute(Some("length")));
+        assert!(!tool_calls_may_execute(Some("content_filter")));
+        assert!(!tool_calls_may_execute(Some("other")));
+    }
 }

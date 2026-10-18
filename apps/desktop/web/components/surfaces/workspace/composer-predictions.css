@@ -1,0 +1,7 @@
+.composer-predictions { min-width: 0; }
+.composer-predictions-control { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px 0; font-size: 11px; color: var(--text-muted, #777); }
+.composer-predictions-control button, .composer-prediction-actions button { border: 1px solid var(--border, #ddd); border-radius: 6px; padding: 3px 7px; background: var(--bg-elevated, transparent); color: var(--text-secondary, inherit); font: inherit; cursor: pointer; }
+.composer-predictions button:focus-visible { outline: 2px solid var(--accent, #5075dc); outline-offset: 2px; }
+.composer-prediction { margin: 8px 12px 0; padding: 10px; border: 1px dashed var(--border, #ddd); border-radius: 8px; background: var(--accent-soft, transparent); }
+.composer-prediction p { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-secondary, inherit); font-size: 13px; line-height: 1.5; }
+.composer-prediction-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--text-muted, #777); }

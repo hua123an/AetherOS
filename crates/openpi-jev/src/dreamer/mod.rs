@@ -1,16 +1,16 @@
-pub mod types;
-pub mod tree;
-pub mod simulator;
-pub mod scheduler;
 pub mod evaluator;
 pub mod parser;
+pub mod scheduler;
+pub mod simulator;
+pub mod tree;
+pub mod types;
 
-pub use types::*;
-pub use tree::DiscoveryTree;
-pub use simulator::ReplaySimulator;
-pub use scheduler::DynamicPortfolioScheduler;
 pub use evaluator::{ParetoEvaluator, ParetoMetrics};
 pub use parser::SessionTreeParser;
+pub use scheduler::DynamicPortfolioScheduler;
+pub use simulator::ReplaySimulator;
+pub use tree::DiscoveryTree;
+pub use types::*;
 
 /// 顶层做梦引擎：协调模拟器、调度器与评估器完成离线自我演化闭环
 pub struct DreamerEngine {
@@ -131,9 +131,14 @@ impl DreamerEngine {
 
     /// 超参数做梦网格与连续混合搜索：
     /// 结合离散候选与黄金分割连续寻优，严格获取 Pareto 最优解
-    pub fn sweep_best_beta(&self, tree: &DiscoveryTree, candidate_betas: &[f64]) -> (f64, ParetoMetrics) {
+    pub fn sweep_best_beta(
+        &self,
+        tree: &DiscoveryTree,
+        candidate_betas: &[f64],
+    ) -> (f64, ParetoMetrics) {
         // 先运行黄金分割连续寻优获得高精度基准
-        let (mut best_beta, mut best_metrics) = self.find_optimal_beta_golden_section(tree, 0.02, 15);
+        let (mut best_beta, mut best_metrics) =
+            self.find_optimal_beta_golden_section(tree, 0.02, 15);
 
         // 如果用户提供了指定的离散 candidate_betas，也一同纳入比对
         for &beta in candidate_betas {
@@ -174,15 +179,18 @@ impl DreamerEngine {
     /// 为多棵树的集合联合寻找最大化平均 ParetoReward 的最优 Beta*
     pub fn optimize_beta_for_trees(&self, trees: &[&DiscoveryTree]) -> (f64, ParetoMetrics) {
         if trees.is_empty() {
-            return (0.5, ParetoMetrics {
-                discovery_quality: 0.0,
-                total_probes: 0,
-                decision_rounds: 0,
-                parallelism_efficiency: 0.0,
-                total_churn: 0,
-                counterfactual_speedup: 1.0,
-                pareto_reward: 0.0,
-            });
+            return (
+                0.5,
+                ParetoMetrics {
+                    discovery_quality: 0.0,
+                    total_probes: 0,
+                    decision_rounds: 0,
+                    parallelism_efficiency: 0.0,
+                    total_churn: 0,
+                    counterfactual_speedup: 1.0,
+                    pareto_reward: 0.0,
+                },
+            );
         }
 
         let eval_group = |beta: f64| -> (f64, ParetoMetrics) {
@@ -208,7 +216,11 @@ impl DreamerEngine {
                 discovery_quality: total_quality / n,
                 total_probes: (total_probes as f64 / n).round() as usize,
                 decision_rounds: (total_rounds as f64 / n).round() as usize,
-                parallelism_efficiency: if total_rounds == 0 { 0.0 } else { total_probes as f64 / total_rounds as f64 },
+                parallelism_efficiency: if total_rounds == 0 {
+                    0.0
+                } else {
+                    total_probes as f64 / total_rounds as f64
+                },
                 total_churn: (total_churn as f64 / n).round() as usize,
                 counterfactual_speedup: if n > 0.0 { total_speedup / n } else { 1.0 },
                 pareto_reward: total_reward / n,
@@ -278,26 +290,64 @@ mod tests {
 
         // 分支 1：前 2 步成功，第 3 步达到高分
         let b1_s1 = DiscoveryNode::new(
-            "b1_1", Some("root".into()), 1, 1, "cargo check", "Checked ok", 0.3, FailureClass::Ok, 50
+            "b1_1",
+            Some("root".into()),
+            1,
+            1,
+            "cargo check",
+            "Checked ok",
+            0.3,
+            FailureClass::Ok,
+            50,
         );
         let b1_s2 = DiscoveryNode::new(
-            "b1_2", Some("b1_1".into()), 1, 2, "cargo build", "Build ok", 0.6, FailureClass::Ok, 120
+            "b1_2",
+            Some("b1_1".into()),
+            1,
+            2,
+            "cargo build",
+            "Build ok",
+            0.6,
+            FailureClass::Ok,
+            120,
         );
         let b1_s3 = DiscoveryNode::new(
-            "b1_3", Some("b1_2".into()), 1, 3, "cargo test", "all 10 tests passed", 1.0, FailureClass::Ok, 200
+            "b1_3",
+            Some("b1_2".into()),
+            1,
+            3,
+            "cargo test",
+            "all 10 tests passed",
+            1.0,
+            FailureClass::Ok,
+            200,
         );
 
         // 分支 2：第 1 步遇到实现级小 Bug (语法错误)，第 2 步修复成功
         let b2_s1 = DiscoveryNode::new(
-            "b2_1", Some("root".into()), 2, 1, "python run.py", "SyntaxError: invalid syntax", 0.0,
+            "b2_1",
+            Some("root".into()),
+            2,
+            1,
+            "python run.py",
+            "SyntaxError: invalid syntax",
+            0.0,
             FailureClass::RepairableImplementation {
                 reason: "Syntax error".into(),
-                error_sample: "SyntaxError".into()
+                error_sample: "SyntaxError".into(),
             },
-            40
+            40,
         );
         let b2_s2 = DiscoveryNode::new(
-            "b2_2", Some("b2_1".into()), 2, 2, "python fix.py", "test result: ok", 0.95, FailureClass::Ok, 90
+            "b2_2",
+            Some("b2_1".into()),
+            2,
+            2,
+            "python fix.py",
+            "test result: ok",
+            0.95,
+            FailureClass::Ok,
+            90,
         );
 
         tree.add_node(b1_s1).unwrap();
@@ -320,7 +370,10 @@ mod tests {
         // 3. 做梦网格搜索最佳 Beta
         let candidate_betas = vec![0.2, 0.5, 0.8];
         let (best_beta, best_metrics) = engine.sweep_best_beta(&tree, &candidate_betas);
-        println!("最佳 Beta: {}, 收益: {}", best_beta, best_metrics.pareto_reward);
+        println!(
+            "最佳 Beta: {}, 收益: {}",
+            best_beta, best_metrics.pareto_reward
+        );
         assert!(best_metrics.pareto_reward > 0.0);
     }
 
@@ -341,15 +394,38 @@ mod tests {
     #[test]
     fn test_golden_section_continuous_optimization() {
         let mut tree = DiscoveryTree::new("root_gs");
-        let n1 = DiscoveryNode::new("n1", Some("root_gs".into()), 1, 1, "cargo check", "ok", 0.5, FailureClass::Ok, 50);
-        let n2 = DiscoveryNode::new("n2", Some("n1".into()), 1, 2, "cargo test", "ok", 1.0, FailureClass::Ok, 80);
+        let n1 = DiscoveryNode::new(
+            "n1",
+            Some("root_gs".into()),
+            1,
+            1,
+            "cargo check",
+            "ok",
+            0.5,
+            FailureClass::Ok,
+            50,
+        );
+        let n2 = DiscoveryNode::new(
+            "n2",
+            Some("n1".into()),
+            1,
+            2,
+            "cargo test",
+            "ok",
+            1.0,
+            FailureClass::Ok,
+            80,
+        );
         tree.add_node(n1).unwrap();
         tree.add_node(n2).unwrap();
 
         let engine = DreamerEngine::new(2);
         let (beta_opt, metrics) = engine.find_optimal_beta_golden_section(&tree, 0.02, 15);
 
-        println!("连续最优 Beta*: {:.4}, 对应奖励: {:.4}", beta_opt, metrics.pareto_reward);
+        println!(
+            "连续最优 Beta*: {:.4}, 对应奖励: {:.4}",
+            beta_opt, metrics.pareto_reward
+        );
         assert!((0.0..=1.0).contains(&beta_opt));
         assert!(metrics.pareto_reward > 0.0);
     }
@@ -358,20 +434,43 @@ mod tests {
     fn test_mdl_churn_penalty() {
         // 创建两棵树：一棵大改动（churn=500），一棵精准手术（churn=5）
         let mut tree_clean = DiscoveryTree::new("root_clean");
-        let node_clean = DiscoveryNode::new("c1", Some("root_clean".into()), 1, 1, "edit file.rs", "ok", 1.0, FailureClass::Ok, 50)
-            .with_churn(5);
+        let node_clean = DiscoveryNode::new(
+            "c1",
+            Some("root_clean".into()),
+            1,
+            1,
+            "edit file.rs",
+            "ok",
+            1.0,
+            FailureClass::Ok,
+            50,
+        )
+        .with_churn(5);
         tree_clean.add_node(node_clean).unwrap();
 
         let mut tree_bloated = DiscoveryTree::new("root_bloated");
-        let node_bloated = DiscoveryNode::new("b1", Some("root_bloated".into()), 1, 1, "edit file.rs", "ok", 1.0, FailureClass::Ok, 50)
-            .with_churn(500);
+        let node_bloated = DiscoveryNode::new(
+            "b1",
+            Some("root_bloated".into()),
+            1,
+            1,
+            "edit file.rs",
+            "ok",
+            1.0,
+            FailureClass::Ok,
+            50,
+        )
+        .with_churn(500);
         tree_bloated.add_node(node_bloated).unwrap();
 
         let engine = DreamerEngine::new(2);
         let m_clean = engine.dream_and_evaluate(&tree_clean, 0.5);
         let m_bloated = engine.dream_and_evaluate(&tree_bloated, 0.5);
 
-        println!("精简改动奖励: {:.4}, 膨胀改动奖励: {:.4}", m_clean.pareto_reward, m_bloated.pareto_reward);
+        println!(
+            "精简改动奖励: {:.4}, 膨胀改动奖励: {:.4}",
+            m_clean.pareto_reward, m_bloated.pareto_reward
+        );
         // 精简代码方案获得的 Pareto 奖励必须严格高于大面积膨胀方案
         assert!(m_clean.pareto_reward > m_bloated.pareto_reward);
         assert_eq!(m_clean.total_churn, 5);
@@ -381,11 +480,32 @@ mod tests {
     #[test]
     fn test_contextual_beta_clustering() {
         let mut tree_fix = DiscoveryTree::new("fix_root").with_context(TaskContext::QuickFix);
-        let n_fix = DiscoveryNode::new("f1", Some("fix_root".into()), 1, 1, "fix syntax", "ok", 0.95, FailureClass::Ok, 30);
+        let n_fix = DiscoveryNode::new(
+            "f1",
+            Some("fix_root".into()),
+            1,
+            1,
+            "fix syntax",
+            "ok",
+            0.95,
+            FailureClass::Ok,
+            30,
+        );
         tree_fix.add_node(n_fix).unwrap();
 
-        let mut tree_refactor = DiscoveryTree::new("refactor_root").with_context(TaskContext::Refactor);
-        let n_refactor = DiscoveryNode::new("r1", Some("refactor_root".into()), 1, 1, "refactor arch", "ok", 0.90, FailureClass::Ok, 120);
+        let mut tree_refactor =
+            DiscoveryTree::new("refactor_root").with_context(TaskContext::Refactor);
+        let n_refactor = DiscoveryNode::new(
+            "r1",
+            Some("refactor_root".into()),
+            1,
+            1,
+            "refactor arch",
+            "ok",
+            0.90,
+            FailureClass::Ok,
+            120,
+        );
         tree_refactor.add_node(n_refactor).unwrap();
 
         let engine = DreamerEngine::new(2);

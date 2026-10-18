@@ -23,6 +23,7 @@ interface AboutTabProps {
 
 export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 	const [toolsExpanded, setToolsExpanded] = useState(false);
+	const [advancedExpanded, setAdvancedExpanded] = useState(false);
 	const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
 	const [checkResult, setCheckResult] = useState<RuntimeUpdateCheckResult | null>(null);
 	const [checking, setChecking] = useState(false);
@@ -149,8 +150,8 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 							<Shield size={18} />
 						</div>
 						<div className="settings-section-card-title">
-							<h3>关于 OpenPI Desktop</h3>
-							<span>下一代全自主开源智能体编程开发工作台</span>
+								<h3>关于 OpenPI</h3>
+								<span>版本信息与项目主页</span>
 						</div>
 					</div>
 				</div>
@@ -158,16 +159,16 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 				<div className="settings-section-card-body">
 					<div className="setting-item-row">
 						<div className="setting-item-meta">
-							<strong>客户端版本 (Client Shell)</strong>
-							<span>OpenPI Desktop v1.0.0 (Tauri 2.x + Rust Native)</span>
+								<strong>客户端版本</strong>
+								<span>OpenPI Desktop v1.0.0</span>
 						</div>
 						<span className="provider-badge active">正式版</span>
 					</div>
 
 					<div className="setting-item-row">
 						<div className="setting-item-meta">
-							<strong>开源协议与主页 (Open Source)</strong>
-							<span>GitHub 社区持续维护与更新</span>
+								<strong>开源项目</strong>
+								<span>在 GitHub 查看源码与更新</span>
 						</div>
 						<a
 							href="https://github.com/janehuaan/OpenPI"
@@ -184,7 +185,25 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 				</div>
 			</section>
 
-			{/* ── Jev System 1 Decision Engine ── */}
+				<section className="settings-section-card">
+					<button
+						type="button"
+						className="settings-section-card-header"
+						aria-expanded={advancedExpanded}
+						onClick={() => setAdvancedExpanded((expanded) => !expanded)}
+						style={{ width: "100%", border: 0, textAlign: "left", cursor: "pointer" }}
+					>
+						<div className="settings-section-card-header-left">
+							<div className="settings-section-card-icon"><Wrench size={18} /></div>
+							<div className="settings-section-card-title">
+								<h3>高级与诊断</h3>
+								<span>Jev 状态、运行时更新与底层工具</span>
+							</div>
+						</div>
+						{advancedExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+					</button>
+					{advancedExpanded && <div>
+				{/* ── Jev System 1 Decision Engine ── */}
 			<section className="settings-section-card">
 				<div className="settings-section-card-header">
 					<div className="settings-section-card-header-left">
@@ -192,8 +211,8 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 							<Cpu size={18} />
 						</div>
 						<div className="settings-section-card-title">
-							<h3>Jev 本地直觉神经决策中枢 (System 1)</h3>
-							<span>毫秒级决策、全流程安全防线与智能 Token 压缩</span>
+								<h3>Jev 决策引擎</h3>
+								<span>本地决策与安全防护状态</span>
 						</div>
 					</div>
 					<span className={`provider-badge ${jevStatus?.ready ? "active" : "standby"}`}>
@@ -204,7 +223,7 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 				<div className="settings-section-card-body">
 					<div className="setting-item-row">
 						<div className="setting-item-meta">
-							<strong>模型内核 (Neural Kernel)</strong>
+								<strong>模型内核</strong>
 							<span>{jevStatus?.engine || "ModernBERT-base (FP32 全精度)"}</span>
 						</div>
 						<span style={{ fontSize: "12px", color: "var(--text-muted)" }}>~55ms 极速推理 (AVX2 原生加速)</span>
@@ -212,7 +231,7 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 
 					<div className="setting-item-row">
 						<div className="setting-item-meta">
-							<strong>六大安全与防线支柱 (Six Pillars)</strong>
+								<strong>安全防护</strong>
 							<span>意图分流 / 双防门禁 / 日志Token压缩 / 死循环熔断 / 密钥防泄漏 / 终结裁决</span>
 						</div>
 						<span className="provider-badge active">全量已激活</span>
@@ -228,8 +247,8 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 							<Cpu size={18} />
 						</div>
 						<div className="settings-section-card-title">
-							<h3>内核运行时与独立热更新 (Kernel Runtime)</h3>
-							<span>Daemon 调度中枢与智能体引擎独立无感热升级，免除重装应用</span>
+								<h3>运行时更新</h3>
+								<span>查看版本并更新本地运行时</span>
 						</div>
 					</div>
 				</div>
@@ -238,7 +257,7 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 					{/* Status Row */}
 					<div className="setting-item-row">
 						<div className="setting-item-meta">
-							<strong>当前内核版本 (Runtime Version)</strong>
+								<strong>当前运行时版本</strong>
 							<span>
 								版本 v{runtimeInfo?.currentVersion || "0.2.3"}
 								{runtimeInfo?.piVersion ? ` (智能体引擎 v${runtimeInfo.piVersion})` : ""}
@@ -261,8 +280,8 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 					{/* Actions Row */}
 					<div className="setting-item-row" style={{ alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
 						<div className="setting-item-meta" style={{ minWidth: "220px" }}>
-							<strong>更新与版本维护</strong>
-							<span>支持云端检查下载，或直接载入本地编译好的 .zip 离线更新包</span>
+								<strong>版本维护</strong>
+								<span>检查在线更新，或安装本地 .zip 更新包</span>
 						</div>
 
 						<div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
@@ -458,8 +477,10 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 							</div>
 						)}
 					</div>
-				)}
-			</section>
-		</div>
+					)}
+					</section>
+						</div>}
+				</section>
+				</div>
 	);
 };

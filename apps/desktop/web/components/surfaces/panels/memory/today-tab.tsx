@@ -14,20 +14,24 @@ export function TodayTab({
 	onRefresh: () => void;
 	onSwitchTab: (tab: "goals" | "personal") => void;
 }) {
-	const [completingGoalId, setCompletingGoalId] = useState<string | null>(null);
-	const [busyCardId, setBusyCardId] = useState<string | null>(null);
+		const [completingGoalId, setCompletingGoalId] = useState<string | null>(null);
+		const [busyCardId, setBusyCardId] = useState<string | null>(null);
+		const [cardFeedback, setCardFeedback] = useState<Record<string, { kind: "success" | "error"; message: string }>>({});
 
 	const handleExecuteCard = async (card: ActionCard) => {
 		setBusyCardId(card.id);
 		try {
-			const prompt =
-				typeof card.payload?.prompt === "string" && card.payload.prompt.trim()
-					? card.payload.prompt
-					: card.summary;
-			await desktopApi.executeThroughGateway(prompt, `proactive:${card.actionType}`);
-			onRefresh();
-		} catch {
-			// ignore
+				const result = await desktopApi.executeActionCard(card.id);
+				setCardFeedback((previous) => ({
+					...previous,
+					[card.id]: { kind: result.success ? "success" : "error", message: result.message || (result.success ? "已执行并记录回执" : "执行失败") },
+				}));
+				if (result.success) onRefresh();
+			} catch (error) {
+				setCardFeedback((previous) => ({
+					...previous,
+					[card.id]: { kind: "error", message: error instanceof Error ? error.message : String(error) },
+				}));
 		} finally {
 			setBusyCardId(null);
 		}
@@ -36,10 +40,18 @@ export function TodayTab({
 	const handleDismissCard = async (card: ActionCard) => {
 		setBusyCardId(card.id);
 		try {
-			await desktopApi.dismissActionCard(card.id);
-			onRefresh();
-		} catch {
-			// ignore
+			const result = await desktopApi.dismissActionCard(card.id);
+			if (result.success) {
+				setCardFeedback((previous) => ({ ...previous, [card.id]: { kind: "success", message: "已忽略" } }));
+				onRefresh();
+			} else {
+				setCardFeedback((previous) => ({ ...previous, [card.id]: { kind: "error", message: "忽略失败" } }));
+			}
+		} catch (error) {
+			setCardFeedback((previous) => ({
+				...previous,
+				[card.id]: { kind: "error", message: error instanceof Error ? error.message : String(error) },
+			}));
 		} finally {
 			setBusyCardId(null);
 		}
@@ -192,10 +204,15 @@ export function TodayTab({
 									<div style={{ fontSize: 14, fontWeight: 650, color: "var(--text-primary)", marginBottom: 4 }}>
 										{card.title}
 									</div>
-									<div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-										{card.summary}
-									</div>
-								</div>
+						<div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+							{card.summary}
+						</div>
+						{cardFeedback[card.id] && (
+							<div role="status" style={{ fontSize: 11.5, marginTop: 8, color: cardFeedback[card.id].kind === "success" ? "var(--success, #16a34a)" : "var(--danger, #dc2626)" }}>
+								{cardFeedback[card.id].message}
+							</div>
+						)}
+					</div>
 								<div
 									style={{
 										display: "flex",

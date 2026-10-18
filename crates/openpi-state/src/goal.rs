@@ -39,7 +39,10 @@ impl GoalStatus {
     pub fn can_transition_to(&self, target: GoalStatus) -> bool {
         match self {
             Self::Draft => matches!(target, Self::Active | Self::Cancelled),
-            Self::Active => matches!(target, Self::Blocked | Self::Waiting | Self::Completed | Self::Cancelled),
+            Self::Active => matches!(
+                target,
+                Self::Blocked | Self::Waiting | Self::Completed | Self::Cancelled
+            ),
             Self::Blocked => matches!(target, Self::Active | Self::Cancelled),
             Self::Waiting => matches!(target, Self::Active | Self::Cancelled),
             Self::Completed => matches!(target, Self::Archived),
@@ -119,7 +122,10 @@ impl GoalManager {
             .get_personal_goal(goal_id)?
             .ok_or_else(|| anyhow::anyhow!("Goal not found: {}", goal_id))?;
 
-        let current_status = goal.status.parse::<GoalStatus>().unwrap_or(GoalStatus::Draft);
+        let current_status = goal
+            .status
+            .parse::<GoalStatus>()
+            .unwrap_or(GoalStatus::Draft);
         if !current_status.can_transition_to(new_status) {
             anyhow::bail!(
                 "Invalid goal status transition: {} -> {}",
@@ -211,7 +217,8 @@ mod tests {
         assert_eq!(finished.progress, 1.0);
 
         // Can transition to archived
-        let archived = GoalManager::transition_status(&storage, "g-1", GoalStatus::Archived).unwrap();
+        let archived =
+            GoalManager::transition_status(&storage, "g-1", GoalStatus::Archived).unwrap();
         assert_eq!(archived.status, "archived");
     }
 }

@@ -167,8 +167,17 @@ export interface ActionCardRecord {
 	summary: string;
 	actionType: string;
 	payload: string;
-	status: "open" | "dismissed" | "acted";
+	status: "open" | "running" | "dismissed" | "acted" | "failed";
 	createdAt: string;
+	execution?: {
+		status: "running" | "succeeded" | "failed";
+		startedAt: string;
+		finishedAt?: string | null;
+		result?: string | null;
+		error?: string | null;
+		tokensUsed?: number | null;
+		durationMs?: number | null;
+	} | null;
 }
 
 export interface TodayBriefing {
@@ -240,4 +249,3 @@ export type DiscreteDecisionAction =
 	| "MONITOR";
 
 export type { ModelProviderConfig, DesktopSnapshot };
-

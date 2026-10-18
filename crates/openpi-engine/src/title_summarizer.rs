@@ -1,9 +1,9 @@
-use anyhow::Result;
-use std::path::Path;
-use std::time::Duration;
 use crate::config::ModelConfig;
 use crate::llm_client::LlmClient;
 use crate::protocol::ChatMessage;
+use anyhow::Result;
+use std::path::Path;
+use std::time::Duration;
 
 /// Fast heuristic title extractor from user prompt and optional assistant response.
 /// Zero network cost, 0ms, robust and clean.
@@ -14,18 +14,74 @@ pub fn summarize_title_heuristic(prompt: &str, cwd: &str) -> String {
     }
 
     // Strip markdown symbols, code fences, list bullets at start
-    let cleaned = raw
-        .trim_start_matches(|c: char| c == '#' || c == '*' || c == '`' || c == '>' || c == '~' || c == '/' || c == '-' || c.is_whitespace());
+    let cleaned = raw.trim_start_matches(|c: char| {
+        c == '#'
+            || c == '*'
+            || c == '`'
+            || c == '>'
+            || c == '~'
+            || c == '/'
+            || c == '-'
+            || c.is_whitespace()
+    });
 
     // Common conversational opening fluff in Chinese and English
     let fluff_patterns = [
-        "你好，", "你好", "您好，", "您好", "在吗", "哈喽", "hello", "hi",
-        "请问，", "请问", "请帮我", "帮我看看", "看一下", "看看", "分析一下", "查一下", "找一找",
-        "麻烦你", "麻烦帮我", "麻烦", "请把", "我想让你", "我想请你", "我想", "我要",
-        "好了，", "好了", "ok，", "ok", "now，", "now", "对了，", "对了", "现在，", "现在",
-        "oh，对了", "你现在呢，", "你现在，", "你现在", "需要帮我", "给我", "能不能", "能否",
-        "可以帮我", "可以", "仔细熟悉一下", "熟悉一下", "实现一个功能，就是", "实现一个功能就是",
-        "做一个", "做个", "写一个", "写个", "请用一句话回答：", "用一句话回答：",
+        "你好，",
+        "你好",
+        "您好，",
+        "您好",
+        "在吗",
+        "哈喽",
+        "hello",
+        "hi",
+        "请问，",
+        "请问",
+        "请帮我",
+        "帮我看看",
+        "看一下",
+        "看看",
+        "分析一下",
+        "查一下",
+        "找一找",
+        "麻烦你",
+        "麻烦帮我",
+        "麻烦",
+        "请把",
+        "我想让你",
+        "我想请你",
+        "我想",
+        "我要",
+        "好了，",
+        "好了",
+        "ok，",
+        "ok",
+        "now，",
+        "now",
+        "对了，",
+        "对了",
+        "现在，",
+        "现在",
+        "oh，对了",
+        "你现在呢，",
+        "你现在，",
+        "你现在",
+        "需要帮我",
+        "给我",
+        "能不能",
+        "能否",
+        "可以帮我",
+        "可以",
+        "仔细熟悉一下",
+        "熟悉一下",
+        "实现一个功能，就是",
+        "实现一个功能就是",
+        "做一个",
+        "做个",
+        "写一个",
+        "写个",
+        "请用一句话回答：",
+        "用一句话回答：",
     ];
 
     let mut text = cleaned.to_string();
@@ -33,7 +89,16 @@ pub fn summarize_title_heuristic(prompt: &str, cwd: &str) -> String {
         let mut matched = false;
         for pat in &fluff_patterns {
             if let Some(stripped) = text.strip_prefix(pat) {
-                text = stripped.trim_start_matches(|c: char| c == '，' || c == ',' || c == '。' || c == '：' || c == ':' || c.is_whitespace()).to_string();
+                text = stripped
+                    .trim_start_matches(|c: char| {
+                        c == '，'
+                            || c == ','
+                            || c == '。'
+                            || c == '：'
+                            || c == ':'
+                            || c.is_whitespace()
+                    })
+                    .to_string();
                 matched = true;
                 break;
             }
@@ -53,7 +118,11 @@ pub fn summarize_title_heuristic(prompt: &str, cwd: &str) -> String {
             "项目架构分析".to_string()
         };
     }
-    if cleaned.contains("进行") || cleaned.contains("程度") || cleaned.contains("进展") || cleaned.contains("进度") {
+    if cleaned.contains("进行")
+        || cleaned.contains("程度")
+        || cleaned.contains("进展")
+        || cleaned.contains("进度")
+    {
         return if !folder.is_empty() {
             format!("{} 项目进展查看", folder)
         } else {
@@ -62,10 +131,13 @@ pub fn summarize_title_heuristic(prompt: &str, cwd: &str) -> String {
     }
 
     // Strip trailing punctuation
-    let text = text.trim_end_matches(['，', ',', '。', '！', '!', '？', '?', '~']).trim();
+    let text = text
+        .trim_end_matches(['，', ',', '。', '！', '!', '？', '?', '~'])
+        .trim();
 
     // If text is very long, take the first clause (split by punctuation)
-    let first_clause = text.split(['，', ',', '。', '；', ';', '！', '!', '？', '?'])
+    let first_clause = text
+        .split(['，', ',', '。', '；', ';', '！', '!', '？', '?'])
         .next()
         .unwrap_or(text)
         .trim();
@@ -82,7 +154,9 @@ pub fn summarize_title_heuristic(prompt: &str, cwd: &str) -> String {
     };
 
     // If title is a generic short token, prefix folder name
-    let generic_tokens = ["项目", "代码", "构建", "测试", "会话", "bug", "报错", "分析", "工程"];
+    let generic_tokens = [
+        "项目", "代码", "构建", "测试", "会话", "bug", "报错", "分析", "工程",
+    ];
     if !folder.is_empty() && generic_tokens.iter().any(|&g| title == g) {
         title = format!("{} {}", folder, title);
     }
@@ -163,8 +237,15 @@ pub fn extract_title_from_jsonl(path: &Path, cwd: &str) -> Option<String> {
     let chosen_prompt = match (first_user_prompt, second_user_prompt) {
         (Some(p1), Some(p2)) => {
             // If first was just greeting like "你好", choose second
-            let trimmed = p1.trim_matches(|c: char| c == '，' || c == ',' || c == '。' || c == '！' || c.is_whitespace());
-            if trimmed == "你好" || trimmed == "您好" || trimmed == "hi" || trimmed == "hello" || trimmed == "在吗" {
+            let trimmed = p1.trim_matches(|c: char| {
+                c == '，' || c == ',' || c == '。' || c == '！' || c.is_whitespace()
+            });
+            if trimmed == "你好"
+                || trimmed == "您好"
+                || trimmed == "hi"
+                || trimmed == "hello"
+                || trimmed == "在吗"
+            {
                 p2
             } else {
                 p1
@@ -213,7 +294,9 @@ pub async fn summarize_title_llm(
     let clean_title = title
         .trim_start_matches("标题：")
         .trim_start_matches("标题:")
-        .trim_matches(|c: char| c == '"' || c == '“' || c == '”' || c == '《' || c == '》' || c == '`' || c == ' ')
+        .trim_matches(|c: char| {
+            c == '"' || c == '“' || c == '”' || c == '《' || c == '》' || c == '`' || c == ' '
+        })
         .trim_end_matches(['。', '！', '!', '？', '?', '，', ',']);
 
     if clean_title.is_empty() {

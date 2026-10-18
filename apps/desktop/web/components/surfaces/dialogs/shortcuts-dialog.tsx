@@ -1,5 +1,6 @@
 import { type FC, useEffect } from "react";
 import { Keyboard, X } from "../../icons.tsx";
+import { formatShortcut, modifierKey } from "../../../lib/platform";
 
 export interface ShortcutsDialogProps {
 	isOpen: boolean;
@@ -161,9 +162,9 @@ export const ShortcutsDialog: FC<ShortcutsDialogProps> = ({ isOpen, onClose }) =
 											{item.description}
 										</span>
 										<div style={{ display: "inline-flex", gap: "3px" }}>
-											{item.keys.map((k) => (
+											{[formatShortcut(item.keys.join(""))].map((shortcut) => (
 												<kbd
-													key={k}
+													key={shortcut}
 													style={{
 														padding: "2px 6px",
 														borderRadius: "4px",
@@ -177,7 +178,7 @@ export const ShortcutsDialog: FC<ShortcutsDialogProps> = ({ isOpen, onClose }) =
 														textAlign: "center",
 													}}
 												>
-													{k}
+													{shortcut}
 												</kbd>
 											))}
 										</div>
@@ -201,7 +202,7 @@ export const ShortcutsDialog: FC<ShortcutsDialogProps> = ({ isOpen, onClose }) =
 						color: "var(--text-tertiary, #94a3b8)",
 					}}
 				>
-					<span>提示：Windows / Linux 环境下 <kbd style={{ padding: "1px 4px", borderRadius: "3px", background: "rgba(255, 255, 255, 0.08)" }}>⌘</kbd> 对应 <kbd style={{ padding: "1px 4px", borderRadius: "3px", background: "rgba(255, 255, 255, 0.08)" }}>Ctrl</kbd></span>
+					<span>当前平台组合键：<kbd style={{ padding: "1px 4px", borderRadius: "3px", background: "rgba(255, 255, 255, 0.08)" }}>{modifierKey}</kbd>（例如 <kbd style={{ padding: "1px 4px", borderRadius: "3px", background: "rgba(255, 255, 255, 0.08)" }}>{formatShortcut("⌘Enter")}</kbd>）</span>
 					<button
 						type="button"
 						className="button secondary"

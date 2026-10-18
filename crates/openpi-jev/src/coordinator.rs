@@ -1,5 +1,4 @@
-use std::sync::{Arc, RwLock as StdRwLock};
-use tokio::sync::RwLock;
+use crate::dreamer::{DiscoveryTree, DreamerEngine, ParetoMetrics, SessionTreeParser};
 use crate::engine::onnx::LocalVerdictEngine;
 use crate::pillars::{
     LeakHunter, LoopBreaker, OutputCompressor, SafetyGate, SemanticRouter, StopDecider,
@@ -8,7 +7,8 @@ use crate::types::{
     BlockRecord, CompressedOutput, DreamRecord, GateVerdict, JevTelemetry, LeakScanResult,
     LoopAnalysis, RouteDecision, StopVerdict,
 };
-use crate::dreamer::{DiscoveryTree, DreamerEngine, ParetoMetrics, SessionTreeParser};
+use std::sync::{Arc, RwLock as StdRwLock};
+use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineStatus {
@@ -30,7 +30,11 @@ pub struct JevCoordinator {
     parser: Arc<SessionTreeParser>,
     optimal_beta: Arc<RwLock<f64>>,
     contextual_betas: Arc<RwLock<std::collections::HashMap<String, f64>>>,
-    tree_cache: Arc<RwLock<std::collections::HashMap<std::path::PathBuf, (std::time::SystemTime, DiscoveryTree)>>>,
+    tree_cache: Arc<
+        RwLock<
+            std::collections::HashMap<std::path::PathBuf, (std::time::SystemTime, DiscoveryTree)>,
+        >,
+    >,
     last_dream_metrics: Arc<RwLock<Option<ParetoMetrics>>>,
     last_dream_time: Arc<RwLock<Option<std::time::Instant>>>,
     telemetry: Arc<StdRwLock<JevTelemetry>>,
@@ -77,7 +81,6 @@ impl JevCoordinator {
         }
     }
 
-
     /// Background asynchronous warmup (Zero-lag cold start)
     /// Only warm up local neural model if explicitly requested via OPENPI_WARMUP_LOCAL_MODEL=1
     pub fn spawn_async_warmup(&self) {
@@ -86,7 +89,9 @@ impl JevCoordinator {
             .unwrap_or(false);
 
         if !should_warmup {
-            tracing::info!("💡 [JevCoordinator] 本地深度学习模型处于按需待命模式 (0 内存开销，按需懒加载)");
+            tracing::info!(
+                "💡 [JevCoordinator] 本地深度学习模型处于按需待命模式 (0 内存开销，按需懒加载)"
+            );
             return;
         }
 
@@ -103,7 +108,10 @@ impl JevCoordinator {
                     *lock = Some(Arc::new(engine));
                     let mut s = status_holder.write().await;
                     *s = EngineStatus::Ready;
-                    tracing::info!("✅ [JevCoordinator] Jev 神经引擎后台预热完毕！耗时: {:?}", start.elapsed());
+                    tracing::info!(
+                        "✅ [JevCoordinator] Jev 神经引擎后台预热完毕！耗时: {:?}",
+                        start.elapsed()
+                    );
                 }
                 Ok(Err(err)) => {
                     let mut s = status_holder.write().await;
@@ -165,7 +173,9 @@ impl JevCoordinator {
             if err_log.exists() {
                 if let Ok(log_content) = std::fs::read_to_string(&err_log) {
                     for line in log_content.lines() {
-                        if line.contains("[Jev LoopBreaker]") && line.contains("Circuit breaker tripped") {
+                        if line.contains("[Jev LoopBreaker]")
+                            && line.contains("Circuit breaker tripped")
+                        {
                             initial.loop_breaks += 1;
                             initial.blocked_commands += 1;
                             let cmd = if let Some(start) = line.find('`') {
@@ -236,64 +246,82 @@ impl JevCoordinator {
                 "loop_break" => {
                     t.loop_breaks += 1;
                     t.blocked_commands += 1;
-                    t.recent_blocks.insert(0, BlockRecord {
-                        timestamp: Self::now_millis(),
-                        command: cmd.to_string(),
-                        action: "loop_break".to_string(),
-                        reason: reason.to_string(),
-                        risk,
-                    });
+                    t.recent_blocks.insert(
+                        0,
+                        BlockRecord {
+                            timestamp: Self::now_millis(),
+                            command: cmd.to_string(),
+                            action: "loop_break".to_string(),
+                            reason: reason.to_string(),
+                            risk,
+                        },
+                    );
                 }
                 "user_rejected" => {
                     t.blocked_commands += 1;
-                    t.recent_blocks.insert(0, BlockRecord {
-                        timestamp: Self::now_millis(),
-                        command: cmd.to_string(),
-                        action: "user_rejected".to_string(),
-                        reason: reason.to_string(),
-                        risk,
-                    });
+                    t.recent_blocks.insert(
+                        0,
+                        BlockRecord {
+                            timestamp: Self::now_millis(),
+                            command: cmd.to_string(),
+                            action: "user_rejected".to_string(),
+                            reason: reason.to_string(),
+                            risk,
+                        },
+                    );
                 }
                 "user_approved" => {
                     t.user_confirmed_commands += 1;
-                    t.recent_blocks.insert(0, BlockRecord {
-                        timestamp: Self::now_millis(),
-                        command: cmd.to_string(),
-                        action: "user_approved".to_string(),
-                        reason: reason.to_string(),
-                        risk,
-                    });
+                    t.recent_blocks.insert(
+                        0,
+                        BlockRecord {
+                            timestamp: Self::now_millis(),
+                            command: cmd.to_string(),
+                            action: "user_approved".to_string(),
+                            reason: reason.to_string(),
+                            risk,
+                        },
+                    );
                 }
                 "provenance_block" => {
                     t.blocked_commands += 1;
-                    t.recent_blocks.insert(0, BlockRecord {
-                        timestamp: Self::now_millis(),
-                        command: cmd.to_string(),
-                        action: "provenance_block".to_string(),
-                        reason: reason.to_string(),
-                        risk,
-                    });
+                    t.recent_blocks.insert(
+                        0,
+                        BlockRecord {
+                            timestamp: Self::now_millis(),
+                            command: cmd.to_string(),
+                            action: "provenance_block".to_string(),
+                            reason: reason.to_string(),
+                            risk,
+                        },
+                    );
                 }
                 "actkv_prune" => {
                     t.estimated_tokens_saved += risk.max(0.0) as usize;
                 }
                 "proactive_diagnostic_error" => {
-                    t.recent_blocks.insert(0, BlockRecord {
-                        timestamp: Self::now_millis(),
-                        command: cmd.to_string(),
-                        action: "diagnostic_error".to_string(),
-                        reason: reason.to_string(),
-                        risk,
-                    });
+                    t.recent_blocks.insert(
+                        0,
+                        BlockRecord {
+                            timestamp: Self::now_millis(),
+                            command: cmd.to_string(),
+                            action: "diagnostic_error".to_string(),
+                            reason: reason.to_string(),
+                            risk,
+                        },
+                    );
                 }
                 _ => {
-                    t.recent_blocks.insert(0, BlockRecord {
-                        timestamp: Self::now_millis(),
-                        command: cmd.to_string(),
-                        action: event_type.to_string(),
-                        reason: reason.to_string(),
-                        risk,
-                    });
+                    t.recent_blocks.insert(
+                        0,
+                        BlockRecord {
+                            timestamp: Self::now_millis(),
+                            command: cmd.to_string(),
+                            action: event_type.to_string(),
+                            reason: reason.to_string(),
+                            risk,
+                        },
+                    );
                 }
             }
             if t.recent_blocks.len() > 100 {
@@ -346,7 +374,11 @@ impl JevCoordinator {
                 }
                 self.persist_telemetry();
             }
-            GateVerdict::RequireConfirmation { prompt: _, reasons, risk_score } => {
+            GateVerdict::RequireConfirmation {
+                prompt: _,
+                reasons,
+                risk_score,
+            } => {
                 if let Ok(mut t) = self.telemetry.write() {
                     t.user_confirmed_commands += 1;
                     t.recent_blocks.insert(
@@ -365,7 +397,10 @@ impl JevCoordinator {
                 }
                 self.persist_telemetry();
             }
-            GateVerdict::ModifyCommand { safe_command, reason } => {
+            GateVerdict::ModifyCommand {
+                safe_command,
+                reason,
+            } => {
                 if let Ok(mut t) = self.telemetry.write() {
                     t.auto_patched_commands += 1;
                     t.recent_blocks.insert(
@@ -411,7 +446,11 @@ impl JevCoordinator {
                 }
                 self.persist_telemetry();
             }
-            GateVerdict::RequireConfirmation { prompt: _, reasons, risk_score } => {
+            GateVerdict::RequireConfirmation {
+                prompt: _,
+                reasons,
+                risk_score,
+            } => {
                 if let Ok(mut t) = self.telemetry.write() {
                     t.user_confirmed_commands += 1;
                     t.recent_blocks.insert(
@@ -463,7 +502,12 @@ impl JevCoordinator {
     }
 
     // Pillar 4: Loop Breaker
-    pub async fn record_command_result(&self, cmd: &str, is_success: bool, output: &str) -> Option<LoopAnalysis> {
+    pub async fn record_command_result(
+        &self,
+        cmd: &str,
+        is_success: bool,
+        output: &str,
+    ) -> Option<LoopAnalysis> {
         let mut breaker = self.loop_breaker.write().await;
         let analysis = breaker.record_execution(cmd, output, !is_success);
         if analysis.should_break {
@@ -476,7 +520,10 @@ impl JevCoordinator {
                         timestamp: Self::now_millis(),
                         command: cmd.to_string(),
                         action: "loop_break".to_string(),
-                        reason: analysis.corrective_hint.clone().unwrap_or_else(|| "连续重复失败触发熔断".to_string()),
+                        reason: analysis
+                            .corrective_hint
+                            .clone()
+                            .unwrap_or_else(|| "连续重复失败触发熔断".to_string()),
                         risk: 0.95,
                     },
                 );
@@ -490,12 +537,22 @@ impl JevCoordinator {
     }
 
     // Pillar 6: Stop Decider
-    pub fn evaluate_task_completion(&self, goal: &str, cmd: &str, output: &str, successes: usize) -> StopVerdict {
-        self.stop_decider.evaluate_progress(goal, cmd, output, successes)
+    pub fn evaluate_task_completion(
+        &self,
+        goal: &str,
+        cmd: &str,
+        output: &str,
+        successes: usize,
+    ) -> StopVerdict {
+        self.stop_decider
+            .evaluate_progress(goal, cmd, output, successes)
     }
 
     // Pillar 7: Dream-RSI (Recursive Self-Improvement through Evolving Worlds)
-    pub async fn trigger_offline_dreaming(&self, sessions_dir: &std::path::Path) -> anyhow::Result<serde_json::Value> {
+    pub async fn trigger_offline_dreaming(
+        &self,
+        sessions_dir: &std::path::Path,
+    ) -> anyhow::Result<serde_json::Value> {
         // Cooldown throttle: Dreaming cannot run more frequently than once every 10 minutes (600s)
         {
             let mut last = self.last_dream_time.write().await;
@@ -546,13 +603,19 @@ impl JevCoordinator {
 
         // Ignore files larger than 1.5MB to avoid parsing massive transcripts in background
         session_files.retain(|p| {
-            std::fs::metadata(p).map(|m| m.len() < 1_500_000).unwrap_or(false)
+            std::fs::metadata(p)
+                .map(|m| m.len() < 1_500_000)
+                .unwrap_or(false)
         });
 
         // Sort sessions by modified time descending (freshest sessions first)
         session_files.sort_by(|a, b| {
-            let mtime_a = std::fs::metadata(a).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            let mtime_b = std::fs::metadata(b).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let mtime_a = std::fs::metadata(a)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let mtime_b = std::fs::metadata(b)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             mtime_b.cmp(&mtime_a)
         });
 
@@ -612,7 +675,9 @@ impl JevCoordinator {
                 total_nodes += count;
                 evaluated_sessions += 1;
                 // 使用黄金分割连续寻优获得高精度全局最优 Beta*
-                let (best_beta, metrics) = self.dreamer.find_optimal_beta_golden_section(&tree, 0.02, 15);
+                let (best_beta, metrics) = self
+                    .dreamer
+                    .find_optimal_beta_golden_section(&tree, 0.02, 15);
                 total_churn += metrics.total_churn;
                 if metrics.pareto_reward > highest_reward {
                     highest_reward = metrics.pareto_reward;
@@ -642,12 +707,28 @@ impl JevCoordinator {
             sessions_evaluated: evaluated_sessions,
             total_nodes,
             optimal_beta: best_overall_beta,
-            pareto_reward: if highest_reward.is_finite() { highest_reward } else { 0.0 },
-            decision_rounds: last_best_metrics.as_ref().map(|m| m.decision_rounds).unwrap_or(0),
-            parallelism_efficiency: last_best_metrics.as_ref().map(|m| m.parallelism_efficiency).unwrap_or(1.0),
-            discovery_quality: last_best_metrics.as_ref().map(|m| m.discovery_quality).unwrap_or(0.0),
+            pareto_reward: if highest_reward.is_finite() {
+                highest_reward
+            } else {
+                0.0
+            },
+            decision_rounds: last_best_metrics
+                .as_ref()
+                .map(|m| m.decision_rounds)
+                .unwrap_or(0),
+            parallelism_efficiency: last_best_metrics
+                .as_ref()
+                .map(|m| m.parallelism_efficiency)
+                .unwrap_or(1.0),
+            discovery_quality: last_best_metrics
+                .as_ref()
+                .map(|m| m.discovery_quality)
+                .unwrap_or(0.0),
             total_churn,
-            counterfactual_speedup: last_best_metrics.as_ref().map(|m| m.counterfactual_speedup).unwrap_or(1.0),
+            counterfactual_speedup: last_best_metrics
+                .as_ref()
+                .map(|m| m.counterfactual_speedup)
+                .unwrap_or(1.0),
             contextual_betas: contextual_betas_map.clone(),
         };
 

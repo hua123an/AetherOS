@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+openpi-transport = { path = "../openpi-transport" }
 openpi-proto = { path = "../openpi-proto" }
 openpi-storage = { path = "../openpi-storage" }
 openpi-scheduler = { path = "../openpi-scheduler" }

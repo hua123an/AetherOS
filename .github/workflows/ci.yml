@@ -65,3 +65,99 @@ jobs:
 
       - name: Check Tauri crate
         run: cargo check --locked -p openpi-desktop -p openpi-daemon
+
+  linux-agent-regression:
+    name: Check & Agent Regression (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      RUSTFLAGS: "-D warnings"
+      OPENPI_TEST_AGENT_CONCURRENCY: "32"
+      OPENPI_TEST_AGENT_TURNS: "320"
+      OPENPI_TEST_IPC_REQUESTS_PER_CLIENT: "100"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: yarn
+          cache-dependency-path: yarn.lock
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev patchelf
+      - name: Build frontend before compiling Tauri
+        run: yarn install --frozen-lockfile --non-interactive && yarn typecheck && yarn build
+      - name: Test workspace and frontend
+        run: yarn test
+      - name: Strict Clippy
+        run: |
+          rustup component add clippy
+          cargo clippy --workspace --all-targets -- -D warnings
+      - name: Agent black-box and pressure regression (isolated local provider)
+        run: |
+          cargo build --locked -p openpi-daemon
+          python3 scripts/agent-blackbox-regression.py --out agent-blackbox-results.json
+      - name: Preserve regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-agent-blackbox-results
+          path: agent-blackbox-results.json
+          if-no-files-found: ignore
+
+  windows-ipc-regression:
+    name: Check & Native IPC Regression (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-D warnings"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Yarn and frontend dependencies
+        run: |
+          npm install --global yarn@1.22.22
+          yarn install --frozen-lockfile --non-interactive
+      - name: Check, build and test frontend before Tauri compilation
+        run: |
+          yarn typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          yarn build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          yarn --cwd apps/desktop test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile native Windows daemon and Tauri desktop
+        run: cargo build --locked -p openpi-daemon -p openpi-desktop
+      - name: Check every Windows target including integration tests
+        run: cargo check --locked --workspace --all-targets
+      - name: Strict Clippy for Windows cfg branches
+        run: |
+          rustup component add clippy
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Native named-pipe transport and access-control tests
+        run: cargo test --locked -p openpi-transport -- --nocapture
+      - name: Native daemon lifecycle, attachments, events and disconnect shutdown
+        run: cargo test --locked -p openpi-daemon --test daemon_ipc_test --test ipc_event_filter_test --test daemon_shutdown_test --test ipc_transport_pressure_test --test agent_transport_blackbox_test -- --nocapture
+      - name: Select native Git Bash (not the optional WSL launcher)
+        run: |
+          $gitBash = Join-Path $env:ProgramFiles 'Git\bin'
+          if (!(Test-Path (Join-Path $gitBash 'bash.exe'))) { throw 'Git Bash is required for managed process tests' }
+          $gitBash | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Native managed process cancellation, timeout and child cleanup
+        run: cargo test --locked -p openpi-tools -- --nocapture
+      - name: Safety, protocol, storage and scheduling regressions
+        run: cargo test --locked -p openpi-safety -p openpi-proto -p openpi-storage -p openpi-scheduler
+      - name: Preserve native Windows executables (not an installer)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-debug-binaries
+          path: |
+            target/debug/openpi-daemon.exe
+            target/debug/openpi-desktop.exe
+          if-no-files-found: error

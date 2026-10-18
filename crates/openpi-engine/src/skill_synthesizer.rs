@@ -1,8 +1,8 @@
+use crate::config::{agent_dir, openpi_dir};
 use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
 use tracing::info;
-use crate::config::{agent_dir, openpi_dir};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SynthesizedSkill {
@@ -25,14 +25,18 @@ pub fn sanitize_skill_slug(raw: &str) -> String {
     let mut last_dash = true;
 
     for c in raw.chars() {
-        if c.is_ascii_alphanumeric() {
-            slug.push(c.to_ascii_lowercase());
+        if c.is_alphanumeric() {
+            slug.push(if c.is_ascii() {
+                c.to_ascii_lowercase()
+            } else {
+                c
+            });
             last_dash = false;
-        } else if (c == '-' || c == '_' || c.is_whitespace() || c == '/' || c == '.')
-            && !last_dash {
-                slug.push('-');
-                last_dash = true;
-            }
+        } else if (c == '-' || c == '_' || c.is_whitespace() || c == '/' || c == '.') && !last_dash
+        {
+            slug.push('-');
+            last_dash = true;
+        }
     }
 
     let trimmed = slug.trim_matches('-').to_string();
@@ -72,7 +76,10 @@ pub fn save_synthesized_skill(name: &str, description: &str, raw_content: &str) 
     };
 
     fs::write(&skill_file, formatted_content)?;
-    info!("Synthesized skill successfully saved: {}", skill_file.display());
+    info!(
+        "Synthesized skill successfully saved: {}",
+        skill_file.display()
+    );
     Ok(skill_file)
 }
 
@@ -81,10 +88,7 @@ pub fn scan_all_skills() -> Vec<SynthesizedSkill> {
     let mut skills = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    let scan_dirs = [
-        synthesized_skills_dir(),
-        agent_dir().join("skills"),
-    ];
+    let scan_dirs = [synthesized_skills_dir(), agent_dir().join("skills")];
 
     for dir in &scan_dirs {
         if !dir.exists() {
@@ -107,7 +111,11 @@ pub fn scan_all_skills() -> Vec<SynthesizedSkill> {
                     continue;
                 };
 
-                let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("skill").to_string();
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("skill")
+                    .to_string();
                 if seen.contains(&name) {
                     continue;
                 }
@@ -175,14 +183,24 @@ pub fn format_skills_prompt_directive(skills: &[SynthesizedSkill]) -> String {
 
     let mut lines = Vec::new();
     for s in ordered.into_iter().take(50) {
-        let desc = if s.description.is_empty() { "标准执行规约" } else { s.description.as_str() };
+        let desc = if s.description.is_empty() {
+            "标准执行规约"
+        } else {
+            s.description.as_str()
+        };
         let scripts_info = if let Some(ref sdir) = s.scripts_dir {
             format!(" [含确定性资产脚本: {}]", sdir.display())
         } else {
             String::new()
         };
         // 用技能真实来源路径，避免把 agent/skills 的技能误标成 memories/skills。
-        lines.push(format!("- **{}**: {} (规约定义: {}){}", s.name, desc, s.file_path.display(), scripts_info));
+        lines.push(format!(
+            "- **{}**: {} (规约定义: {}){}",
+            s.name,
+            desc,
+            s.file_path.display(),
+            scripts_info
+        ));
     }
 
     format!(
@@ -219,7 +237,8 @@ pub fn evaluate_and_distill_skill(topic: &str, decisions: &str) -> Option<Synthe
     }
 
     let slug = sanitize_skill_slug(topic);
-    let title = topic.trim_matches(|c: char| c == '【' || c == '】' || c == '#' || c.is_whitespace());
+    let title =
+        topic.trim_matches(|c: char| c == '【' || c == '】' || c == '#' || c.is_whitespace());
 
     let content = format!(
         "# {} - 标准自愈与排障操作规约 (Synthesized SOP)\n\n\
@@ -257,23 +276,27 @@ mod tests {
 
     #[test]
     fn test_slug_sanitization() {
-        assert_eq!(sanitize_skill_slug("MacPorts Node.js 升级至 v22"), "macports-node-js-v22");
-        assert_eq!(sanitize_skill_slug("tauri_sqlite_build-fix"), "tauri-sqlite-build-fix");
+        assert_eq!(
+            sanitize_skill_slug("MacPorts Node.js 升级至 v22"),
+            "macports-node-js-升级至-v22"
+        );
+        assert_eq!(
+            sanitize_skill_slug("tauri_sqlite_build-fix"),
+            "tauri-sqlite-build-fix"
+        );
         assert_eq!(sanitize_skill_slug("  TDD Workflow !!  "), "tdd-workflow");
     }
 
     #[test]
     fn test_format_skills_directive() {
-        let skills = vec![
-            SynthesizedSkill {
-                name: "tdd-workflow".to_string(),
-                description: "测试驱动开发红绿循环".to_string(),
-                content: "# TDD".to_string(),
-                file_path: PathBuf::from("skills/tdd/SKILL.md"),
-                synthesized: false,
-                scripts_dir: None,
-            },
-        ];
+        let skills = vec![SynthesizedSkill {
+            name: "tdd-workflow".to_string(),
+            description: "测试驱动开发红绿循环".to_string(),
+            content: "# TDD".to_string(),
+            file_path: PathBuf::from("skills/tdd/SKILL.md"),
+            synthesized: false,
+            scripts_dir: None,
+        }];
         let directive = format_skills_prompt_directive(&skills);
         assert!(directive.contains("tdd-workflow"));
         assert!(directive.contains("测试驱动开发红绿循环"));

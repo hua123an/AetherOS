@@ -1,11 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
 import {
 	Activity,
-	AlertCircle,
 	ArrowUp,
 	BookOpen,
-	BrainCircuit,
 	Check,
 	ChevronRight,
 	Clock3,
@@ -13,23 +10,22 @@ import {
 	GitBranch,
 	RefreshCw,
 	Sparkles,
-	Target,
 	Zap,
 } from "../../icons.tsx";
-import type { AgentInstance, GitStatusResult, RunningTool, TaskRun } from "../../../types.ts";
-import type { View } from "../../../lib/app-types.ts";
+import type {
+	AgentInstance,
+	GitStatusResult,
+	RunningTool,
+	TaskRun,
+} from "../../../types.ts";
+import type { PersonalGoalRecord, View } from "../../../lib/app-types.ts";
 import { useAgentOS } from "../../../lib/agent-os.ts";
-import { instanceTitle } from "../../../lib/helpers.ts";
+import { draftStore } from "../../../lib/draft-store";
+import { activeTools, goalPercent, projectGoals } from "./now-model";
+import "./now-workbench.css";
 
-/**
- * NOW —— Agent OS 的默认主屏（世界状态）。
- *
- * 它回答的是「Agent 现在知道什么 / 正在做什么 / 建议什么」，而不是复述一段对话记录。
- * Chat 退居为一个「下达指令的仪器」：底部指令条会把内容交给对话面板处理。
- *
- * 全部数据来自真实 IPC（active 目标 / 高置信记忆 / 行动卡片 / 任务运行 / Git 状态），
- * 不做任何演示数据兜底；无数据时显式呈现空状态。
- */
+// Separate from per-chat drafts, including when navigation unmounts Today mid-send.
+const TODAY_DRAFT_KEY = "__today_draft__";
 
 interface NowSurfaceProps {
 	workspace?: string;
@@ -41,111 +37,70 @@ interface NowSurfaceProps {
 	isStreaming?: boolean;
 	runningTools?: RunningTool[];
 	onNavigate: (view: View) => void;
-	onSendPrompt: (prompt: string) => void;
+	onSendPrompt: (prompt: string) => Promise<void>;
+	sending?: boolean;
 	onRefreshGit?: () => void;
 	onOpenSettings: () => void;
 }
 
-const CARD_STYLE: CSSProperties = {
-	background: "var(--bg-elevated)",
-	border: "1px solid var(--border)",
-	borderRadius: 12,
-	boxShadow: "var(--shadow-soft)",
-};
-
 function basename(path?: string): string {
 	if (!path) return "";
-	const parts = path.split(/[/\\]/).filter(Boolean);
-	return parts.at(-1) ?? path;
+	return path.split(/[/\\]/).filter(Boolean).at(-1) ?? path;
 }
 
-function SectionTitle({ title, hint, onMore }: { title: string; hint?: string; onMore?: () => void }) {
+function DetailText({ text }: { text: string }) {
+	if (text.length <= 160) return <p>{text}</p>;
 	return (
-		<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "0 0 10px" }}>
-			<div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
-				<span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text)" }}>{title}</span>
-				{hint && <span style={{ fontSize: 11.5, color: "var(--text-tertiary)" }}>{hint}</span>}
-			</div>
-			{onMore && (
-				<button
-					type="button"
-					onClick={onMore}
-					style={{
-						display: "inline-flex",
-						alignItems: "center",
-						gap: 2,
-						border: "none",
-						background: "transparent",
-						color: "var(--accent)",
-						fontSize: 11.5,
-						fontWeight: 600,
-						cursor: "pointer",
-						padding: 0,
-					}}
-				>
-					查看全部
-					<ChevronRight size={12} />
-				</button>
-			)}
-		</div>
+		<>
+			<p>{text.slice(0, 160)}…</p>
+			<details className="now-text-detail">
+				<summary>查看完整说明</summary>
+				<p>{text}</p>
+			</details>
+		</>
 	);
 }
 
-function KnownCard({
-	icon,
-	label,
-	value,
-	detail,
-	onClick,
+function GoalList({
+	goals,
+	onNavigate,
 }: {
-	icon: ReactNode;
-	label: string;
-	value: string;
-	detail?: string;
-	onClick?: () => void;
+	goals: PersonalGoalRecord[];
+	onNavigate: (view: View) => void;
 }) {
 	return (
-		<button
-			type="button"
-			onClick={onClick}
-			style={{
-				...CARD_STYLE,
-				padding: "12px 14px",
-				display: "flex",
-				flexDirection: "column",
-				gap: 6,
-				alignItems: "flex-start",
-				textAlign: "left",
-				cursor: onClick ? "pointer" : "default",
-				minWidth: 0,
-			}}
-		>
-			<div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-tertiary)" }}>
-				{icon}
-				<span style={{ fontSize: 11.5, fontWeight: 600, letterSpacing: "0.02em" }}>{label}</span>
-			</div>
-			<div style={{ fontSize: 17, fontWeight: 700, color: "var(--text)", lineHeight: 1.2 }}>{value}</div>
-			{detail && (
-				<div
-					style={{
-						fontSize: 11.5,
-						color: "var(--text-secondary)",
-						overflow: "hidden",
-						textOverflow: "ellipsis",
-						whiteSpace: "nowrap",
-						maxWidth: "100%",
-					}}
-				>
-					{detail}
-				</div>
-			)}
-		</button>
-	);
-}
-
-function EmptyRow({ text }: { text: string }) {
-	return (
-		<div style={{ ...CARD_STYLE, padding: "14px 16px", fontSize: 12.5, color: "var(--text-tertiary)" }}>{text}</div>
+		<div className="now-goal-list">
+			{goals.map((goal) => {
+				const percent = goalPercent(goal.progress);
+				return (
+					<button
+						type="button"
+						className="now-goal"
+						key={goal.id}
+						onClick={() => onNavigate("goals")}
+					>
+						<span className="now-goal-heading">
+							<strong>{goal.title}</strong>
+							<span>
+								{percent === undefined ? "进度未记录" : `${percent}%`}
+							</span>
+						</span>
+						{percent !== undefined && (
+							<span
+								className="now-meter"
+								role="progressbar"
+								aria-label={goal.title}
+								aria-valuenow={percent}
+								aria-valuemin={0}
+								aria-valuemax={100}
+							>
+								<span style={{ width: `${percent}%` }} />
+							</span>
+						)}
+					</button>
+				);
+			})}
+		</div>
 	);
 }
 
@@ -160,16 +115,33 @@ export function NowSurface({
 	runningTools = [],
 	onNavigate,
 	onSendPrompt,
+	sending = false,
 	onRefreshGit,
 	onOpenSettings,
 }: NowSurfaceProps) {
-	const { goals, memories, openCards, activity, loading, reload, executeCard, dismissCard } = useAgentOS({
+	const {
+		goals,
+		memories,
+		openCards,
+		activity,
+		loading,
+		reload,
+		executeCard,
+		dismissCard,
+	} = useAgentOS({
 		taskRuns,
 	});
-	const [draft, setDraft] = useState("");
+	const [draft, setDraft] = useState(
+		() => draftStore.getDraft(TODAY_DRAFT_KEY)?.text ?? "",
+	);
+	const draftRef = useRef(draft);
+	const submittingRef = useRef(false);
+	const [submitting, setSubmitting] = useState(false);
+	const [sendError, setSendError] = useState<string>();
 	const [now, setNow] = useState(() => new Date());
 	const [busyCardId, setBusyCardId] = useState<string>();
 	const [notice, setNotice] = useState<string>();
+	const inputRef = useRef<HTMLInputElement>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 
 	// 落地页从顶部开始：webview 会恢复上一次的滚动位置，导致首屏看不到状态头。
@@ -188,58 +160,83 @@ export function NowSurface({
 		return () => clearTimeout(timer);
 	}, [notice]);
 
-	const userName = userProfile?.nickname?.trim() || "Jane";
+	const userName = userProfile?.nickname?.trim() || "用户";
 	const hour = now.getHours();
-	const greeting = hour < 12 ? `早安，${userName}` : hour < 18 ? `下午好，${userName}` : `晚上好，${userName}`;
+	const greeting =
+		hour < 12
+			? `早安，${userName}`
+			: hour < 18
+				? `下午好，${userName}`
+				: `晚上好，${userName}`;
 	const dateText = useMemo(() => {
 		const days = ["日", "一", "二", "三", "四", "五", "六"];
 		const mm = String(now.getMonth() + 1).padStart(2, "0");
 		const dd = String(now.getDate()).padStart(2, "0");
-		const hh = String(now.getHours()).padStart(2, "0");
-		const mi = String(now.getMinutes()).padStart(2, "0");
-		return `${now.getFullYear()}年${mm}月${dd}日 星期${days[now.getDay()]} ${hh}:${mi}`;
+		return `${mm}月${dd}日 星期${days[now.getDay()]}`;
 	}, [now]);
 
 	// ── 世界状态推导（全部来自真实数据） ────────────────────────────────
 	const runningInstances = useMemo(
-		() => instances.filter((instance) => instance.status === "online" || instance.status === "starting"),
+		() =>
+			instances.filter(
+				(instance) =>
+					instance.status === "online" || instance.status === "starting",
+			),
 		[instances],
 	);
 	const liveRuns = useMemo(
-		() => taskRuns.filter((run) => run.status === "running" || run.status === "queued"),
+		() =>
+			taskRuns.filter(
+				(run) => run.status === "running" || run.status === "queued",
+			),
 		[taskRuns],
 	);
-	const isWorking = isStreaming || runningTools.length > 0 || liveRuns.length > 0;
-	const status = isWorking ? "working" : openCards.length > 0 ? "confirm" : "idle";
-	const statusMeta =
-		status === "working"
-			? { label: "执行中", color: "var(--warn, #f59e0b)" }
-			: status === "confirm"
-				? { label: "待你确认", color: "var(--warn, #f59e0b)" }
-				: { label: "待命", color: "var(--accent)" };
-	const statusDetail = isWorking
-		? runningTools.length > 0
-			? `正在执行 ${runningTools.length} 个工具：${runningTools
-					.map((tool) => tool.toolName)
-					.slice(0, 3)
-					.join("、")}`
-			: liveRuns.length > 0
-				? `正在运行 ${liveRuns.length} 个后台任务`
-				: "正在组织回复…"
-		: openCards.length > 0
-			? `后台观察中发现 ${openCards.length} 项待你裁决`
-			: "待命中 · 后台持续观察工作区（文件 / Git / 心跳）";
+	const liveTools = activeTools(runningTools);
+	const isWorking =
+		isStreaming ||
+		liveTools.length > 0 ||
+		liveRuns.some((run) => run.status === "running");
 
 	const changedFiles = gitStatus?.isRepo ? gitStatus.files.length : 0;
 	const projectName = basename(workspace) || "未选择工作区";
-	const topGoal = goals[0];
-	const topGoalPercent = topGoal ? Math.round((topGoal.progress ?? 0) * 100) : 0;
+	const linkedGoals = projectGoals(goals, instances, workspace);
+	const linkedIds = new Set(linkedGoals.map((goal) => goal.id));
+	const unlinkedGoals = goals.filter((goal) => !linkedIds.has(goal.id));
 
-	const submitDraft = () => {
-		const text = draft.trim();
-		if (!text) return;
-		setDraft("");
-		onSendPrompt(text);
+	const updateDraft = (text: string) => {
+		draftRef.current = text;
+		setDraft(text);
+		// Persist on edit, not effect cleanup: navigation can unmount us mid-send.
+		draftStore.setDraft(TODAY_DRAFT_KEY, { text });
+	};
+
+	const submitDraft = async (): Promise<void> => {
+		const submitted = draftRef.current;
+		const text = submitted.trim();
+		if (!text || sending || submittingRef.current) return;
+		submittingRef.current = true;
+		setSubmitting(true);
+		setSendError(undefined);
+		draftStore.setDraft(TODAY_DRAFT_KEY, { text: submitted });
+		try {
+			await onSendPrompt(text);
+			// A late success must not erase edits made while sending (even after
+			// a route change and remount). Failure never writes over newer edits.
+			if (draftStore.getDraft(TODAY_DRAFT_KEY)?.text === submitted) {
+				draftStore.clearDraft(TODAY_DRAFT_KEY);
+				if (draftRef.current === submitted) {
+					draftRef.current = "";
+					setDraft("");
+				}
+			}
+		} catch (caught) {
+			setSendError(
+				`发送失败，草稿已保留：${caught instanceof Error ? caught.message : String(caught)}`,
+			);
+		} finally {
+			submittingRef.current = false;
+			setSubmitting(false);
+		}
 	};
 
 	const handleExecuteCard = async (cardId: string) => {
@@ -251,7 +248,11 @@ export function NowSurface({
 			setNotice(
 				result.success
 					? `已通过统一网关执行：${result.message || card.title}`
-					: `执行被拦下：${result.message}`,
+					: `执行失败：${result.message || "未返回具体原因"}`,
+			);
+		} catch (error) {
+			setNotice(
+				`操作未完成：${error instanceof Error ? error.message : String(error)}`,
 			);
 		} finally {
 			setBusyCardId(undefined);
@@ -263,8 +264,12 @@ export function NowSurface({
 		if (!card) return;
 		setBusyCardId(cardId);
 		try {
-			await dismissCard(card);
-			setNotice(`已忽略：${card.title}`);
+			const success = await dismissCard(card);
+			setNotice(success ? `已忽略：${card.title}` : `忽略失败：${card.title}`);
+		} catch (error) {
+			setNotice(
+				`操作未完成：${error instanceof Error ? error.message : String(error)}`,
+			);
 		} finally {
 			setBusyCardId(undefined);
 		}
@@ -281,444 +286,420 @@ export function NowSurface({
 	};
 
 	return (
-		<div
-			style={{
-				flex: 1,
-				height: "100%",
-				display: "flex",
-				flexDirection: "column",
-				background: "var(--bg)",
-				color: "var(--text)",
-				overflow: "hidden",
-			}}
-		>
-			<div ref={scrollRef} style={{ flex: 1, overflowY: "auto" }}>
-				<div style={{ maxWidth: 1000, margin: "0 auto", padding: "24px 32px 28px" }}>
-					{/* ── Agent 常驻状态头 ── */}
-					<header style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 20 }}>
-						<div className={`pa-orb pa-orb-${status}`} style={{ width: 46, height: 46 }}>
-							<span className="pa-orb-core" style={{ width: 30, height: 30 }} />
-							<span className="pa-orb-ring" />
-						</div>
-						<div style={{ flex: 1, minWidth: 0 }}>
-							<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-								<span style={{ fontSize: 19, fontWeight: 700, color: "var(--text)" }}>{greeting}</span>
-								<span
-									style={{
-										fontSize: 10.5,
-										fontWeight: 600,
-										padding: "1px 8px",
-										borderRadius: 999,
-										border: `1px solid ${statusMeta.color}`,
-										color: statusMeta.color,
-										background: "var(--bg-muted)",
-									}}
-								>
-									● {statusMeta.label}
-								</span>
-							</div>
-							<div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 3 }}>{statusDetail}</div>
-							<div style={{ fontSize: 11.5, color: "var(--text-tertiary)", marginTop: 2 }}>
-								{dateText} · 26°C 新加坡
-							</div>
+		<div className="now-workbench">
+			<div className="now-scroll" ref={scrollRef}>
+				<main className="now-content" aria-label="今日工作台">
+					<header className="now-header">
+						<div className="now-greeting">
+							<span className="now-eyebrow">今日 · {dateText}</span>
+							<h1>{greeting}</h1>
+							<p>从手上的项目出发，把重要的事向前推进。</p>
 						</div>
 						<button
 							type="button"
+							className="now-icon-button"
 							onClick={() => void reload()}
-							title="刷新世界状态"
-							style={{
-								display: "inline-flex",
-								alignItems: "center",
-								gap: 5,
-								padding: "6px 10px",
-								borderRadius: 9,
-								border: "1px solid var(--border)",
-								background: "var(--bg-elevated)",
-								color: "var(--text-secondary)",
-								fontSize: 11.5,
-								cursor: "pointer",
-							}}
+							aria-label="刷新今日状态"
+							disabled={loading}
 						>
-							<RefreshCw size={12} />
-							{loading ? "同步中" : "刷新"}
+							<RefreshCw size={15} />
+							{loading ? "读取中" : "刷新"}
 						</button>
 					</header>
-					{/* ── 我知道 ── */}
-					<section style={{ marginBottom: 22 }}>
-						<SectionTitle title="我知道" hint="Agent 对当前世界状态的结构化认知" />
-						<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10 }}>
-							<KnownCard
-								icon={<Folder size={13} />}
-								label="当前工作区"
-								value={projectName}
-								detail={workspace || "尚未选择工程目录"}
+
+					<section className="now-focus" aria-labelledby="now-project-title">
+						<div className="now-section-heading">
+							<span className="now-eyebrow">
+								<Folder size={14} />
+								当前项目
+							</span>
+							<button
+								className="now-link"
+								type="button"
 								onClick={() => onNavigate("projects")}
-							/>
-							<KnownCard
-								icon={<GitBranch size={13} />}
-								label="未提交变更"
-								value={gitStatus?.isRepo ? `${changedFiles} 个文件` : "非 Git 仓库"}
-								detail={
-									gitStatus?.isRepo
-										? `${gitStatus.branch}${gitStatus.ahead ? ` · 领先 ${gitStatus.ahead}` : ""}${
-												gitStatus.behind ? ` · 落后 ${gitStatus.behind}` : ""
-											}`
-										: gitLoading
-											? "正在读取仓库状态…"
-											: "工作区不是 Git 仓库"
-								}
-								onClick={() => (onRefreshGit ? onRefreshGit() : onNavigate("activity"))}
-							/>
-							<KnownCard
-								icon={<Target size={13} />}
-								label="活跃目标"
-								value={goals.length > 0 ? `${goals.length} 个` : "未设定"}
-								detail={topGoal ? `${topGoal.title} · 已完成 ${topGoalPercent}%` : "还没有长程目标，去「目标」创建一个"}
-								onClick={() => onNavigate("goals")}
-							/>
-							<KnownCard
-								icon={<BrainCircuit size={13} />}
-								label="高置信记忆"
-								value={`${memories.length} 条`}
-								detail={memories[0]?.content?.slice(0, 42) || "置信度 ≥ 0.7 的长期记忆"}
-								onClick={() => onNavigate("memory")}
-							/>
+							>
+								{workspace ? "切换项目" : "选择项目"}
+								<ChevronRight size={13} />
+							</button>
 						</div>
-					</section>
-					{/* ── 我在做 ── */}
-					<section style={{ marginBottom: 22 }}>
-						<SectionTitle title="我在做" hint="正在运行的会话与后台任务" onMore={() => onNavigate("activity")} />
-						{isWorking || runningInstances.length > 0 ? (
-							<div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-								{runningTools.length > 0 && (
-									<div style={{ ...CARD_STYLE, padding: "12px 14px" }}>
-										<div style={{ display: "flex", alignItems: "center", gap: 7, marginBottom: 6 }}>
-											<Zap size={13} color="var(--warn, #f59e0b)" />
-											<span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text)" }}>
-												正在执行 {runningTools.length} 个工具
-											</span>
-										</div>
-										<div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-											{runningTools.slice(0, 6).map((tool) => (
-												<span
-													key={tool.toolCallId}
-													style={{
-														fontSize: 11,
-														padding: "2px 8px",
-														borderRadius: 6,
-														background: "var(--bg-muted)",
-														border: "1px solid var(--border)",
-														color: "var(--text-secondary)",
-													}}
-												>
-													{tool.toolName} · {tool.status}
-												</span>
-											))}
-										</div>
-									</div>
-								)}
-								{isStreaming && runningTools.length === 0 && (
-									<div style={{ ...CARD_STYLE, padding: "12px 14px", fontSize: 12.5, color: "var(--text-secondary)" }}>
-										<span style={{ color: "var(--accent)", fontWeight: 600 }}>● 正在组织回复…</span>
-									</div>
-								)}
-								{liveRuns.map((run) => (
-									<div
-										key={run.id}
-										style={{ ...CARD_STYLE, padding: "12px 14px", display: "flex", alignItems: "center", gap: 10 }}
-									>
-										<Clock3 size={13} color="var(--accent)" />
-										<div style={{ flex: 1, minWidth: 0 }}>
-											<div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text)" }}>
-												后台任务 {run.taskId}
-											</div>
-											<div style={{ fontSize: 11.5, color: "var(--text-tertiary)", marginTop: 2 }}>
-												{run.trigger === "scheduled" ? "定时触发" : "手动触发"} · 已运行{" "}
-												{elapsed(run.startedAt || run.createdAt) || "—"}
-												{run.pid ? ` · PID ${run.pid}` : ""}
-											</div>
-										</div>
-										<span
-											style={{
-												fontSize: 10.5,
-												fontWeight: 600,
-												padding: "2px 8px",
-												borderRadius: 6,
-												background: "var(--warn-soft, rgba(245, 158, 11, 0.14))",
-												color: "var(--warn, #f59e0b)",
-											}}
-										>
-											{run.status}
-										</span>
-									</div>
-								))}
-								{runningInstances.map((instance) => (
-									<div
-										key={instance.id}
-										style={{
-											...CARD_STYLE,
-											padding: "12px 14px",
-											display: "flex",
-											alignItems: "center",
-											gap: 10,
-											cursor: "pointer",
-										}}
-										onClick={() => onNavigate("projects")}
-									>
-										<Activity size={13} color="var(--ok, #10b981)" />
-										<div style={{ flex: 1, minWidth: 0 }}>
-											<div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text)" }}>
-												{instanceTitle(instance)}
-											</div>
-											<div style={{ fontSize: 11.5, color: "var(--text-tertiary)", marginTop: 2 }}>
-												{instance.mode} · {basename(instance.cwd) || "无工作区"}
-											</div>
-										</div>
-										<span style={{ fontSize: 10.5, color: "var(--ok, #10b981)", fontWeight: 600 }}>● 在线</span>
-									</div>
-								))}
+						<h2 id="now-project-title" title={projectName}>
+							{projectName}
+						</h2>
+						<details className="now-project-location">
+							<summary className="now-project-path">
+								{workspace || "先选择一个工作区，让助理围绕你的项目协作。"}
+							</summary>
+							<p>{workspace || "尚未选择工作区"}</p>
+						</details>
+						<div className="now-project-meta">
+							<GitBranch size={13} />
+							<span>
+								{gitLoading
+									? "正在读取 Git 状态…"
+									: gitStatus?.isRepo
+										? `${gitStatus.branch} · ${changedFiles} 个文件有变更${gitStatus.ahead ? ` · 领先 ${gitStatus.ahead}` : ""}${gitStatus.behind ? ` · 落后 ${gitStatus.behind}` : ""}`
+										: gitStatus
+											? "当前目录不是 Git 仓库"
+											: "Git 状态尚未读取"}
+							</span>
+							{onRefreshGit && (
+								<button
+									className="now-link"
+									type="button"
+									onClick={onRefreshGit}
+									aria-label="刷新 Git 状态"
+									disabled={gitLoading}
+									aria-busy={gitLoading}
+								>
+									<RefreshCw size={12} />
+								</button>
+							)}
+						</div>
+						<div className="now-goals">
+							<div className="now-section-heading">
+								<h3>项目目标</h3>
+								<button
+									className="now-link"
+									type="button"
+									onClick={() => onNavigate("goals")}
+								>
+									管理目标
+									<ChevronRight size={13} />
+								</button>
 							</div>
-						) : (
-							<EmptyRow text="当前空闲 —— 后台正在观察工作区，有值得出手的事会主动冒泡。" />
-						)}
-					</section>
-					{/* ── 我建议 ── */}
-					<section style={{ marginBottom: 22 }}>
-						<SectionTitle
-							title="我建议"
-							hint="主动决策产生的行动卡片 · 执行走统一网关（受权限 / 预算 / 熔断约束）"
-						/>
-						{openCards.length > 0 ? (
-							<div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-								{openCards.map((card) => (
-									<div key={card.id} style={{ ...CARD_STYLE, padding: "14px 16px" }}>
-										<div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
-											<AlertCircle size={14} color="var(--warn, #f59e0b)" style={{ marginTop: 2 }} />
-											<div style={{ flex: 1, minWidth: 0 }}>
-												<div style={{ fontSize: 13, fontWeight: 650, color: "var(--text)" }}>{card.title}</div>
-												<div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
-													{card.summary}
-												</div>
-												<div style={{ fontSize: 11, color: "var(--text-tertiary)", marginTop: 4 }}>
-													{card.actionType} · {card.createdAt?.slice(11, 16)}
-												</div>
-											</div>
-										</div>
-										<div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-											<button
-												type="button"
-												disabled={busyCardId === card.id}
-												onClick={() => void handleExecuteCard(card.id)}
-												style={{
-													padding: "5px 12px",
-													borderRadius: 8,
-													border: "1px solid var(--accent)",
-													background: "var(--accent-soft)",
-													color: "var(--accent)",
-													fontSize: 12,
-													fontWeight: 600,
-													cursor: busyCardId === card.id ? "wait" : "pointer",
-												}}
-											>
-												{busyCardId === card.id ? "执行中…" : "一键执行"}
-											</button>
-											<button
-												type="button"
-												disabled={busyCardId === card.id}
-												onClick={() => void handleDismissCard(card.id)}
-												style={{
-													padding: "5px 12px",
-													borderRadius: 8,
-													border: "1px solid var(--border)",
-													background: "transparent",
-													color: "var(--text-secondary)",
-													fontSize: 12,
-													cursor: "pointer",
-												}}
-											>
-												忽略
-											</button>
-										</div>
-									</div>
-								))}
-							</div>
-						) : (
-							<EmptyRow text="暂无待裁决建议 —— Agent 正在后台观察，发现值得出手的事会主动冒泡。" />
-						)}
-					</section>
-					{/* ── 最近活动 ── */}
-					<section>
-						<SectionTitle title="最近活动" hint="行动卡片与任务运行的真实时间线" onMore={() => onNavigate("activity")} />
-						{activity.length > 0 ? (
-							<div style={{ ...CARD_STYLE, padding: "12px 16px", display: "flex", flexDirection: "column", gap: 10 }}>
-								{activity.map((item) => (
-									<div key={item.id} style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-										<span style={{ fontSize: 11, color: "var(--text-tertiary)", width: 40, flexShrink: 0, paddingTop: 1 }}>
-											{item.time}
-										</span>
-										<span
-											style={{
-												width: 6,
-												height: 6,
-												borderRadius: 999,
-												marginTop: 5,
-												flexShrink: 0,
-												background:
-													item.kind === "card" ? "var(--warn, #f59e0b)" : "var(--ok, #10b981)",
-											}}
-										/>
-										<div style={{ minWidth: 0 }}>
-											<div style={{ fontSize: 12.5, color: "var(--text)", fontWeight: 550 }}>{item.label}</div>
-											{item.detail && (
-												<div
-													style={{
-														fontSize: 11.5,
-														color: "var(--text-tertiary)",
-														marginTop: 2,
-														overflow: "hidden",
-														textOverflow: "ellipsis",
-														whiteSpace: "nowrap",
-													}}
-												>
-													{item.detail}
-												</div>
-											)}
-										</div>
-									</div>
-								))}
-							</div>
-						) : (
-							<EmptyRow text="还没有活动记录 —— 事件总线一旦捕捉到工作区变化就会出现在这里。" />
-						)}
-					</section>
-
-
-
-
-				</div>
-			</div>
-
-			{/* ── 指令条：Chat 降级为「下达指令的仪器」 ── */}
-			<div style={{ borderTop: "1px solid var(--border)", padding: "12px 32px 18px", background: "var(--bg)" }}>
-				<div style={{ maxWidth: 1000, margin: "0 auto" }}>
-					{notice && (
-						<div
-							style={{
-								display: "flex",
-								alignItems: "center",
-								gap: 6,
-								marginBottom: 8,
-								fontSize: 11.5,
-								color: "var(--accent)",
+							{loading && !linkedGoals.length ? (
+								<p className="now-empty">正在读取目标…</p>
+							) : linkedGoals.length ? (
+								<GoalList goals={linkedGoals} onNavigate={onNavigate} />
+							) : (
+								<p className="now-empty">
+									{workspace
+										? "当前项目尚未关联目标。可以查看个人目标，或先告诉我想推进什么。"
+										: "选择项目后，这里会显示与项目会话关联的目标。"}
+								</p>
+							)}
+						</div>
+						<button
+							type="button"
+							className="now-primary"
+							onClick={() => {
+								updateDraft(
+									workspace
+										? `请结合当前项目 ${workspace} 的真实状态，帮我梳理下一步。先给建议，不执行改动。`
+										: "帮我梳理今天最重要的一件事。先问清目标，不执行改动。",
+								);
+								inputRef.current?.focus();
 							}}
 						>
-							<Check size={12} />
-							<span>{notice}</span>
+							<Sparkles size={14} />
+							一起梳理下一步
+							<ChevronRight size={14} />
+						</button>
+						<span className="now-inline-hint">填入下方，确认后再发送</span>
+					</section>
+
+					{unlinkedGoals.length > 0 && (
+						<details className="now-disclosure">
+							<summary>
+								其他个人目标{" "}
+								<span>{unlinkedGoals.length} · 未关联当前项目</span>
+							</summary>
+							<GoalList goals={unlinkedGoals} onNavigate={onNavigate} />
+						</details>
+					)}
+
+					<div className="now-columns">
+						<section
+							className="now-section"
+							aria-labelledby="now-actions-title"
+						>
+							<div className="now-section-heading">
+								<h2 id="now-actions-title">值得你看一眼</h2>
+								<span className="now-caption">
+									{openCards.length ? `${openCards.length} 项待确认` : "建议"}
+								</span>
+							</div>
+							<p className="now-section-description">
+								由真实行动卡片整理，是否执行由你决定。
+							</p>
+							{loading && !openCards.length ? (
+								<p className="now-empty">正在读取建议…</p>
+							) : openCards.length ? (
+								<div className="now-action-list">
+									{openCards.map((card, index) => {
+										const row = (
+											<article
+												className="now-action"
+												key={card.id}
+												aria-label={card.title}
+											>
+												<h3 title={card.title}>{card.title}</h3>
+												<DetailText text={card.summary} />
+												<div className="now-action-buttons">
+													<button
+														type="button"
+														className="now-primary"
+														aria-label={`执行建议：${card.title}`}
+														disabled={Boolean(busyCardId)}
+														onClick={() => void handleExecuteCard(card.id)}
+													>
+														{busyCardId === card.id ? "处理中…" : "执行建议"}
+													</button>
+													<button
+														type="button"
+														className="now-quiet"
+														aria-label={`忽略建议：${card.title}`}
+														disabled={Boolean(busyCardId)}
+														onClick={() => void handleDismissCard(card.id)}
+													>
+														忽略
+													</button>
+													<span className="now-caption">{card.actionType}</span>
+												</div>
+											</article>
+										);
+										return index < 3 ? row : null;
+									})}
+									{openCards.length > 3 && (
+										<details className="now-disclosure">
+											<summary>还有 {openCards.length - 3} 项建议</summary>
+											{openCards.slice(3).map((card) => (
+												<article className="now-action" key={card.id}>
+													<h3 title={card.title}>{card.title}</h3>
+													<DetailText text={card.summary} />
+													<div className="now-action-buttons">
+														<button
+															type="button"
+															className="now-primary"
+															aria-label={`执行建议：${card.title}`}
+															disabled={Boolean(busyCardId)}
+															onClick={() => void handleExecuteCard(card.id)}
+														>
+															执行建议
+														</button>
+														<button
+															type="button"
+															className="now-quiet"
+															aria-label={`忽略建议：${card.title}`}
+															disabled={Boolean(busyCardId)}
+															onClick={() => void handleDismissCard(card.id)}
+														>
+															忽略
+														</button>
+													</div>
+												</article>
+											))}
+										</details>
+									)}
+								</div>
+							) : (
+								<div className="now-empty-panel">
+									<Check size={18} />
+									<p>目前没有待确认的建议</p>
+									<span>有新的行动卡片时，会显示在这里。</span>
+								</div>
+							)}
+						</section>
+
+						<section
+							className="now-section now-progress"
+							aria-labelledby="now-progress-title"
+						>
+							<div className="now-section-heading">
+								<h2 id="now-progress-title">助理进展</h2>
+								<button
+									type="button"
+									className="now-link"
+									onClick={() => onNavigate("activity")}
+								>
+									活动与回执
+									<ChevronRight size={13} />
+								</button>
+							</div>
+							<div className="now-status" role="status">
+								<span
+									className={`now-status-dot${isWorking ? " is-working" : ""}`}
+								/>
+								<span>
+									{isWorking
+										? "正在处理"
+										: liveRuns.length
+											? "有任务排队"
+											: openCards.length
+												? "等待你的确认"
+												: "准备好协作"}
+								</span>
+							</div>
+							<p className="now-section-description">
+								{isWorking || liveRuns.length
+									? "以下为当前工具和后台任务状态。"
+									: "没有正在执行的任务。你可以随时交代下一步。"}
+							</p>
+							{liveTools.length > 0 && (
+								<div className="now-tool-list">
+									{liveTools.map((tool) => (
+										<span key={tool.toolCallId}>
+											<Zap size={12} />
+											{tool.toolName} ·{" "}
+											{tool.status === "updating" ? "更新中" : "执行中"}
+										</span>
+									))}
+								</div>
+							)}
+							{isStreaming && !liveTools.length && (
+								<p className="now-empty">正在组织回复…</p>
+							)}
+							{liveRuns.length > 0 && (
+								<div className="now-run-list">
+									{liveRuns.map((run) => (
+										<div key={run.id} className="now-run">
+											<Clock3 size={14} />
+											<div>
+												<strong>任务 {run.taskId}</strong>
+												<p>
+													{run.status === "queued"
+														? "排队中 · 尚未开始"
+														: `执行中 · 已运行 ${elapsed(run.startedAt) || "—"}`}{" "}
+													·{" "}
+													{run.trigger === "scheduled"
+														? "定时触发"
+														: "手动触发"}
+												</p>
+											</div>
+										</div>
+									))}
+								</div>
+							)}
+							{runningInstances.length > 0 && (
+								<button
+									className="now-session-link now-link"
+									type="button"
+									onClick={() => onNavigate("projects")}
+								>
+									<Activity size={13} />
+									{runningInstances.length} 个会话在线或启动中 · 不代表正在执行
+									<ChevronRight size={13} />
+								</button>
+							)}
+							{activity.length > 0 && (
+								<div className="now-recent">
+									<h3>最近活动</h3>
+									{activity.slice(0, 3).map((item) => (
+										<div className="now-receipt" key={item.id}>
+											<time>{item.time || "—"}</time>
+											<div>
+												<strong>{item.label}</strong>
+												{item.detail && <DetailText text={item.detail} />}
+											</div>
+										</div>
+									))}
+									<button
+										type="button"
+										className="now-link"
+										onClick={() => onNavigate("activity")}
+									>
+										查看完整活动与执行结果
+										<ChevronRight size={13} />
+									</button>
+								</div>
+							)}
+						</section>
+					</div>
+				</main>
+			</div>
+
+			<footer className="now-command">
+				<div className="now-command-inner">
+					{sendError && (
+						<div role="alert" id="now-send-error" className="now-error">
+							{sendError}
+							<button
+								className="now-link"
+								type="button"
+								disabled={sending || submitting}
+								onClick={submitDraft}
+							>
+								重试发送
+							</button>
 						</div>
 					)}
-					<div
-						style={{
-							display: "flex",
-							alignItems: "center",
-							gap: 10,
-							background: "var(--bg-elevated)",
-							border: "1px solid var(--border)",
-							borderRadius: 14,
-							padding: "9px 10px 9px 14px",
-							boxShadow: "var(--shadow-soft)",
-						}}
-					>
-						<Sparkles size={14} color="var(--accent)" />
+					{notice && (
+						<div className="now-notice" role="status">
+							<Check size={13} />
+							<span>{notice}</span>
+							<button
+								className="now-link"
+								type="button"
+								onClick={() => onNavigate("activity")}
+							>
+								查看回执
+							</button>
+						</div>
+					)}
+					<div className="now-input-row">
+						<Sparkles size={17} />
 						<input
+							ref={inputRef}
 							type="text"
+							aria-label="交代今天要推进的事"
+							aria-describedby={sendError ? "now-send-error" : "now-send-hint"}
 							value={draft}
-							onChange={(event) => setDraft(event.target.value)}
+							onChange={(event) => updateDraft(event.target.value)}
 							onKeyDown={(event) => {
-								if (event.key === "Enter") submitDraft();
+								if (
+									event.key === "Enter" &&
+									!event.nativeEvent.isComposing &&
+									event.keyCode !== 229
+								)
+									void submitDraft();
 							}}
-							placeholder="对 OpenPI 说点什么，或点上面的建议 —— 这会交给对话面板执行"
-							style={{
-								flex: 1,
-								border: "none",
-								outline: "none",
-								background: "transparent",
-								color: "var(--text)",
-								fontSize: 13,
-								minWidth: 0,
-							}}
+							placeholder={
+								workspace
+									? `想在 ${projectName} 中推进什么？`
+									: "今天，想一起推进什么？"
+							}
 						/>
 						<button
+							className="now-send"
 							type="button"
 							onClick={submitDraft}
-							disabled={!draft.trim()}
+							disabled={!draft.trim() || sending || submitting}
+							aria-busy={sending || submitting}
+							aria-label={sendError ? "重试发送" : "发送指令"}
 							title="交给对话面板执行"
-							style={{
-								width: 30,
-								height: 30,
-								borderRadius: 999,
-								border: "none",
-								display: "inline-flex",
-								alignItems: "center",
-								justifyContent: "center",
-								background: draft.trim() ? "var(--accent)" : "var(--bg-muted)",
-								color: draft.trim() ? "#fff" : "var(--text-tertiary)",
-								cursor: draft.trim() ? "pointer" : "default",
-							}}
 						>
-							<ArrowUp size={15} />
+							<ArrowUp size={17} />
 						</button>
 					</div>
-					<div
-						style={{
-							display: "flex",
-							alignItems: "center",
-							gap: 12,
-							marginTop: 8,
-							fontSize: 11,
-							color: "var(--text-tertiary)",
-						}}
-					>
-						<button
-							type="button"
-							onClick={() => onNavigate("chat")}
-							style={{
-								border: "none",
-								background: "transparent",
-								color: "var(--text-tertiary)",
-								fontSize: 11,
-								cursor: "pointer",
-								display: "inline-flex",
-								alignItems: "center",
-								gap: 4,
-								padding: 0,
-							}}
-						>
-							<BookOpen size={11} />
-							打开对话面板
-						</button>
-						<button
-							type="button"
-							onClick={onOpenSettings}
-							style={{
-								border: "none",
-								background: "transparent",
-								color: "var(--text-tertiary)",
-								fontSize: 11,
-								cursor: "pointer",
-								display: "inline-flex",
-								alignItems: "center",
-								gap: 4,
-								padding: 0,
-							}}
-						>
-							<Zap size={11} />
-							模型与系统设置
-						</button>
+					<div className="now-command-meta">
+						<span id="now-send-hint">确认发送后，在对话中继续协作</span>
+						<nav aria-label="今日快捷导航">
+							<button
+								type="button"
+								className="now-link"
+								onClick={() => onNavigate("chat")}
+							>
+								<BookOpen size={12} />
+								打开对话
+							</button>
+							<button
+								type="button"
+								className="now-link"
+								onClick={() => onNavigate("memory")}
+							>
+								记忆{memories.length > 0 ? ` · ${memories.length}` : ""}
+							</button>
+							<button
+								type="button"
+								className="now-link"
+								onClick={onOpenSettings}
+							>
+								设置
+							</button>
+						</nav>
 					</div>
 				</div>
-			</div>
+			</footer>
 		</div>
 	);
 }
-
-

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use ort::session::Session;
 use ort::value::Tensor;
-use tokio::sync::Mutex;
 use tokenizers::Tokenizer;
+use tokio::sync::Mutex;
 
 use crate::types::{JevAnswer, JevQuestion, JevRequest, JevResponse};
 
@@ -27,7 +27,10 @@ impl LocalVerdictEngine {
     /// Attempts to load engine from ~/.openpi/models/verdict or custom path
     pub fn try_load_default() -> Result<Self> {
         let home = std::env::var("HOME").map_err(|_| anyhow!("HOME not set"))?;
-        let model_dir = PathBuf::from(home).join(".openpi").join("models").join("verdict");
+        let model_dir = PathBuf::from(home)
+            .join(".openpi")
+            .join("models")
+            .join("verdict");
         Self::load_from_dir(&model_dir)
     }
 
@@ -50,7 +53,10 @@ impl LocalVerdictEngine {
         }) {
             Ok(res) => res?,
             Err(panic_err) => {
-                return Err(anyhow!("ONNX dynamic library runtime unavailable: {:?}", panic_err));
+                return Err(anyhow!(
+                    "ONNX dynamic library runtime unavailable: {:?}",
+                    panic_err
+                ));
             }
         };
 
@@ -111,8 +117,8 @@ impl LocalVerdictEngine {
         // `Session::run` is a blocking CPU call, so it runs on the blocking pool
         // instead of stalling the async runtime while the lock is held.
         let guard = self.session.clone().lock_owned().await;
-        let (pooled, hidden_dim) = tokio::task::spawn_blocking(
-            move || -> Result<(Vec<f32>, usize)> {
+        let (pooled, hidden_dim) =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<f32>, usize)> {
                 let mut session = guard;
                 let outputs = session
                     .run(ort::inputs![
@@ -145,10 +151,9 @@ impl LocalVerdictEngine {
                     }
                 }
                 Ok((pooled, hidden))
-            },
-        )
-        .await
-        .map_err(|e| anyhow!("embedding task failed: {e}"))??;
+            })
+            .await
+            .map_err(|e| anyhow!("embedding task failed: {e}"))??;
 
         Ok(pooled.chunks(hidden_dim).map(|row| row.to_vec()).collect())
     }
@@ -271,7 +276,11 @@ impl LocalVerdictEngine {
                             best_idx = i;
                         }
                     }
-                    let score = if n > 1 { best_idx as f32 / (n - 1) as f32 } else { 0.5 };
+                    let score = if n > 1 {
+                        best_idx as f32 / (n - 1) as f32
+                    } else {
+                        0.5
+                    };
                     let confidence = ((best_sim + 1.0) / 2.0).clamp(0.0, 1.0);
                     answers.push(JevAnswer {
                         id: id.clone(),
@@ -299,5 +308,9 @@ fn instructions_of(question: &JevQuestion) -> &str {
 }
 
 fn context_prompt(state: &str, question: &JevQuestion) -> String {
-    format!("Context:\n{}\nQuestion: {}", state, instructions_of(question))
+    format!(
+        "Context:\n{}\nQuestion: {}",
+        state,
+        instructions_of(question)
+    )
 }

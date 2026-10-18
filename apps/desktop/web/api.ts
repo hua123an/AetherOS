@@ -1,3 +1,4 @@
+import { isMacOS } from "./lib/platform";
 import type { SpeechInputEvent } from "./lib/speech-recognition";
 import type {
 	AppSettings,
@@ -106,6 +107,14 @@ const NON_RETRYABLE_CHANNELS = new Set([
 	"delete_conversation",
 	"delete_task",
 	"create_conversation",
+	"run_task",
+	"create_task",
+	"set_task_paused",
+		"cancel_run",
+		"execute_action_card",
+		"execute_through_gateway",
+	"spawn_subagent",
+	"save_media",
 ]);
 
 async function call<T>(channel: string, args?: unknown, maxRetries = 4): Promise<T> {
@@ -189,7 +198,11 @@ export const desktopApi = {
 			inMemory: input.inMemory,
 		}),
 	selectWorkspace: async (defaultPath?: string): Promise<string | undefined> => {
-		const res = await call<string | null | undefined>("select_workspace", { defaultPath });
+		// Native folder selection currently uses AppleScript. Other systems retain
+// workspace creation through an explicit path, not a non-functional picker.
+const res = isMacOS
+? await call<string | null | undefined>("select_workspace", { defaultPath })
+: window.prompt("请输入项目工作区的绝对路径（当前平台暂不支持原生文件夹选择器）", defaultPath ?? "");
 		return typeof res === "string" && res.trim().length > 0 ? res : undefined;
 	},
 	getWorkspaceSummary: (cwd: string) => call<WorkspaceSummary>("get_workspace_summary", { cwd }),
@@ -243,8 +256,8 @@ export const desktopApi = {
 		call<boolean>("delete_memory_entry", { cwd, memoryType, key, scope }),
 
 	// Personal Agent OS APIs
-	listPersonalMemories: (category?: string, minImportance?: number, limit = 50) =>
-		call<{ memories: PersonalMemoryRecord[] }>("list_personal_memories", { category, minImportance, limit }),
+		listPersonalMemories: (category?: string, minImportance?: number, limit = 50, offset = 0) =>
+			call<{ memories: PersonalMemoryRecord[]; total?: number }>("list_personal_memories", { category, minImportance, limit, offset }),
 	upsertPersonalMemory: (memory: PersonalMemoryRecord) =>
 		call<{ success: boolean; id: string }>("upsert_personal_memory", { memory }),
 	deletePersonalMemory: (id: string) =>
@@ -263,7 +276,9 @@ export const desktopApi = {
 	listActionCards: (status?: string, limit = 50) =>
 		call<{ cards: ActionCardRecord[] }>("list_action_cards", { status, limit }),
 	dismissActionCard: (id: string) =>
-		call<{ success: boolean }>("dismiss_action_card", { id }),
+			call<{ success: boolean }>("dismiss_action_card", { id }),
+		executeActionCard: (id: string) =>
+			call<{ success: boolean; message: string; tokensUsed?: number; durationMs?: number }>("execute_action_card", { id }),
 	// 让「个人层主动执行」真正穿透统一网关（受权限 / 预算 / 熔断约束）
 	executeThroughGateway: (context: string, action = "proactive:card", isReadOnly = true) =>
 		call<{ success: boolean; message: string; tokensUsed: number; durationMs: number }>(
@@ -280,12 +295,12 @@ export const desktopApi = {
 					estimatedTokens: 2000,
 					constraint: {
 						timeoutMs: 60000,
-						memoryLimitMb: 512,
-						retryBudget: 2,
+						memoryLimitMb: 0,
+						retryBudget: 0,
 						concurrencyLimit: 3,
-						outputLimitBytes: 2097152,
+						outputLimitBytes: 0,
 						toolCallLimit: 15,
-						recursiveAgentDepth: 2,
+						recursiveAgentDepth: 0,
 						globalKillSwitch: false,
 					},
 				},

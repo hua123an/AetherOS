@@ -123,6 +123,48 @@ describe("buildCausalChain", () => {
 		expect(failed.result).toBe("失败：exit code 1");
 	});
 
+	it("shows execution receipts and uses the receipt timestamp", () => {
+		const succeeded = card({
+			status: "acted",
+			execution: {
+				status: "succeeded",
+				startedAt: "2026-10-11T12:13:00.000Z",
+				finishedAt: "2026-10-11T12:14:00.000Z",
+				result: "已创建审查任务",
+				tokensUsed: 123,
+				durationMs: 456,
+			},
+		});
+		const activity = buildAgentActivity([succeeded]);
+		const chain = buildCausalChain([succeeded]);
+		expect(activity[0].time).toBe(buildAgentActivity([succeeded])[0].time);
+		expect(activity[0].time).not.toBe(buildAgentActivity([card()])[0].time);
+		expect(activity[0].detail).toBe("已创建审查任务");
+		expect(chain[0].result).toBe("已创建审查任务");
+
+		const running = card({
+			status: "running",
+			execution: { status: "running", startedAt: "2026-10-11T12:15:00.000Z" },
+		});
+		expect(buildCausalChain([running])[0].result).toContain("执行中");
+	});
+
+	it("surfaces card execution failures without implying dismissal", () => {
+		const failed = card({
+			status: "failed",
+			execution: {
+				status: "failed",
+				startedAt: "2026-10-11T12:13:00.000Z",
+				finishedAt: "2026-10-11T12:14:00.000Z",
+				error: "权限不足",
+			},
+		});
+		const [entry] = buildCausalChain([failed]);
+		expect(entry.decision).toContain("执行失败");
+		expect(entry.result).toBe("失败：权限不足");
+		expect(buildAgentActivity([failed])[0].detail).toBe("失败：权限不足");
+	});
+
 	it("returns nothing when there is no real activity (no demo fallback)", () => {
 		expect(buildCausalChain()).toEqual([]);
 		expect(buildCausalChain([], [], 5)).toEqual([]);

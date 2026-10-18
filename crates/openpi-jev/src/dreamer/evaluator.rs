@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use super::simulator::ReplaySimulator;
+use serde::{Deserialize, Serialize};
 
 /// 帕累托综合评估结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,11 +94,19 @@ impl Default for ParetoEvaluator {
 
 impl ParetoEvaluator {
     pub fn new(beta1: f64, beta2: f64) -> Self {
-        Self { beta1, beta2, gamma: 0.015 }
+        Self {
+            beta1,
+            beta2,
+            gamma: 0.015,
+        }
     }
 
     pub fn with_gamma(beta1: f64, beta2: f64, gamma: f64) -> Self {
-        Self { beta1, beta2, gamma }
+        Self {
+            beta1,
+            beta2,
+            gamma,
+        }
     }
 
     /// 评估一次完整的做梦回放过程
@@ -122,8 +130,7 @@ impl ParetoEvaluator {
             0.0
         };
 
-        let pareto_reward = discovery_quality
-            - self.beta1 * (total_probes as f64)
+        let pareto_reward = discovery_quality - self.beta1 * (total_probes as f64)
             + self.beta2 * parallelism_efficiency
             - churn_penalty;
 

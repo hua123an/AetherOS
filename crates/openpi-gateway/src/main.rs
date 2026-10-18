@@ -83,7 +83,11 @@ async fn main() -> anyhow::Result<()> {
         cfg.bind,
         cfg.cc_base,
         cfg.cline_base,
-        if is_loopback { " (仅本机)" } else { " (已放行公网!)" }
+        if is_loopback {
+            " (仅本机)"
+        } else {
+            " (已放行公网!)"
+        }
     );
     // 预热 cline 模型表，使路由表在首个请求前就绪（失败自动回退内置表）
     {
@@ -113,7 +117,10 @@ async fn main() -> anyhow::Result<()> {
 
 fn load_cfg() -> anyhow::Result<Cfg> {
     let home = std::env::var("HOME").unwrap_or_default();
-    let cc_auth = env_or("COMMANDCODE_AUTH", &format!("{home}/.commandcode/auth.json"));
+    let cc_auth = env_or(
+        "COMMANDCODE_AUTH",
+        &format!("{home}/.commandcode/auth.json"),
+    );
     let raw = std::fs::read_to_string(&cc_auth)
         .map_err(|e| anyhow::anyhow!("读取 command-code 凭据失败 {cc_auth}: {e}"))?;
     let ccv: Value = serde_json::from_str(&raw)?;
@@ -145,7 +152,10 @@ fn load_cfg() -> anyhow::Result<Cfg> {
 /// 都没有则拒绝启动——宁可起不来，也不允许无鉴权直通付费上游。
 fn load_inbound_key() -> anyhow::Result<String> {
     let home = std::env::var("HOME").unwrap_or_default();
-    let path = env_or("OPENPI_GATEWAY_KEY_FILE", &format!("{home}/.openpi/gateway-key"));
+    let path = env_or(
+        "OPENPI_GATEWAY_KEY_FILE",
+        &format!("{home}/.openpi/gateway-key"),
+    );
     let key = match std::env::var("OPENPI_GATEWAY_KEY") {
         Ok(k) if !k.trim().is_empty() => k.trim().to_string(),
         _ => {
@@ -196,8 +206,16 @@ fn load_cline_auth(path: &str) -> anyhow::Result<ClineAuth> {
         .pointer("/providers/cline-pass/settings/auth")
         .ok_or_else(|| anyhow::anyhow!("providers.json 缺少 cline-pass.auth"))?;
     Ok(ClineAuth {
-        access_token: a.get("accessToken").and_then(Value::as_str).unwrap_or("").to_string(),
-        refresh_token: a.get("refreshToken").and_then(Value::as_str).unwrap_or("").to_string(),
+        access_token: a
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        refresh_token: a
+            .get("refreshToken")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         expires_at: a.get("expiresAt").and_then(Value::as_i64).unwrap_or(0),
     })
 }
@@ -293,7 +311,9 @@ fn is_loopback_bind(bind: &str) -> bool {
 /// 抽成 header 切片 → (授权/拒绝) 的纯函数，便于单测（Incoming 无法在测试中构造）。
 fn check_inbound(req: &Request<Incoming>, cfg: &Cfg) -> Option<Response<Body>> {
     authorize_header(
-        req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+        req.headers()
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
         &cfg.inbound_key,
     )
     .err()
@@ -316,7 +336,10 @@ fn authorize_header(header: Option<&str>, key: &str) -> Result<(), String> {
     let Some(s) = header else {
         return Err("缺少 Authorization 头".into());
     };
-    let Some(tok) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) else {
+    let Some(tok) = s
+        .strip_prefix("Bearer ")
+        .or_else(|| s.strip_prefix("bearer "))
+    else {
         return Err("Authorization 必须为 Bearer <key>".into());
     };
     if ct_eq(tok.trim().as_bytes(), key.as_bytes()) {
@@ -328,7 +351,8 @@ fn authorize_header(header: Option<&str>, key: &str) -> Result<(), String> {
 
 fn unauthorized(msg: &str) -> Response<Body> {
     let mut r = err_resp(StatusCode::UNAUTHORIZED, msg);
-    r.headers_mut().insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
+    r.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
     r
 }
 
@@ -341,7 +365,11 @@ async fn chat(req: Request<Incoming>, cfg: Arc<Cfg>) -> Response<Body> {
         Ok(v) => v,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, &format!("非法 JSON: {e}")),
     };
-    let model = reqv.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    let model = reqv
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let stream = reqv.get("stream").and_then(Value::as_bool).unwrap_or(false);
     match route(&model, &cfg).await {
         Upstream::Cline => chat_cline(reqv, stream, cfg).await,
@@ -366,7 +394,10 @@ async fn cline_token(cfg: &Cfg) -> anyhow::Result<String> {
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("cline refresh 网络错误: {e}"))?;
-    let v: Value = resp.json().await.map_err(|e| anyhow::anyhow!("cline refresh 解析失败: {e}"))?;
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("cline refresh 解析失败: {e}"))?;
     let d = v.get("data").cloned().unwrap_or(v);
     let at = d
         .get("accessToken")
@@ -378,7 +409,10 @@ async fn cline_token(cfg: &Cfg) -> anyhow::Result<String> {
             g.refresh_token = rt.to_string();
         }
     }
-    g.expires_at = d.get("expiresAt").and_then(Value::as_i64).unwrap_or(now + 3_600_000);
+    g.expires_at = d
+        .get("expiresAt")
+        .and_then(Value::as_i64)
+        .unwrap_or(now + 3_600_000);
     Ok(g.access_token.clone())
 }
 
@@ -394,7 +428,12 @@ fn ensure_workos(t: &str) -> String {
 async fn chat_cline(reqv: Value, stream: bool, cfg: Arc<Cfg>) -> Response<Body> {
     let token = match cline_token(&cfg).await {
         Ok(t) => t,
-        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &format!("cline 取 token 失败: {e}")),
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_GATEWAY,
+                &format!("cline 取 token 失败: {e}"),
+            )
+        }
     };
     // 补默认 max_tokens（推理模型额度太小会返回空内容 → 上游 500）
     let mut body = reqv;
@@ -442,7 +481,10 @@ async fn cline_nonstream(upstream: reqwest::Response) -> Response<Body> {
         Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &format!("cline 响应解析失败: {e}")),
     };
     let mut data = v.get("data").cloned().unwrap_or(v);
-    if let Some(msg) = data.pointer_mut("/choices/0/message").and_then(Value::as_object_mut) {
+    if let Some(msg) = data
+        .pointer_mut("/choices/0/message")
+        .and_then(Value::as_object_mut)
+    {
         normalize_message(msg);
     }
     json_resp(data)
@@ -454,7 +496,10 @@ fn normalize_message(msg: &mut Map<String, Value>) {
     }
     if let Some(rd) = msg.get("reasoning_details").cloned() {
         if let Some(arr) = rd.as_array() {
-            let txt: String = arr.iter().filter_map(|d| d.get("text").and_then(Value::as_str)).collect();
+            let txt: String = arr
+                .iter()
+                .filter_map(|d| d.get("text").and_then(Value::as_str))
+                .collect();
             if !txt.is_empty() && !msg.contains_key("reasoning_content") {
                 msg.insert("reasoning_content".into(), json!(txt));
             }
@@ -524,7 +569,10 @@ fn cline_translate(line: &str) -> Option<Bytes> {
         return Some(Bytes::from_static(b"data: [DONE]\n\n"));
     }
     let mut v: Value = serde_json::from_str(payload).ok()?;
-    if let Some(delta) = v.pointer_mut("/choices/0/delta").and_then(Value::as_object_mut) {
+    if let Some(delta) = v
+        .pointer_mut("/choices/0/delta")
+        .and_then(Value::as_object_mut)
+    {
         if let Some(r) = delta.remove("reasoning") {
             delta.insert("reasoning_content".into(), r);
         }
@@ -535,9 +583,17 @@ fn cline_translate(line: &str) -> Option<Bytes> {
 
 // ═════════════════════════ 上游 B: command-code ═════════════════════════
 
-async fn chat_commandcode(reqv: Value, model: String, stream: bool, cfg: Arc<Cfg>) -> Response<Body> {
+async fn chat_commandcode(
+    reqv: Value,
+    model: String,
+    stream: bool,
+    cfg: Arc<Cfg>,
+) -> Response<Body> {
     // 上游只认裸模型 ID（如 z-ai/glm-5.3-flash），必须剥掉 command-code/ 前缀，否则 403。
-    let upstream_model = model.strip_prefix("command-code/").unwrap_or(&model).to_string();
+    let upstream_model = model
+        .strip_prefix("command-code/")
+        .unwrap_or(&model)
+        .to_string();
     let sent = cfg
         .http
         .post(format!("{}/alpha/generate", cfg.cc_base))
@@ -622,6 +678,10 @@ fn build_cc_upstream(model: &str, reqv: &Value) -> Value {
             }
         }
     }
+    let tools = reqv.get("tools").and_then(Value::as_array).map(|arr| arr.iter().filter_map(|tool| {
+        let f = tool.get("function")?;
+        Some(json!({ "name": f.get("name")?, "description": f.get("description").cloned().unwrap_or(Value::Null), "input_schema": f.get("parameters").cloned().unwrap_or_else(|| json!({"type":"object"})) }))
+    }).collect::<Vec<_>>()).unwrap_or_default();
     json!({
         "config": {
             "workingDir": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into()),
@@ -634,7 +694,7 @@ fn build_cc_upstream(model: &str, reqv: &Value) -> Value {
         "permissionMode": "default",
         "threadId": uuid::Uuid::new_v4().to_string(),
         "mode": "agent", "promptCache": "off",
-        "params": { "model": model, "messages": messages, "tools": [], "system": system }
+        "params": { "model": model, "messages": messages, "tools": tools, "system": system }
     })
 }
 
@@ -650,7 +710,9 @@ fn cc_stream(upstream: reqwest::Response, model: String) -> Response<Body> {
                 loop {
                     if let Some(pos) = buf.find('\n') {
                         let line: String = buf.drain(..=pos).collect();
-                        if let Some(out) = cc_translate(line.trim(), &id, &model, created, &mut role) {
+                        if let Some(out) =
+                            cc_translate(line.trim(), &id, &model, created, &mut role)
+                        {
                             return Some((Ok(Frame::data(out)), (up, buf, eof, role, done)));
                         }
                         continue;
@@ -658,7 +720,9 @@ fn cc_stream(upstream: reqwest::Response, model: String) -> Response<Body> {
                     if eof {
                         let rest = std::mem::take(&mut buf);
                         if !rest.trim().is_empty() {
-                            if let Some(out) = cc_translate(rest.trim(), &id, &model, created, &mut role) {
+                            if let Some(out) =
+                                cc_translate(rest.trim(), &id, &model, created, &mut role)
+                            {
                                 return Some((Ok(Frame::data(out)), (up, buf, eof, role, done)));
                             }
                         }
@@ -699,19 +763,51 @@ fn cc_translate(line: &str, id: &str, model: &str, created: i64, role: &mut bool
                 return None;
             }
             *role = true;
-            Some(sse_chunk(id, model, created, json!({ "role": "assistant", "content": "" }), Value::Null, None))
+            Some(sse_chunk(
+                id,
+                model,
+                created,
+                json!({ "role": "assistant", "content": "" }),
+                Value::Null,
+                None,
+            ))
         }
         "text-delta" => {
             let t = v.get("text").and_then(Value::as_str).unwrap_or("");
-            (!t.is_empty()).then(|| sse_chunk(id, model, created, json!({ "content": t }), Value::Null, None))
+            (!t.is_empty()).then(|| {
+                sse_chunk(
+                    id,
+                    model,
+                    created,
+                    json!({ "content": t }),
+                    Value::Null,
+                    None,
+                )
+            })
         }
         "reasoning-delta" => {
             let t = v.get("text").and_then(Value::as_str).unwrap_or("");
-            (!t.is_empty()).then(|| sse_chunk(id, model, created, json!({ "reasoning_content": t }), Value::Null, None))
+            (!t.is_empty()).then(|| {
+                sse_chunk(
+                    id,
+                    model,
+                    created,
+                    json!({ "reasoning_content": t }),
+                    Value::Null,
+                    None,
+                )
+            })
         }
         "finish" => {
             let reason = normalize_reason(v.get("finishReason").and_then(Value::as_str));
-            Some(sse_chunk(id, model, created, json!({}), json!(reason), v.get("totalUsage").cloned()))
+            Some(sse_chunk(
+                id,
+                model,
+                created,
+                json!({}),
+                json!(reason),
+                v.get("totalUsage").cloned(),
+            ))
         }
         _ => None,
     }
@@ -735,10 +831,19 @@ async fn cc_nonstream(upstream: reqwest::Response, model: String) -> Response<Bo
             }
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 match v.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "text-delta" => if let Some(t) = v.get("text").and_then(Value::as_str) { content.push_str(t) },
-                    "reasoning-delta" => if let Some(t) = v.get("text").and_then(Value::as_str) { reasoning.push_str(t) },
+                    "text-delta" => {
+                        if let Some(t) = v.get("text").and_then(Value::as_str) {
+                            content.push_str(t)
+                        }
+                    }
+                    "reasoning-delta" => {
+                        if let Some(t) = v.get("text").and_then(Value::as_str) {
+                            reasoning.push_str(t)
+                        }
+                    }
                     "finish" => {
-                        finish = normalize_reason(v.get("finishReason").and_then(Value::as_str)).to_string();
+                        finish = normalize_reason(v.get("finishReason").and_then(Value::as_str))
+                            .to_string();
                         usage = v.get("totalUsage").cloned().unwrap_or(Value::Null);
                     }
                     _ => {}
@@ -802,7 +907,14 @@ fn cc_blocks(c: Option<&Value>) -> Vec<Value> {
     }
 }
 
-fn sse_chunk(id: &str, model: &str, created: i64, delta: Value, finish: Value, usage: Option<Value>) -> Bytes {
+fn sse_chunk(
+    id: &str,
+    model: &str,
+    created: i64,
+    delta: Value,
+    finish: Value,
+    usage: Option<Value>,
+) -> Bytes {
     let mut obj = json!({
         "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
         "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
@@ -896,7 +1008,10 @@ fn find_int(u: &Value, keys: [&str; 9]) -> Option<i64> {
         }
     }
     for k in keys {
-        if let Some(v) = u.pointer(&format!("/prompt_tokens_details/{k}")).and_then(Value::as_i64) {
+        if let Some(v) = u
+            .pointer(&format!("/prompt_tokens_details/{k}"))
+            .and_then(Value::as_i64)
+        {
             if v > 0 {
                 return Some(v);
             }
@@ -932,7 +1047,9 @@ fn err_resp(code: StatusCode, msg: &str) -> Response<Body> {
     Response::builder()
         .status(code)
         .header("content-type", "application/json")
-        .body(full(json!({ "error": { "message": msg, "type": "gateway_error" } }).to_string()))
+        .body(full(
+            json!({ "error": { "message": msg, "type": "gateway_error" } }).to_string(),
+        ))
         .unwrap()
 }
 
@@ -1170,21 +1287,35 @@ mod inbound_auth_tests {
 
     #[test]
     fn malformed_scheme_is_rejected() {
-        for bad in ["Basic YWJjOjEyMw==", "unit-test-key-0123456789", KEY, "Token abc", "Bearer"] {
+        for bad in [
+            "Basic YWJjOjEyMw==",
+            "unit-test-key-0123456789",
+            KEY,
+            "Token abc",
+            "Bearer",
+        ] {
             assert!(authorize_header(Some(bad), KEY).is_err(), "必须拒绝: {bad}");
         }
     }
 
     #[test]
     fn wrong_token_is_rejected() {
-        for bad in ["Bearer wrong-key-000000000", "Bearer ", "Bearer x", "Bearer unit-test-key-012345678"] {
+        for bad in [
+            "Bearer wrong-key-000000000",
+            "Bearer ",
+            "Bearer x",
+            "Bearer unit-test-key-012345678",
+        ] {
             assert!(authorize_header(Some(bad), KEY).is_err(), "必须拒绝: {bad}");
         }
     }
 
     #[test]
     fn correct_key_passes_case_insensitive_scheme() {
-        for good in ["Bearer unit-test-key-0123456789", "bearer unit-test-key-0123456789"] {
+        for good in [
+            "Bearer unit-test-key-0123456789",
+            "bearer unit-test-key-0123456789",
+        ] {
             assert!(authorize_header(Some(good), KEY).is_ok(), "应放行: {good}");
         }
     }
@@ -1214,7 +1345,9 @@ mod cc_usage_tests {
 
     #[test]
     fn camel_case_and_nested_spellings_are_accepted() {
-        let camel = cc_openai_usage(&json!({ "inputTokens": 10, "outputTokens": 1, "cacheReadTokens": 900 }));
+        let camel = cc_openai_usage(
+            &json!({ "inputTokens": 10, "outputTokens": 1, "cacheReadTokens": 900 }),
+        );
         assert_eq!(camel["prompt_tokens_details"]["cached_tokens"], 900);
         assert_eq!(camel["prompt_tokens"], 910);
 
@@ -1228,14 +1361,19 @@ mod cc_usage_tests {
 
     #[test]
     fn no_cache_fields_keeps_the_old_payload() {
-        let u = cc_openai_usage(&json!({ "inputTokens": 100, "outputTokens": 5, "totalTokens": 105 }));
-        assert_eq!(u, json!({ "prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105 }));
+        let u =
+            cc_openai_usage(&json!({ "inputTokens": 100, "outputTokens": 5, "totalTokens": 105 }));
+        assert_eq!(
+            u,
+            json!({ "prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105 })
+        );
         assert!(u.get("prompt_tokens_details").is_none());
     }
 
     #[test]
     fn zero_cache_counts_are_treated_as_absent() {
-        let u = cc_openai_usage(&json!({ "inputTokens": 7, "outputTokens": 1, "cacheReadTokens": 0 }));
+        let u =
+            cc_openai_usage(&json!({ "inputTokens": 7, "outputTokens": 1, "cacheReadTokens": 0 }));
         assert_eq!(u["prompt_tokens"], 7);
         assert!(u.get("prompt_tokens_details").is_none());
     }
@@ -1247,7 +1385,12 @@ mod bind_guard_tests {
 
     #[test]
     fn plain_loopback_forms_are_recognized() {
-        for good in ["127.0.0.1:8788", "localhost:8788", "127.0.0.54:8788", "[::1]:8788"] {
+        for good in [
+            "127.0.0.1:8788",
+            "localhost:8788",
+            "127.0.0.54:8788",
+            "[::1]:8788",
+        ] {
             assert!(is_loopback_bind(good), "应视为回环: {good}");
         }
     }
@@ -1256,7 +1399,14 @@ mod bind_guard_tests {
     fn wildcard_and_public_binds_are_not_loopback() {
         // The trap this test pins: `":8788"` parses as 0.0.0.0 (all interfaces),
         // so an empty host must count as NON-loopback.
-        for bad in [":8788", "8788", "0.0.0.0:8788", "[::]:8788", "192.168.1.10:8788", "lan.local:8788"] {
+        for bad in [
+            ":8788",
+            "8788",
+            "0.0.0.0:8788",
+            "[::]:8788",
+            "192.168.1.10:8788",
+            "lan.local:8788",
+        ] {
             assert!(!is_loopback_bind(bad), "不得视为回环: {bad}");
         }
     }
@@ -1290,7 +1440,9 @@ mod cc_usage_fold_guard_tests {
 
     #[test]
     fn no_total_tokens_falls_back_to_the_documented_assumption() {
-        let u = cc_openai_usage(&json!({ "inputTokens": 10, "outputTokens": 1, "cacheReadTokens": 900 }));
+        let u = cc_openai_usage(
+            &json!({ "inputTokens": 10, "outputTokens": 1, "cacheReadTokens": 900 }),
+        );
         assert_eq!(u["prompt_tokens"], 910);
     }
 }

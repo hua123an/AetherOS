@@ -114,14 +114,22 @@ impl PreferenceManager {
     }
 
     /// 归因分类器：依据用户反馈/修改文本与情境判定归因方向
-    pub fn attribute_reaction(
-        feedback_text: &str,
-        is_repetitive: bool,
-    ) -> AttributionCategory {
+    pub fn attribute_reaction(feedback_text: &str, is_repetitive: bool) -> AttributionCategory {
         let lower = feedback_text.to_lowercase();
-        if lower.contains("bug") || lower.contains("报错") || lower.contains("崩溃") || lower.contains("失败") || lower.contains("fix") {
+        if lower.contains("bug")
+            || lower.contains("报错")
+            || lower.contains("崩溃")
+            || lower.contains("失败")
+            || lower.contains("fix")
+        {
             AttributionCategory::BugOrError
-        } else if lower.contains("以后") || lower.contains("始终") || lower.contains("默认") || lower.contains("总是") || lower.contains("习惯") || is_repetitive {
+        } else if lower.contains("以后")
+            || lower.contains("始终")
+            || lower.contains("默认")
+            || lower.contains("总是")
+            || lower.contains("习惯")
+            || is_repetitive
+        {
             AttributionCategory::PreferenceChange
         } else {
             // 常规单次改动默认归入需求临时变更
@@ -135,9 +143,10 @@ impl PreferenceManager {
         let now = chrono::Utc::now().timestamp_millis();
 
         // 查找该 key 的前一版本
-        let prev_record = store.records_by_key.get(&input.key).and_then(|ids| {
-            ids.last().and_then(|id| store.records_by_id.get(id))
-        });
+        let prev_record = store
+            .records_by_key
+            .get(&input.key)
+            .and_then(|ids| ids.last().and_then(|id| store.records_by_id.get(id)));
 
         let (new_version, supersedes) = match prev_record {
             Some(prev) => (prev.version + 1, Some(prev.id.clone())),
@@ -172,18 +181,17 @@ impl PreferenceManager {
         };
 
         store.records_by_id.insert(id.clone(), record.clone());
-        store
-            .records_by_key
-            .entry(input.key)
-            .or_default()
-            .push(id);
+        store.records_by_key.entry(input.key).or_default().push(id);
 
         record
     }
 
     /// 原子化回滚偏好 (Rollback API)
     /// 将目标偏好标记为 RolledBack，并尝试恢复其前置版本
-    pub fn rollback_preference(&self, id: &str) -> Result<Option<UserPreferenceRecord>, AttributionError> {
+    pub fn rollback_preference(
+        &self,
+        id: &str,
+    ) -> Result<Option<UserPreferenceRecord>, AttributionError> {
         let mut store = self.store.write().unwrap();
         let now = chrono::Utc::now().timestamp_millis();
 

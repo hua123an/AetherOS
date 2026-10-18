@@ -61,7 +61,7 @@ export const ExtensionsTab: FC<ExtensionsTabProps> = ({
 	onInstallSkill,
 	onRemoveSkill,
 }) => {
-	const [activeSubTab, setActiveSubTab] = useState<"repos" | "market" | "skills" | "mcp">("repos");
+	const [activeSubTab, setActiveSubTab] = useState<"repos" | "market" | "skills" | "mcp">("skills");
 	const [selectedRepoFilter, setSelectedRepoFilter] = useState<MarketplaceRepo | null>(null);
 	const [previewSkill, setPreviewSkill] = useState<MarketplacePackage | null>(null);
 
@@ -266,28 +266,6 @@ export const ExtensionsTab: FC<ExtensionsTabProps> = ({
 				<div className="segmented-pill-group" style={{ padding: "4px" }}>
 					<button
 						type="button"
-						className={`segmented-pill-btn ${activeSubTab === "repos" ? "active" : ""}`}
-						style={{ padding: "6px 16px", fontSize: "13px" }}
-						onClick={() => setActiveSubTab("repos")}
-					>
-						<span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-							<Github size={15} /> 知名仓库源 ({allRepositories.length})
-						</span>
-					</button>
-
-					<button
-						type="button"
-						className={`segmented-pill-btn ${activeSubTab === "market" ? "active" : ""}`}
-						style={{ padding: "6px 16px", fontSize: "13px" }}
-						onClick={() => setActiveSubTab("market")}
-					>
-						<span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-							<Store size={15} /> 插件市场 ({MARKETPLACE_PACKAGES.length})
-						</span>
-					</button>
-
-					<button
-						type="button"
 						className={`segmented-pill-btn ${activeSubTab === "skills" ? "active" : ""}`}
 						style={{ padding: "6px 16px", fontSize: "13px" }}
 						onClick={() => setActiveSubTab("skills")}
@@ -304,7 +282,29 @@ export const ExtensionsTab: FC<ExtensionsTabProps> = ({
 						onClick={() => setActiveSubTab("mcp")}
 					>
 						<span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-							<Cable size={15} /> MCP 协议服务 ({safeCaps.mcp.packageSources.length})
+							<Cable size={15} /> MCP 服务 ({safeCaps.mcp.packageSources.length})
+						</span>
+					</button>
+
+					<button
+						type="button"
+						className={`segmented-pill-btn ${activeSubTab === "market" ? "active" : ""}`}
+						style={{ padding: "6px 16px", fontSize: "13px" }}
+						onClick={() => setActiveSubTab("market")}
+					>
+						<span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+							<Store size={15} /> 插件市场 ({MARKETPLACE_PACKAGES.length})
+						</span>
+					</button>
+
+<button
+						type="button"
+						className={`segmented-pill-btn ${activeSubTab === "repos" ? "active" : ""}`}
+						style={{ padding: "6px 16px", fontSize: "13px" }}
+						onClick={() => setActiveSubTab("repos")}
+					>
+						<span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+							<Github size={15} /> 仓库源 ({allRepositories.length})
 						</span>
 					</button>
 				</div>
@@ -319,7 +319,7 @@ export const ExtensionsTab: FC<ExtensionsTabProps> = ({
 								<Github size={18} />
 							</div>
 							<div className="settings-section-card-title">
-								<h3>OpenPI 官方与社区知名开源仓库源</h3>
+								<h3>扩展仓库源</h3>
 								<span>收录 MCP 官方服务仓、Awesome 社区总仓、Anthropic 技能库等海量开源生态，支持一键直达与自定义源</span>
 							</div>
 						</div>
@@ -637,7 +637,7 @@ export const ExtensionsTab: FC<ExtensionsTabProps> = ({
 								<Cable size={18} />
 							</div>
 							<div className="settings-section-card-title">
-								<h3>Model Context Protocol (MCP) 服务</h3>
+								<h3>MCP 服务</h3>
 								<span>对标 Claude Desktop 标准，通过 MCP 协议挂载外部数据源与系统级工具</span>
 							</div>
 						</div>
@@ -752,7 +752,7 @@ export const ExtensionsTab: FC<ExtensionsTabProps> = ({
 								<BookOpen size={18} />
 							</div>
 							<div className="settings-section-card-title">
-								<h3>技能库 (Skills Library)</h3>
+								<h3>已安装技能</h3>
 								<span>当前工作空间与全局智能体已掌握的专业技能提示词与指令包（通过 /skill:&lt;名称&gt; 唤醒）</span>
 							</div>
 						</div>
@@ -955,7 +955,7 @@ export const ExtensionsTab: FC<ExtensionsTabProps> = ({
 								<Store size={18} />
 							</div>
 							<div className="settings-section-card-title">
-								<h3>OpenPI 官方与社区插件市场</h3>
+								<h3>扩展市场</h3>
 								<span>一键扩充工作流、代码审计、MCP 服务以及多领域智能体专业能力</span>
 							</div>
 						</div>

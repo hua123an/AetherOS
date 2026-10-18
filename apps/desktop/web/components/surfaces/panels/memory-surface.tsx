@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
 	Archive,
 	ArrowLeft,
@@ -30,6 +30,7 @@ import {
 } from "../../../lib/helpers";
 import { MarkdownText } from "../../../lib/markdown";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
+import { personalMemoryPageOffset } from "../../../lib/frontend-fixes";
 
 export { formatAuditTimestamp, parseMemoryEntry, prettyJson };
 export type { ParsedMemoryEntry };
@@ -44,7 +45,7 @@ export const MEMORY_STARTERS: Array<{ type: string; key: string; value: string; 
 	{
 		type: "project",
 		key: "openpi-context",
-		value: "本仓库是 OpenPI monorepo；桌面端用 Electron，运行时走 orchestrator。",
+		value: "当前项目工作区：{{workspace}}。请将与该项目相关的上下文记录在此。",
 		label: "项目上下文",
 	},
 	{
@@ -113,17 +114,25 @@ export function MemorySurface({
 	const [knowledgeTab, setKnowledgeTab] = useState<"handbook" | "index" | "entries">("handbook");
 	const [experienceTab, setExperienceTab] = useState<"skills" | "rollout">("skills");
 	const [personalMemories, setPersonalMemories] = useState<PersonalMemoryRecord[]>([]);
+	const [personalMemoryTotal, setPersonalMemoryTotal] = useState(0);
 	const [loadingPersonal, setLoadingPersonal] = useState(false);
+	const [personalMemoryQuery, setPersonalMemoryQuery] = useState({ category: "all", page: 0 });
+	const personalMemoryRequest = useRef(0);
 
-	const loadPersonalAgentData = async () => {
+	const loadPersonalAgentData = async (category = personalMemoryQuery.category, page = personalMemoryQuery.page) => {
+		const requestId = ++personalMemoryRequest.current;
 		setLoadingPersonal(true);
 		try {
-			const res = await desktopApi.listPersonalMemories().catch(() => ({ memories: [] }));
-			if (res?.memories) setPersonalMemories(res.memories);
+			const res = await desktopApi.listPersonalMemories(category === "all" ? undefined : category, undefined, 12, personalMemoryPageOffset(page)).catch(() => ({ memories: [], total: 0 }));
+			if (requestId === personalMemoryRequest.current) {
+				setPersonalMemories(res.memories);
+				setPersonalMemoryTotal(res.total ?? res.memories.length);
+			}
 		} finally {
-			setLoadingPersonal(false);
+			if (requestId === personalMemoryRequest.current) setLoadingPersonal(false);
 		}
 	};
+	useEffect(() => { void loadPersonalAgentData(); }, [personalMemoryQuery.category, personalMemoryQuery.page, workspace]);
 	const [filter, setFilter] = useState("");
 	const [typeFilter, setTypeFilter] = useState<string>("all");
 
@@ -157,10 +166,9 @@ export function MemorySurface({
 		}
 	};
 
-	useEffect(() => {
-		void loadHub();
-		void loadPersonalAgentData();
-	}, [workspace]);
+		useEffect(() => {
+			void loadHub();
+		}, [workspace]);
 
 	const handleConsolidateNow = async () => {
 		setConsolidating(true);
@@ -409,9 +417,13 @@ export function MemorySurface({
 			<div className="operation-panel-body" style={{ flex: 1, minHeight: 0, overflow: "auto", padding: "24px 28px" }}>
 				{/* ----------------- DOMAIN 1: USER MODEL ----------------- */}
 				{activeDomain === "user" && (
-					<PersonalTab
-						memories={personalMemories}
-						loading={loadingPersonal}
+						<PersonalTab
+							memories={personalMemories}
+							total={personalMemoryTotal}
+							page={personalMemoryQuery.page}
+							category={personalMemoryQuery.category}
+							onQueryChange={(category, page) => setPersonalMemoryQuery({ category, page })}
+							loading={loadingPersonal}
 						onRefresh={() => void loadPersonalAgentData()}
 					/>
 				)}

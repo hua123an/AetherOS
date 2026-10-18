@@ -41,13 +41,22 @@ impl WebRadar {
         let mut repos = Vec::new();
 
         // 极简零依赖正则提取 repo
-        let re_repo = regex::Regex::new(r#"href="/([a-zA-Z0-9_\-\.]+/[a-zA-Z0-9_\-\.]+)"\s+data-hydro-click"#).unwrap();
-        let re_desc = regex::Regex::new(r#"<p class="col-9 color-fg-muted my-1 pr-4">\s*(.*?)\s*</p>"#).unwrap();
+        let re_repo = regex::Regex::new(
+            r#"href="/([a-zA-Z0-9_\-\.]+/[a-zA-Z0-9_\-\.]+)"\s+data-hydro-click"#,
+        )
+        .unwrap();
+        let re_desc =
+            regex::Regex::new(r#"<p class="col-9 color-fg-muted my-1 pr-4">\s*(.*?)\s*</p>"#)
+                .unwrap();
 
         let repo_names: Vec<String> = re_repo
             .captures_iter(&html)
             .map(|c| c[1].to_string())
-            .filter(|name| !name.contains("features/") && !name.contains("pricing") && !name.contains("trending/"))
+            .filter(|name| {
+                !name.contains("features/")
+                    && !name.contains("pricing")
+                    && !name.contains("trending/")
+            })
             .collect();
 
         let descs: Vec<String> = re_desc

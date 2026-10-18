@@ -29,15 +29,13 @@ fn main() -> ExitCode {
         match a.as_str() {
             "--dir" | "-d" => dir = args.next().map(PathBuf::from),
             "--json" => json = true,
-            "--min" => {
-                match args.next().and_then(|s| parse_severity(&s)) {
-                    Some(s) => min = s,
-                    None => {
-                        eprintln!("无效 --min（low|medium|high|critical）");
-                        return ExitCode::from(2);
-                    }
+            "--min" => match args.next().and_then(|s| parse_severity(&s)) {
+                Some(s) => min = s,
+                None => {
+                    eprintln!("无效 --min（low|medium|high|critical）");
+                    return ExitCode::from(2);
                 }
-            }
+            },
             "--help" | "-h" => {
                 println!("skillscan —— 扫描 OpenPI 技能安全风险");
                 println!("用法: skillscan [--dir <path>] [--json] [--min <sev>]");

@@ -1,5 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "./api";
+import { useGitStatus } from "./lib/use-git-status";
+import { desktopCapabilities } from "./lib/platform";
 import { ArrowLeft, Bell, RefreshCw, X } from "./components/icons.tsx";
 import {
 	type AppMode,
@@ -56,7 +58,10 @@ import {
 import { reduceTurnProgress, submittedTurnProgress, type TurnProgress } from "./lib/turn-progress";
 import { hashForView, initialView, isView, normalizeView, VIEW_STORAGE_KEY, viewFromHash } from "./lib/view-route";
 import { draftStore } from "./lib/draft-store";
+import { messageWithDocuments } from "./lib/attachment-prompt";
+import { isSuccessfulActionResult } from "./lib/frontend-fixes";
 import { exportAndDownloadConversation } from "./lib/export-markdown";
+import { supportsMainNavigation } from "./components/surfaces/workspace/panel-controls";
 import { useGlobalKeybindings } from "./lib/keybindings";
 import { initTheme, toggleThemeMode } from "./lib/theme-manager";
 import { supabase } from "./lib/supabase-client";
@@ -76,7 +81,6 @@ import type {
 	ConversationUiResponse,
 	CreateTaskInput,
 	DesktopSnapshot,
-	GitStatusResult,
 	ImageContent,
 	RunningTool,
 	TaskRun,
@@ -85,22 +89,6 @@ import type {
 	VisionFallbackConfig,
 	WorkspaceSummary,
 } from "./types";
-
-function escapeAttachmentName(name: string): string {
-	return name.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function messageWithDocuments(message: string, documents: DocumentAttachment[]): string {
-	if (documents.length === 0) return message;
-	const prompt = message.trim() || "请分析已附加的文件。";
-	const content = documents
-		.map((document) => {
-			const source = document.path ? ` path="${escapeAttachmentName(document.path)}"` : "";
-			return `<file name="${escapeAttachmentName(document.name)}"${source}>\n${document.text}\n</file>`;
-		})
-		.join("\n\n");
-	return `${prompt}\n\n<openpi-attachments>\n${content}\n</openpi-attachments>`;
-}
 
 export function App() {
 	const [setup, setSetup] = useState<{
@@ -193,10 +181,9 @@ export function App() {
 	const [sidebarOpen, setSidebarOpen] = useState(true);
 	const [contextOpen, setContextOpen] = useState(false);
 	const [log, setLog] = useState<string>();
+	const logRequestId = useRef(0);
 	const [workspaceMemory, setWorkspaceMemory] = useState<string[]>([]);
 	const [workspaceSummary, setWorkspaceSummary] = useState<WorkspaceSummary>();
-	const [gitStatus, setGitStatus] = useState<GitStatusResult | null>(null);
-	const [gitLoading, setGitLoading] = useState(false);
 	const [runningTools, setRunningTools] = useState<RunningTool[]>([]);
 	const [toolDurations, setToolDurations] = useState<Record<string, number>>({});
 	const [visionFallback, setVisionFallback] = useState<VisionFallbackConfig>();
@@ -267,9 +254,17 @@ export function App() {
 	});
 	const selectedInstanceIdRef = useRef(selectedInstanceId);
 	const runningToolsInstanceIdRef = useRef<string | undefined>(undefined);
-	const conversationCacheRef = useRef<Record<string, ConversationSnapshot>>({});
-	const routeInitializedRef = useRef(false);
-	const refreshCurrentViewRef = useRef<() => Promise<void>>(async () => undefined);
+		const conversationCacheRef = useRef<Record<string, ConversationSnapshot>>({});
+		const routeInitializedRef = useRef(false);
+		const settingsReturnViewRef = useRef<View>("today");
+		const openSettings = useCallback(() => {
+			if (view !== "capabilities") settingsReturnViewRef.current = view;
+			setView("capabilities");
+		}, [view]);
+		const closeSettings = useCallback(() => {
+			setView(settingsReturnViewRef.current);
+		}, []);
+		const refreshCurrentViewRef = useRef<() => Promise<void>>(async () => undefined);
 	const turnStartTimesRef = useRef<Record<string, number>>({});
 	const lastStreamActivityRef = useRef<Record<string, number>>({});
 	// Liveness is proven, never assumed. This records the last moment the daemon
@@ -497,7 +492,7 @@ export function App() {
 
 	useEffect(() => {
 		const syncViewFromRoute = () => {
-			const nextView = viewFromHash(window.location.hash) ?? "chat";
+			const nextView = viewFromHash(window.location.hash) ?? "today";
 			const normalizedHash = hashForView(nextView);
 			if (window.location.hash !== normalizedHash) {
 				window.history.replaceState(null, "", normalizedHash);
@@ -914,7 +909,7 @@ export function App() {
 				delete turnStartTimesRef.current[payload.instanceId];
 				const duration = startTime ? Date.now() - startTime : 0;
 				const isUnfocused = typeof document !== "undefined" && (document.hidden || !document.hasFocus());
-				if (duration >= 5000 || isUnfocused) {
+				if (desktopCapabilities.desktopNotifications && (duration >= 5000 || isUnfocused)) {
 					void desktopApi.notifyTaskCompleted?.({
 						message: "任务执行完成",
 						durationMs: duration,
@@ -1528,29 +1523,7 @@ export function App() {
 	const operationView =
 		view === "memory" || view === "intelligence" || view === "daemon" || view === "git";
 
-	const loadGitStatus = useCallback(
-		async (cwd?: string) => {
-			const targetCwd = cwd ?? selectedWorkspace;
-			if (!targetCwd) {
-				setGitStatus(null);
-				return;
-			}
-			setGitLoading(true);
-			try {
-				const res = await desktopApi.getGitStatus(targetCwd);
-				setGitStatus(res);
-			} catch {
-				setGitStatus(null);
-			} finally {
-				setGitLoading(false);
-			}
-		},
-		[selectedWorkspace],
-	);
-
-	useEffect(() => {
-		void loadGitStatus();
-	}, [loadGitStatus]);
+	const { gitStatus, gitLoading, loadGitStatus } = useGitStatus(selectedWorkspace ?? setup.workspace);
 
 	useEffect(() => {
 		if (!selectedWorkspace) {
@@ -1656,7 +1629,8 @@ export function App() {
 		setBusy(key);
 		setError(undefined);
 		try {
-			await action();
+		const result = await action();
+		if (!isSuccessfulActionResult(result)) throw new Error("操作返回失败");
 			await refresh();
 			return true;
 		} catch (caught) {
@@ -1822,19 +1796,30 @@ export function App() {
 				current === pending || current?.message === pending.message ? undefined : current,
 			);
 			const messageText = caught instanceof Error ? caught.message : String(caught);
-			if (/已停止|aborted|abort/i.test(messageText)) return;
-			setError(messageText);
+			if (!/已停止|aborted|abort/i.test(messageText)) setError(messageText);
 			throw caught;
 		} finally {
 			setBusy(undefined);
 		}
 	}
 
-	async function steerMessage(message: string, images: ImageContent[] = []): Promise<void> {
-		const instanceId = selectedInstanceIdRef.current ?? selectedInstanceId;
-		if (!instanceId) return;
+	async function sendTodayPrompt(prompt: string): Promise<void> {
 		try {
-			await desktopApi.steerConversation(instanceId, message, images);
+			await sendMessage(prompt, []);
+			setView("chat");
+		} catch (caught) {
+			// sendMessage may already have navigated to chat while creating a
+			// conversation, so this notice must outlive the Today surface.
+			setError(`发送失败，今日草稿已保留，可返回「今日」重试：${caught instanceof Error ? caught.message : String(caught)}`);
+			throw caught;
+		}
+	}
+
+	async function steerMessage(message: string, images: ImageContent[] = [], documents: DocumentAttachment[] = []): Promise<void> {
+		const instanceId = selectedInstanceIdRef.current ?? selectedInstanceId;
+		if (!instanceId) throw new Error("未选择对话。");
+		try {
+			await desktopApi.steerConversation(instanceId, messageWithDocuments(message, documents), images);
 		} catch (caught) {
 			const messageText = caught instanceof Error ? caught.message : String(caught);
 			setError(messageText);
@@ -1842,11 +1827,11 @@ export function App() {
 		}
 	}
 
-	async function followUpMessage(message: string, images: ImageContent[] = []): Promise<void> {
+	async function followUpMessage(message: string, images: ImageContent[] = [], documents: DocumentAttachment[] = []): Promise<void> {
 		const instanceId = selectedInstanceIdRef.current ?? selectedInstanceId;
-		if (!instanceId) return;
+		if (!instanceId) throw new Error("未选择对话。");
 		try {
-			await desktopApi.followUpConversation(instanceId, message, images);
+			await desktopApi.followUpConversation(instanceId, messageWithDocuments(message, documents), images);
 		} catch (caught) {
 			const messageText = caught instanceof Error ? caught.message : String(caught);
 			setError(messageText);
@@ -1934,12 +1919,8 @@ export function App() {
 					},
 				};
 			});
-			if (newCwd) {
-				void loadGitStatus(newCwd);
-			} else {
-				setGitStatus(null);
-				setWorkspaceSummary(undefined);
-			}
+			// Git state follows the rendered workspace; do not refresh via an old closure.
+			if (!newCwd) setWorkspaceSummary(undefined);
 		} catch (caught) {
 			setError(caught instanceof Error ? caught.message : String(caught));
 		}
@@ -2026,9 +2007,9 @@ export function App() {
 
 	useGlobalKeybindings({
 		onNewConversation: handleNewConversation,
-		onToggleSidebar: () => setSidebarOpen((prev) => !prev),
+		onToggleSidebar: supportsMainNavigation(view) ? () => setSidebarOpen((prev) => !prev) : undefined,
 		onAbort: handleKeyboardAbort,
-		onOpenSettings: () => setView("capabilities"),
+		onOpenSettings: openSettings,
 		onExportMarkdown: exportSelectedConversation,
 		onToggleGit: () => setView((prev) => (prev === "git" ? "chat" : "git")),
 		onOpenShortcuts: () => setShowShortcutsDialog((prev) => !prev),
@@ -2060,7 +2041,7 @@ export function App() {
 		});
 		const unsubSend = desktopApi.onSendMessage?.((payload) => {
 			setView("chat");
-			void sendMessage(payload.text, payload.images || []);
+			void sendMessage(payload.text, payload.images || []).catch(() => undefined);
 		});
 		const unsubSelect = (window as any).openpi?.onSelectConversation?.((id: string) => {
 			selectConversation(id);
@@ -2123,9 +2104,7 @@ export function App() {
 		setRemovingProject(undefined);
 
 		// Clear drafts for all project sessions
-		for (const inst of target.instances) {
-			draftStore.clearDraft(inst.id);
-		}
+
 
 		// Clean up titles and pending conversation UI requests
 		setConversationTitles((current) => {
@@ -2163,28 +2142,35 @@ export function App() {
 		}
 
 		// Concurrently remove each conversation from daemon
-		const results = await perform("remove-project", () =>
-			Promise.allSettled(target.instances.map((inst) => desktopApi.deleteConversation(inst.id))),
-		);
+		setBusy("remove-project");
+		const results = await Promise.allSettled(target.instances.map(async (inst) => {
+const deleted = await desktopApi.deleteConversation(inst.id);
+if (!deleted) throw new Error("delete_conversation returned false");
+return deleted;
+}));
+		setBusy(undefined);
 
-		// If completely failed, rollback
-		if (!results) {
-			setSnapshot((prev) => ({
-				...prev,
-				instances: [...prev.instances, ...backupInstances],
-			}));
+		const failedIds = new Set(results ? results.flatMap((result, index) => result.status === "rejected" ? [target.instances[index].id] : []) : target.instances.map((inst) => inst.id));
+		for (const inst of target.instances) if (!failedIds.has(inst.id)) draftStore.clearDraft(inst.id);
+		if (failedIds.size) {
+			setSnapshot((prev) => ({ ...prev, instances: [...prev.instances.filter((inst) => !failedIds.has(inst.id)), ...backupInstances.filter((inst) => failedIds.has(inst.id))] }));
+			setError(`${failedIds.size} 个会话删除失败，已保留其草稿和会话`);
+			if (codeWorkspace === target.cwd) { setCodeWorkspace(target.cwd); window.localStorage.setItem("openpi-code-workspace", target.cwd); }
 		}
 	}
 
 	async function loadLog(run: TaskRun, stream: "stdout" | "stderr"): Promise<void> {
+		const requestId = ++logRequestId.current;
 		setSelectedRunId(run.id);
+		setLog(undefined);
 		setBusy(`log-${stream}`);
 		try {
-			setLog(await desktopApi.readRunLog(run.id, stream));
+			const result = await desktopApi.readRunLog(run.id, stream);
+			if (requestId === logRequestId.current) setLog(result);
 		} catch (caught) {
-			setError(caught instanceof Error ? caught.message : String(caught));
+			if (requestId === logRequestId.current) setError(caught instanceof Error ? caught.message : String(caught));
 		} finally {
-			setBusy(undefined);
+			if (requestId === logRequestId.current) setBusy(undefined);
 		}
 	}
 
@@ -2465,13 +2451,14 @@ export function App() {
 				userProfile={userProfile}
 				instances={snapshot.instances}
 				taskRuns={snapshot.runs}
-				isStreaming={Boolean(isStreaming)}
-				runningTools={runningTools}
-				onNavigate={(next) => setView(next)}
-				onSendPrompt={(prompt) => void sendMessage(prompt, [])}
-				onRefreshGit={() => void loadGitStatus()}
-				onOpenSettings={() => setView("capabilities")}
-			/>
+					isStreaming={Boolean(isStreaming)}
+					runningTools={runningTools}
+					onNavigate={(next) => setView(next)}
+					onSendPrompt={sendTodayPrompt}
+					sending={busy === "send-message"}
+					onRefreshGit={() => void loadGitStatus()}
+					onOpenSettings={openSettings}
+				/>
 		);
 	} else if (view === "capabilities") {
 		pageContent = (
@@ -2480,7 +2467,7 @@ export function App() {
 				capabilities={capabilities}
 				loading={loadingCapabilities}
 				busy={busy}
-				onClose={() => setView("chat")}
+				onClose={closeSettings}
 				onReload={async () => {
 					if (selectedInstanceId) {
 						await loadCapabilities(selectedInstanceId, true);
@@ -2657,9 +2644,10 @@ export function App() {
 		);
 	} else if (view === "projects") {
 		pageContent = (
-			<ProjectsSurface
-				projects={conversationList.projects}
-				activeWorkspace={selectedWorkspace}
+						<ProjectsSurface
+							projects={conversationList.projects}
+							conversationTitles={conversationTitles}
+							activeWorkspace={selectedWorkspace}
 				onOpenProject={(instanceId) => {
 					setView("chat");
 					const project = snapshot.instances.find((instance) => instance.id === instanceId);
@@ -2696,6 +2684,7 @@ export function App() {
 				gitStatus={gitStatus}
 				loading={gitLoading}
 				taskRuns={taskRuns}
+				allTaskRuns={snapshot.runs}
 				onRefresh={() => void loadGitStatus()}
 				onClose={() => setView("today")}
 			/>
@@ -2777,7 +2766,7 @@ export function App() {
 				clearRunningTools();
 				void createConversation("work", undefined);
 			}}
-			onOpenSettings={() => setView("capabilities")}
+			onOpenSettings={openSettings}
 			onOpenShortcuts={() => setShowShortcutsDialog((prev) => !prev)}
 			onSend={sendMessage}
 			onSteer={steerMessage}

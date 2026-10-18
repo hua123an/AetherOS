@@ -22,7 +22,13 @@ impl StopDecider {
         Self { completion_signals }
     }
 
-    pub fn evaluate_progress(&self, original_goal: &str, last_cmd: &str, last_output: &str, consecutive_successes: usize) -> StopVerdict {
+    pub fn evaluate_progress(
+        &self,
+        original_goal: &str,
+        last_cmd: &str,
+        last_output: &str,
+        consecutive_successes: usize,
+    ) -> StopVerdict {
         let mut signal_matched = false;
         for pat in &self.completion_signals {
             if pat.is_match(last_output) {
@@ -47,7 +53,8 @@ impl StopDecider {
         StopVerdict {
             should_stop: false,
             confidence: 0.80,
-            rationale: "Execution sequence in progress, no conclusive termination signal yet.".into(),
+            rationale: "Execution sequence in progress, no conclusive termination signal yet."
+                .into(),
         }
     }
 }

@@ -5,8 +5,8 @@
 //! 2. 严格遵循 Token 预算硬顶（默认 1500 tokens / 约 6000 字符），防 Prompt 膨胀与污染。
 //! 3. 结构化呈现：区分 User Profile / Preferences / Decisions / Feedback / Project Context。
 
-use openpi_storage::{PersonalMemoryRecord, Storage};
 use crate::lifecycle::{compute_memory_effective_score, MemoryCategory};
+use openpi_storage::{PersonalMemoryRecord, Storage};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,7 +28,7 @@ impl ContextBuilder {
         max_tokens: usize,
     ) -> anyhow::Result<ContextPackage> {
         let max_budget = if max_tokens == 0 { 1500 } else { max_tokens };
-        let char_limit = max_budget * 4; // 1 token ~ 4 chars 估算
+        let char_limit = max_budget * 2; // 中文通常约 1 token/字，保守预算并预留 headers
 
         // 检索重要度 >= 0.25 的候选记忆（最多 60 条候选）
         let candidates = storage.list_personal_memories(None, Some(0.25), 60)?;
@@ -52,7 +52,10 @@ impl ContextBuilder {
         let mut scored: Vec<(f32, PersonalMemoryRecord)> = candidates
             .into_iter()
             .map(|mem| {
-                let cat = mem.category.parse::<MemoryCategory>().unwrap_or(MemoryCategory::Temporary);
+                let cat = mem
+                    .category
+                    .parse::<MemoryCategory>()
+                    .unwrap_or(MemoryCategory::Temporary);
                 let half_life = cat.default_half_life_secs();
 
                 // 尝试解析创建时间戳
@@ -107,8 +110,14 @@ impl ContextBuilder {
                 if let Some(proj) = active_project {
                     let proj_lower = proj.to_ascii_lowercase();
                     if content_lower.contains(&proj_lower)
-                        || mem.tags.iter().any(|t| t.to_ascii_lowercase() == proj_lower)
-                        || mem.related_entities.iter().any(|e| e.to_ascii_lowercase() == proj_lower)
+                        || mem
+                            .tags
+                            .iter()
+                            .any(|t| t.to_ascii_lowercase() == proj_lower)
+                        || mem
+                            .related_entities
+                            .iter()
+                            .any(|e| e.to_ascii_lowercase() == proj_lower)
                     {
                         relevance += 0.40;
                     }
@@ -130,12 +139,15 @@ impl ContextBuilder {
         let mut current_chars = 0;
 
         for (_score, mem) in scored {
-            let cat = mem.category.parse::<MemoryCategory>().unwrap_or(MemoryCategory::Temporary);
+            let cat = mem
+                .category
+                .parse::<MemoryCategory>()
+                .unwrap_or(MemoryCategory::Temporary);
             let item_line = format!("- [{}] {}", cat, mem.content);
             let line_len = item_line.len() + 1;
 
             if current_chars + line_len > char_limit {
-                break;
+                continue; // 单条过长不能饿死后续更短、更相关的记忆
             }
 
             current_chars += line_len;
@@ -195,7 +207,7 @@ impl ContextBuilder {
             }
         }
 
-        let token_estimate = output.len() / 4;
+        let token_estimate = output.chars().count().div_ceil(2);
         Ok(ContextPackage {
             prompt_fragment: output,
             matched_memories: selected_memories,
@@ -247,7 +259,9 @@ mod tests {
         };
         storage.upsert_personal_memory(&mem2).unwrap();
 
-        let pkg = ContextBuilder::build(&storage, "Please review my rust code", Some("openpi"), 500).unwrap();
+        let pkg =
+            ContextBuilder::build(&storage, "Please review my rust code", Some("openpi"), 500)
+                .unwrap();
         assert!(!pkg.prompt_fragment.is_empty());
         assert!(pkg.token_estimate <= 500);
         assert!(pkg.prompt_fragment.contains("Personal Memory Context"));

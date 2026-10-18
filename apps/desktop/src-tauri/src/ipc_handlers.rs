@@ -11,9 +11,16 @@ use tauri::{AppHandle, Emitter, Manager};
 use tracing::info;
 use uuid::Uuid;
 
-static AUTOPILOT_TASKS: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static AUTOPILOT_TASKS: LazyLock<Mutex<HashMap<String, Value>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-use crate::daemon_client::{agent_dir, default_workspace, find_session_file, openpi_dir, DaemonClient};
+fn valid_skill_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains('/') && !id.contains('\\')
+}
+
+use crate::daemon_client::{
+    agent_dir, default_workspace, find_session_file, openpi_dir, DaemonClient,
+};
 
 pub fn load_agent_and_app_settings() -> (Value, Option<String>, Option<String>) {
     let mut def_model = None;
@@ -136,9 +143,14 @@ pub fn infer_model_specs(model_id: &str) -> (bool, bool, u64, u64) {
         || m.contains("qwen3.7")
         || m.contains("qwen3.8")
         || m.contains("qwen-3.7")
-        || m.contains("qwen-3.8") {
+        || m.contains("qwen-3.8")
+    {
         1000000
-    } else if m.contains("kimi") || m.contains("sensenova") || m.contains("qwen3") || m.contains("qwen-3") {
+    } else if m.contains("kimi")
+        || m.contains("sensenova")
+        || m.contains("qwen3")
+        || m.contains("qwen-3")
+    {
         262144
     } else if m.contains("claude") {
         200000
@@ -148,7 +160,13 @@ pub fn infer_model_specs(model_id: &str) -> (bool, bool, u64, u64) {
         128000
     };
 
-    let max_tok = if ctx >= 1000000 { 65536 } else if ctx >= 200000 { 16384 } else { 8192 };
+    let max_tok = if ctx >= 1000000 {
+        65536
+    } else if ctx >= 200000 {
+        16384
+    } else {
+        8192
+    };
 
     (is_vision, is_reasoning, ctx, max_tok)
 }
@@ -291,7 +309,15 @@ async fn execute_model_capability_probe(
     let (is_vision, mut is_reasoning, ctx, max_tok) = infer_model_specs(model_id);
 
     if base_url.trim().is_empty() {
-        return (false, 0, is_vision, is_reasoning, ctx, max_tok, Some("服务商未配置 Base URL".to_string()));
+        return (
+            false,
+            0,
+            is_vision,
+            is_reasoning,
+            ctx,
+            max_tok,
+            Some("服务商未配置 Base URL".to_string()),
+        );
     }
 
     let trimmed_base = base_url.trim().trim_end_matches('/');
@@ -318,9 +344,11 @@ async fn execute_model_capability_probe(
         .arg("-H")
         .arg("Content-Type: application/json");
     if !api_key.is_empty() {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {}", api_key));
+        cmd.arg("-H")
+            .arg(format!("Authorization: Bearer {}", api_key));
     }
-    cmd.arg("-d").arg(serde_json::to_string(&payload).unwrap_or_default());
+    cmd.arg("-d")
+        .arg(serde_json::to_string(&payload).unwrap_or_default());
     cmd.arg(&endpoint);
 
     if let Ok(out) = cmd.output() {
@@ -342,22 +370,38 @@ async fn execute_model_capability_probe(
                 if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
                     if let Some(msg) = choices.first().and_then(|c| c.get("message")) {
                         if let Some(rc) = msg.get("reasoning_content").and_then(|r| r.as_str()) {
-                            if !rc.is_empty() { is_reasoning = true; }
+                            if !rc.is_empty() {
+                                is_reasoning = true;
+                            }
                         }
                     }
                 }
                 if let Some(usage) = v.get("usage") {
                     if let Some(details) = usage.get("completion_tokens_details") {
                         if let Some(rt) = details.get("reasoning_tokens").and_then(|n| n.as_u64()) {
-                            if rt > 0 { is_reasoning = true; }
+                            if rt > 0 {
+                                is_reasoning = true;
+                            }
                         }
                     }
                 }
             }
-            return (true, latency_ms, is_vision, is_reasoning, ctx, max_tok, None);
+            return (
+                true,
+                latency_ms,
+                is_vision,
+                is_reasoning,
+                ctx,
+                max_tok,
+                None,
+            );
         } else {
             let err_msg = if let Ok(v) = serde_json::from_str::<Value>(body) {
-                v.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()).unwrap_or("API 请求失败").to_string()
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("API 请求失败")
+                    .to_string()
             } else if status == 401 {
                 "API Key 鉴权失败 (401)".to_string()
             } else if status == 404 {
@@ -367,16 +411,36 @@ async fn execute_model_capability_probe(
             } else {
                 format!("HTTP {}", status)
             };
-            return (false, latency_ms, is_vision, is_reasoning, ctx, max_tok, Some(err_msg));
+            return (
+                false,
+                latency_ms,
+                is_vision,
+                is_reasoning,
+                ctx,
+                max_tok,
+                Some(err_msg),
+            );
         }
     }
 
-    (false, 0, is_vision, is_reasoning, ctx, max_tok, Some("无法执行请求".to_string()))
+    (
+        false,
+        0,
+        is_vision,
+        is_reasoning,
+        ctx,
+        max_tok,
+        Some("无法执行请求".to_string()),
+    )
 }
 
 fn memory_request_op(channel: &str, args: &Value) -> Value {
     let mut op = args.clone();
-    let name = if channel == "write_memory_entry" { "write_memory" } else { "delete_memory" };
+    let name = if channel == "write_memory_entry" {
+        "write_memory"
+    } else {
+        "delete_memory"
+    };
     if let Some(obj) = op.as_object_mut() {
         obj.insert("name".to_string(), json!(name));
         if let Some(memory_type) = obj.remove("memoryType") {
@@ -387,14 +451,18 @@ fn memory_request_op(channel: &str, args: &Value) -> Value {
 }
 
 fn run_log_text(response: &Value) -> Result<&str, String> {
-    response.get("text").and_then(Value::as_str)
+    response
+        .get("text")
+        .and_then(Value::as_str)
         .ok_or_else(|| "Invalid run log response from daemon".to_string())
 }
 
 fn conversation_capabilities(package_entries: Option<&[Value]>) -> Value {
     let configured_packages;
     let packages = if let Some(entries) = package_entries {
-        entries.iter().filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("package"))
+        entries
+            .iter()
+            .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("package"))
             .filter_map(|entry| entry.get("source").and_then(Value::as_str))
             .collect::<Vec<_>>()
     } else {
@@ -403,9 +471,13 @@ fn conversation_capabilities(package_entries: Option<&[Value]>) -> Value {
             .and_then(|content| serde_json::from_str::<Value>(&content).ok())
             .and_then(|settings| settings.get("packages").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        configured_packages.iter().filter_map(Value::as_str).collect::<Vec<_>>()
+        configured_packages
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
     };
-    let packages = packages.into_iter()
+    let packages = packages
+        .into_iter()
         .map(|source| json!({"source": source, "scope": "user", "filtered": false}))
         .collect::<Vec<_>>();
     let mut skills = Vec::new();
@@ -422,7 +494,12 @@ fn conversation_capabilities(package_entries: Option<&[Value]>) -> Value {
                         if let Ok(content) = fs::read_to_string(&skill_file) {
                             for line in content.lines().take(20) {
                                 if line.starts_with("description:") {
-                                    desc = line.trim_start_matches("description:").trim().trim_matches('"').trim_matches('\'').to_string();
+                                    desc = line
+                                        .trim_start_matches("description:")
+                                        .trim()
+                                        .trim_matches('"')
+                                        .trim_matches('\'')
+                                        .to_string();
                                     break;
                                 }
                             }
@@ -482,6 +559,134 @@ fn conversation_capabilities(package_entries: Option<&[Value]>) -> Value {
     })
 }
 
+fn validate_single_filename(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return Err("文件名必须是不含路径的单个名称".into());
+    }
+    Ok(())
+}
+fn save_media_bytes(root: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    validate_single_filename(name)?;
+    let path = root.join(name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(e.to_string());
+    }
+    Ok(path)
+}
+fn read_session_tail(path: &Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let start = size.saturating_sub(8 * 1024 * 1024);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(8 * 1024 * 1024).read_to_end(&mut bytes)?;
+    let offset = if start > 0 {
+        bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(bytes.len())
+    } else {
+        0
+    };
+    Ok(String::from_utf8_lossy(&bytes[offset..]).into_owned())
+}
+
+fn apply_checked_hunks(source: &str, hunks: &[Value]) -> Result<(String, usize), String> {
+    let mut lines: Vec<String> = source.split('\n').map(str::to_string).collect();
+    let mut sorted = hunks.to_vec();
+    sorted
+        .sort_by_key(|h| std::cmp::Reverse(h.get("oldStart").and_then(Value::as_u64).unwrap_or(0)));
+    let mut applied = 0;
+    for hunk in sorted {
+        if hunk.get("status").and_then(Value::as_str) == Some("rejected") {
+            continue;
+        }
+        let mut expected = Vec::<String>::new();
+        let mut replacement = Vec::<String>::new();
+        for line in hunk
+            .get("lines")
+            .and_then(Value::as_array)
+            .ok_or("Missing hunk lines")?
+        {
+            let text = line
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match line.get("type").and_then(Value::as_str).unwrap_or("") {
+                "ctx" => {
+                    expected.push(text.clone());
+                    replacement.push(text);
+                }
+                "del" => expected.push(text),
+                "add" => replacement.push(text),
+                _ => {}
+            }
+        }
+        let old_count = hunk
+            .get("oldCount")
+            .and_then(Value::as_u64)
+            .ok_or("Missing oldCount")? as usize;
+        let new_count = hunk
+            .get("newCount")
+            .and_then(Value::as_u64)
+            .ok_or("Missing newCount")? as usize;
+        if old_count != expected.len() || new_count != replacement.len() {
+            return Err("Diff行数不一致，未写入任何修改".into());
+        }
+        if let Some(edited) = hunk.get("editedLines").and_then(Value::as_array) {
+            replacement = edited
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "editedLines必须为字符串".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        let old_start = hunk
+            .get("oldStart")
+            .and_then(Value::as_u64)
+            .ok_or("Missing oldStart")? as usize;
+        let start = old_start.saturating_sub(1);
+        let matches: Vec<usize> = if expected.is_empty() {
+            if start <= lines.len() {
+                vec![start]
+            } else {
+                vec![]
+            }
+        } else if expected.len() <= lines.len() {
+            (0..=lines.len() - expected.len())
+                .filter(|i| lines[*i..*i + expected.len()] == expected[..])
+                .collect()
+        } else {
+            vec![]
+        };
+        if matches.len() != 1 || (!expected.is_empty() && matches[0].abs_diff(start) > 15) {
+            return Err("Diff上下文已过期或有歧义，未写入任何修改".into());
+        }
+        let target = matches[0];
+        lines.splice(target..target + old_count, replacement);
+        applied += 1;
+    }
+    Ok((lines.join("\n"), applied))
+}
+
 pub async fn handle_invoke(
     app: AppHandle,
     client: DaemonClient,
@@ -511,7 +716,11 @@ pub async fn handle_invoke(
             let mut tasks = Vec::new();
             let mut runs = Vec::new();
 
-            let h_res = client.request_passive(ClientRequest::Health { id: Uuid::new_v4().to_string() }).await;
+            let h_res = client
+                .request_passive(ClientRequest::Health {
+                    id: Uuid::new_v4().to_string(),
+                })
+                .await;
             if let Ok(h) = h_res {
                 daemon_running = true;
                 health = json!({
@@ -521,42 +730,58 @@ pub async fn handle_invoke(
                     "sessionsIndexed": true
                 });
 
-                if let Ok(s_val) = client.request_passive(ClientRequest::ListSessions { id: Uuid::new_v4().to_string() }).await {
+                if let Ok(s_val) = client
+                    .request_passive(ClientRequest::ListSessions {
+                        id: Uuid::new_v4().to_string(),
+                    })
+                    .await
+                {
                     if let Some(s_list) = s_val.get("sessions").and_then(|s| s.as_array()) {
                         for s in s_list {
-                        let sid = s.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
-                        let name = s.get("name").and_then(|v| v.as_str());
-                        let cwd = s.get("cwd").and_then(|v| v.as_str());
-                        let mode = s.get("mode").and_then(|v| v.as_str()).unwrap_or("code");
-                        let running = s.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let created_at = s.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
-                        let updated_at = s.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
-                        let s_file = find_session_file(sid);
+                            let sid = s.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                            let name = s.get("name").and_then(|v| v.as_str());
+                            let cwd = s.get("cwd").and_then(|v| v.as_str());
+                            let mode = s.get("mode").and_then(|v| v.as_str()).unwrap_or("code");
+                            let running =
+                                s.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let created_at =
+                                s.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
+                            let updated_at =
+                                s.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+                            let s_file = find_session_file(sid);
 
-                        let label = match name {
-                            Some(n) if !n.trim().is_empty() && n != "新对话" => Some(n.to_string()),
-                            _ => openpi_engine::title_summarizer::extract_title_from_jsonl(&s_file, cwd.unwrap_or("")),
-                        };
+                            let label = match name {
+                                Some(n) if !n.trim().is_empty() && n != "新对话" => {
+                                    Some(n.to_string())
+                                }
+                                _ => openpi_engine::title_summarizer::extract_title_from_jsonl(
+                                    &s_file,
+                                    cwd.unwrap_or(""),
+                                ),
+                            };
 
-                        instances.push(json!({
-                            "id": sid,
-                            "status": if running { "online" } else { "stopped" },
-                            "mode": if mode == "code" { "code" } else { "work" },
-                            "cwd": cwd,
-                            "label": label,
-                            "sessionId": sid,
-                            "sessionFile": s_file.to_string_lossy().to_string(),
-                            "createdAt": created_at,
-                            "lastSeenAt": updated_at
-                        }));
+                            instances.push(json!({
+                                "id": sid,
+                                "status": if running { "online" } else { "stopped" },
+                                "mode": if mode == "code" { "code" } else { "work" },
+                                "cwd": cwd,
+                                "label": label,
+                                "sessionId": sid,
+                                "sessionFile": s_file.to_string_lossy().to_string(),
+                                "createdAt": created_at,
+                                "lastSeenAt": updated_at
+                            }));
+                        }
                     }
                 }
-            }
 
-                if let Ok(t_val) = client.request_passive(ClientRequest::App {
-                    id: Uuid::new_v4().to_string(),
-                    op: json!({ "name": "list_tasks" }),
-                }).await {
+                if let Ok(t_val) = client
+                    .request_passive(ClientRequest::App {
+                        id: Uuid::new_v4().to_string(),
+                        op: json!({ "name": "list_tasks" }),
+                    })
+                    .await
+                {
                     if let Some(t_arr) = t_val.get("tasks").and_then(|t| t.as_array()) {
                         for item in t_arr {
                             if let Some(t) = item.get("task") {
@@ -599,8 +824,10 @@ pub async fn handle_invoke(
                                 let name = s.get("name").and_then(|v| v.as_str());
                                 let cwd = s.get("cwd").and_then(|v| v.as_str());
                                 let mode = s.get("mode").and_then(|v| v.as_str()).unwrap_or("code");
-                                let created_at = s.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
-                                let updated_at = s.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+                                let created_at =
+                                    s.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
+                                let updated_at =
+                                    s.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
 
                                 instances.push(json!({
                                     "id": sid,
@@ -638,39 +865,59 @@ pub async fn handle_invoke(
             // Tell the supervisor first: otherwise it would see a dead daemon and
             // start a new one before the user's stop even lands.
             client.set_desired_running(false);
-            let _ = client.request(ClientRequest::Shutdown { id: Uuid::new_v4().to_string() }).await;
+            let _ = client
+                .request(ClientRequest::Shutdown {
+                    id: Uuid::new_v4().to_string(),
+                })
+                .await;
             Ok(json!(true))
         }
 
         "restart_daemon" => {
             client.set_desired_running(true);
-            let _ = client.request(ClientRequest::Shutdown { id: Uuid::new_v4().to_string() }).await;
+            let _ = client
+                .request(ClientRequest::Shutdown {
+                    id: Uuid::new_v4().to_string(),
+                })
+                .await;
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             let _ = client.ensure_connected().await;
             Ok(json!(true))
         }
 
         "stop_instance" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
-            let _ = client.request(ClientRequest::StopSession {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-            }).await;
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let _ = client
+                .request(ClientRequest::StopSession {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                })
+                .await;
             Ok(json!(true))
         }
 
         "prune_stopped_instances" => {
             let mut deleted = 0;
-            if let Ok(s_val) = client.request_passive(ClientRequest::ListSessions { id: Uuid::new_v4().to_string() }).await {
+            if let Ok(s_val) = client
+                .request_passive(ClientRequest::ListSessions {
+                    id: Uuid::new_v4().to_string(),
+                })
+                .await
+            {
                 if let Some(s_list) = s_val.get("sessions").and_then(|s| s.as_array()) {
                     for s in s_list {
                         let sid = s.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
                         let running = s.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
                         if !running && !sid.is_empty() {
-                            let _ = client.request(ClientRequest::DeleteSession {
-                                id: Uuid::new_v4().to_string(),
-                                session_id: sid.to_string(),
-                            }).await;
+                            let _ = client
+                                .request(ClientRequest::DeleteSession {
+                                    id: Uuid::new_v4().to_string(),
+                                    session_id: sid.to_string(),
+                                })
+                                .await;
                             deleted += 1;
                         }
                     }
@@ -681,34 +928,55 @@ pub async fn handle_invoke(
 
         // ── Conversations & Chat ───────────────────────────────────────────
         "create_conversation" => {
-            let label = args.get("label").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let label = args
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let raw_cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let cwd = if raw_cwd.is_empty() || openpi_engine::config::is_forbidden_workspace_dir(std::path::Path::new(raw_cwd)).is_err() {
+            let cwd = if raw_cwd.is_empty()
+                || openpi_engine::config::is_forbidden_workspace_dir(std::path::Path::new(raw_cwd))
+                    .is_err()
+            {
                 default_workspace()
             } else {
                 raw_cwd
             };
             let mode_str = args.get("mode").and_then(|v| v.as_str()).unwrap_or("code");
-            let in_memory = args.get("inMemory").and_then(|v| v.as_bool()).unwrap_or(false);
+            let in_memory = args
+                .get("inMemory")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let (_settings, def_model, _def_provider) = load_agent_and_app_settings();
-            let model = args.get("model").and_then(|v| v.as_str()).map(|s| s.to_string()).or(def_model);
+            let model = args
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or(def_model);
 
-            let res = client.request(ClientRequest::CreateSession {
-                id: Uuid::new_v4().to_string(),
-                cwd: cwd.to_string(),
-                mode: Some(if mode_str == "code" { SessionMode::Code } else { SessionMode::Chat }),
-                model,
-                name: label.clone(),
-                in_memory: Some(in_memory),
-            }).await?;
+            let res = client
+                .request(ClientRequest::CreateSession {
+                    id: Uuid::new_v4().to_string(),
+                    cwd: cwd.to_string(),
+                    mode: Some(if mode_str == "code" {
+                        SessionMode::Code
+                    } else {
+                        SessionMode::Chat
+                    }),
+                    model,
+                    name: label.clone(),
+                    in_memory: Some(in_memory),
+                })
+                .await?;
 
             let sid = res.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
             if !sid.is_empty() {
-                let _ = client.request(ClientRequest::Subscribe {
-                    id: Uuid::new_v4().to_string(),
-                    session_id: sid.to_string(),
-                }).await;
+                let _ = client
+                    .request(ClientRequest::Subscribe {
+                        id: Uuid::new_v4().to_string(),
+                        session_id: sid.to_string(),
+                    })
+                    .await;
             }
             Ok(json!({
                 "id": sid,
@@ -723,15 +991,20 @@ pub async fn handle_invoke(
         }
 
         "get_conversation" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if sid.is_empty() {
                 return Err("Missing instanceId".to_string());
             }
 
-            let _ = client.request_passive(ClientRequest::Subscribe {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-            }).await;
+            let _ = client
+                .request_passive(ClientRequest::Subscribe {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                })
+                .await;
 
             let session_file = find_session_file(sid);
             let mut messages = Vec::new();
@@ -740,12 +1013,15 @@ pub async fn handle_invoke(
             let mut session_name: Option<String> = None;
 
             if session_file.exists() {
-                if let Ok(content) = fs::read_to_string(&session_file) {
+                if let Ok(content) = read_session_tail(&session_file) {
                     for line in content.lines() {
                         let trimmed = line.trim();
-                        if trimmed.is_empty() { continue; }
+                        if trimmed.is_empty() {
+                            continue;
+                        }
                         if let Ok(entry) = serde_json::from_str::<Value>(trimmed) {
-                            let entry_type = entry.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                            let entry_type =
+                                entry.get("type").and_then(|t| t.as_str()).unwrap_or("");
                             if entry_type == "message" {
                                 if let Some(m) = entry.get("message") {
                                     messages.push(m.clone());
@@ -759,7 +1035,9 @@ pub async fn handle_invoke(
                                     "provider": entry.get("provider").and_then(|v| v.as_str()),
                                 });
                             } else if entry_type == "thinking_level_change" {
-                                if let Some(lvl) = entry.get("thinkingLevel").and_then(|v| v.as_str()) {
+                                if let Some(lvl) =
+                                    entry.get("thinkingLevel").and_then(|v| v.as_str())
+                                {
                                     thinking_level = lvl.to_string();
                                 }
                             } else if entry_type == "session_info" {
@@ -773,7 +1051,13 @@ pub async fn handle_invoke(
             }
 
             // Fallback to configured default model from settings.json / app_settings.json / models.json
-            if model_val.is_null() || model_val.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+            if model_val.is_null()
+                || model_val
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty()
+            {
                 let (_settings, mut def_model_id, def_provider) = load_agent_and_app_settings();
 
                 let models_path = agent_dir().join("models.json");
@@ -783,15 +1067,25 @@ pub async fn handle_invoke(
                 if models_path.exists() {
                     if let Ok(content) = fs::read_to_string(&models_path) {
                         if let Ok(json) = serde_json::from_str::<Value>(&content) {
-                            if let Some(providers) = json.get("providers").and_then(|p| p.as_object()) {
-                                if let (Some(ref p_id), Some(ref m_id)) = (&def_provider, &def_model_id) {
+                            if let Some(providers) =
+                                json.get("providers").and_then(|p| p.as_object())
+                            {
+                                if let (Some(ref p_id), Some(ref m_id)) =
+                                    (&def_provider, &def_model_id)
+                                {
                                     if let Some(p_val) = providers.get(p_id) {
-                                        if let Some(m_arr) = p_val.get("models").and_then(|m| m.as_array()) {
+                                        if let Some(m_arr) =
+                                            p_val.get("models").and_then(|m| m.as_array())
+                                        {
                                             for mo in m_arr {
-                                                let id_match = mo.get("id").and_then(|v| v.as_str()) == Some(m_id)
-                                                    || mo.as_str() == Some(m_id);
+                                                let id_match =
+                                                    mo.get("id").and_then(|v| v.as_str())
+                                                        == Some(m_id)
+                                                        || mo.as_str() == Some(m_id);
                                                 if id_match {
-                                                    if let Some(n) = mo.get("name").and_then(|v| v.as_str()) {
+                                                    if let Some(n) =
+                                                        mo.get("name").and_then(|v| v.as_str())
+                                                    {
                                                         resolved_name = Some(n.to_string());
                                                     }
                                                     break;
@@ -801,12 +1095,20 @@ pub async fn handle_invoke(
                                     }
                                 } else {
                                     for (p_name, p_val) in providers {
-                                        if let Some(m_arr) = p_val.get("models").and_then(|m| m.as_array()) {
+                                        if let Some(m_arr) =
+                                            p_val.get("models").and_then(|m| m.as_array())
+                                        {
                                             if let Some(first_m) = m_arr.first() {
                                                 resolved_provider = Some(p_name.clone());
                                                 if let Some(m_obj) = first_m.as_object() {
-                                                    def_model_id = m_obj.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
-                                                    resolved_name = m_obj.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                                    def_model_id = m_obj
+                                                        .get("id")
+                                                        .and_then(|v| v.as_str())
+                                                        .map(|s| s.to_string());
+                                                    resolved_name = m_obj
+                                                        .get("name")
+                                                        .and_then(|v| v.as_str())
+                                                        .map(|s| s.to_string());
                                                 } else if let Some(m_str) = first_m.as_str() {
                                                     def_model_id = Some(m_str.to_string());
                                                     resolved_name = Some(m_str.to_string());
@@ -828,20 +1130,35 @@ pub async fn handle_invoke(
                         "provider": p
                     });
                 }
-            } else if model_val.get("name").is_none() || model_val.get("name").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+            } else if model_val.get("name").is_none()
+                || model_val
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty()
+            {
                 let m_id = model_val.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let p_id = model_val.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                let p_id = model_val
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let models_path = agent_dir().join("models.json");
                 let mut resolved_name = m_id.to_string();
                 if models_path.exists() {
                     if let Ok(content) = fs::read_to_string(&models_path) {
                         if let Ok(json) = serde_json::from_str::<Value>(&content) {
-                            if let Some(providers) = json.get("providers").and_then(|p| p.as_object()) {
+                            if let Some(providers) =
+                                json.get("providers").and_then(|p| p.as_object())
+                            {
                                 if let Some(p_val) = providers.get(p_id) {
-                                    if let Some(m_arr) = p_val.get("models").and_then(|m| m.as_array()) {
+                                    if let Some(m_arr) =
+                                        p_val.get("models").and_then(|m| m.as_array())
+                                    {
                                         for mo in m_arr {
                                             if mo.get("id").and_then(|v| v.as_str()) == Some(m_id) {
-                                                if let Some(n) = mo.get("name").and_then(|v| v.as_str()) {
+                                                if let Some(n) =
+                                                    mo.get("name").and_then(|v| v.as_str())
+                                                {
                                                     resolved_name = n.to_string();
                                                 }
                                                 break;
@@ -862,19 +1179,31 @@ pub async fn handle_invoke(
             let mut label = session_name.clone();
             let mut created_at = "".to_string();
 
-            if let Ok(s_val) = client.request_passive(ClientRequest::ListSessions { id: Uuid::new_v4().to_string() }).await {
+            if let Ok(s_val) = client
+                .request_passive(ClientRequest::ListSessions {
+                    id: Uuid::new_v4().to_string(),
+                })
+                .await
+            {
                 if let Some(s_list) = s_val.get("sessions").and_then(|s| s.as_array()) {
                     for s in s_list {
                         if s.get("sessionId").and_then(|v| v.as_str()) == Some(sid) {
                             if label.is_none() {
-                                label = s.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                label = s
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string());
                             }
                             cwd = s.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
                             if let Some(m) = s.get("mode").and_then(|v| v.as_str()) {
                                 mode = m.to_string();
                             }
                             running = s.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
-                            created_at = s.get("createdAt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            created_at = s
+                                .get("createdAt")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
                             break;
                         }
                     }
@@ -887,13 +1216,23 @@ pub async fn handle_invoke(
                             for s in arr {
                                 if s.get("sessionId").and_then(|v| v.as_str()) == Some(sid) {
                                     if label.is_none() {
-                                        label = s.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                        label = s
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string());
                                     }
-                                    cwd = s.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                    cwd = s
+                                        .get("cwd")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
                                     if let Some(m) = s.get("mode").and_then(|v| v.as_str()) {
                                         mode = m.to_string();
                                     }
-                                    created_at = s.get("createdAt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    created_at = s
+                                        .get("createdAt")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
                                     break;
                                 }
                             }
@@ -929,7 +1268,10 @@ pub async fn handle_invoke(
         }
 
         "send_message" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let msg = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
             let images = args.get("images");
             let streaming_behavior = args.get("streamingBehavior").and_then(|v| v.as_str());
@@ -938,19 +1280,23 @@ pub async fn handle_invoke(
             if let Some(sn) = session_name {
                 let sn_clean = sn.trim();
                 if !sn_clean.is_empty() && sn_clean != "新对话" {
-                    let _ = client.request(ClientRequest::RenameSession {
-                        id: Uuid::new_v4().to_string(),
-                        session_id: sid.to_string(),
-                        name: sn_clean.to_string(),
-                    }).await;
+                    let _ = client
+                        .request(ClientRequest::RenameSession {
+                            id: Uuid::new_v4().to_string(),
+                            session_id: sid.to_string(),
+                            name: sn_clean.to_string(),
+                        })
+                        .await;
                 }
             }
 
             if !sid.is_empty() {
-                let _ = client.request(ClientRequest::Subscribe {
-                    id: Uuid::new_v4().to_string(),
-                    session_id: sid.to_string(),
-                }).await;
+                let _ = client
+                    .request(ClientRequest::Subscribe {
+                        id: Uuid::new_v4().to_string(),
+                        session_id: sid.to_string(),
+                    })
+                    .await;
             }
 
             let mut cmd = json!({
@@ -962,25 +1308,29 @@ pub async fn handle_invoke(
                 cmd["streamingBehavior"] = json!(sb);
             }
 
-            let res = client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: cmd,
-            }).await;
+            let res = client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: cmd,
+                })
+                .await;
 
             match res {
                 Ok(_) => Ok(json!(true)),
                 Err(e) => {
                     if e.contains("already processing") {
-                        let _ = client.request(ClientRequest::Rpc {
-                            id: Uuid::new_v4().to_string(),
-                            session_id: sid.to_string(),
-                            command: json!({
-                                "type": "steer",
-                                "message": msg,
-                                "images": images
-                            }),
-                        }).await;
+                        let _ = client
+                            .request(ClientRequest::Rpc {
+                                id: Uuid::new_v4().to_string(),
+                                session_id: sid.to_string(),
+                                command: json!({
+                                    "type": "steer",
+                                    "message": msg,
+                                    "images": images
+                                }),
+                            })
+                            .await;
                         Ok(json!(true))
                     } else {
                         Err(e)
@@ -990,178 +1340,268 @@ pub async fn handle_invoke(
         }
 
         "steer_conversation" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let msg = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
             let images = args.get("images");
 
-            client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "steer", "message": msg, "images": images }),
-            }).await?;
+            client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "steer", "message": msg, "images": images }),
+                })
+                .await?;
             Ok(json!(true))
         }
 
         "follow_up_conversation" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let msg = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
             let images = args.get("images");
 
-            client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "follow_up", "message": msg, "images": images }),
-            }).await?;
+            client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "follow_up", "message": msg, "images": images }),
+                })
+                .await?;
             Ok(json!(true))
         }
 
         "abort_conversation" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
-            client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "abort" }),
-            }).await?;
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "abort" }),
+                })
+                .await?;
             Ok(json!(true))
         }
 
         "compact_conversation" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
-            let res = client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "compact" }),
-            }).await?;
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let res = client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "compact" }),
+                })
+                .await?;
             Ok(res)
         }
 
         "rename_conversation" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let res = client.request(ClientRequest::RenameSession {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                name: name.to_string(),
-            }).await?;
+            let res = client
+                .request(ClientRequest::RenameSession {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    name: name.to_string(),
+                })
+                .await?;
             Ok(res)
         }
 
         "delete_conversation" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
-            client.request(ClientRequest::DeleteSession {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-            }).await?;
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            client
+                .request(ClientRequest::DeleteSession {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                })
+                .await?;
             Ok(json!(true))
         }
 
         "set_conversation_workspace" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            if let Err(err) = openpi_engine::config::is_forbidden_workspace_dir(std::path::Path::new(cwd)) {
+            if let Err(err) =
+                openpi_engine::config::is_forbidden_workspace_dir(std::path::Path::new(cwd))
+            {
                 return Err(err.to_string());
             }
-            client.request(ClientRequest::UpdateSessionWorkspace {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                cwd: cwd.to_string(),
-            }).await?;
+            client
+                .request(ClientRequest::UpdateSessionWorkspace {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    cwd: cwd.to_string(),
+                })
+                .await?;
             Ok(json!({ "ok": true, "cwd": cwd }))
         }
 
         "watch_conversation_stream" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
-            let _ = client.request(ClientRequest::Subscribe {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-            }).await;
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let _ = client
+                .request(ClientRequest::Subscribe {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                })
+                .await;
             Ok(json!(true))
         }
 
         "stop_conversation_stream" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
-            let _ = client.request(ClientRequest::Unsubscribe {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-            }).await;
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let _ = client
+                .request(ClientRequest::Unsubscribe {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                })
+                .await;
             Ok(json!(true))
         }
 
         "respond_conversation_ui" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let mut resp = args.get("response").cloned().unwrap_or(json!({}));
             if let Some(obj) = resp.as_object_mut() {
                 obj.insert("type".to_string(), json!("extension_ui_response"));
             }
-            client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: resp,
-            }).await?;
+            client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: resp,
+                })
+                .await?;
             Ok(json!(true))
         }
 
         "fork_conversation" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let entry_id = args.get("entryId").and_then(|v| v.as_str()).unwrap_or("");
-            let res = client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "fork", "entryId": entry_id }),
-            }).await?;
+            let res = client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "fork", "entryId": entry_id }),
+                })
+                .await?;
             Ok(res)
         }
 
         "clone_conversation" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
-            let res = client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "clone" }),
-            }).await?;
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let res = client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "clone" }),
+                })
+                .await?;
             Ok(res)
         }
 
         "get_conversation_tree" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
-            let res = client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "get_tree" }),
-            }).await?;
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let res = client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "get_tree" }),
+                })
+                .await?;
             Ok(res)
         }
 
         "export_conversation_html" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let output_path = args.get("outputPath").and_then(|v| v.as_str());
-            let res = client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "export_html", "outputPath": output_path }),
-            }).await?;
+            let res = client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "export_html", "outputPath": output_path }),
+                })
+                .await?;
             Ok(res)
         }
 
         "get_conversation_commands" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if sid.is_empty() {
                 return Ok(json!([]));
             }
-            if let Ok(res) = client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "get_commands" }),
-            }).await {
+            if let Ok(res) = client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "get_commands" }),
+                })
+                .await
+            {
                 if let Some(arr) = res.get("commands").and_then(|c| c.as_array()) {
                     let mut list = Vec::new();
                     for c in arr {
                         if let Some(s) = c.as_str() {
-                            list.push(json!(if s.starts_with('/') { s.to_string() } else { format!("/{}", s) }));
+                            list.push(json!(if s.starts_with('/') {
+                                s.to_string()
+                            } else {
+                                format!("/{}", s)
+                            }));
                         } else if let Some(name) = c.get("name").and_then(|n| n.as_str()) {
-                            let slash_name = if name.starts_with('/') { name.to_string() } else { format!("/{}", name) };
+                            let slash_name = if name.starts_with('/') {
+                                name.to_string()
+                            } else {
+                                format!("/{}", name)
+                            };
                             let desc = c.get("description").and_then(|d| d.as_str()).unwrap_or("");
-                            list.push(json!(if desc.is_empty() { slash_name } else { format!("{} — {}", slash_name, desc) }));
+                            list.push(json!(if desc.is_empty() {
+                                slash_name
+                            } else {
+                                format!("{} — {}", slash_name, desc)
+                            }));
                         }
                     }
                     return Ok(json!(list));
@@ -1175,25 +1615,72 @@ pub async fn handle_invoke(
         }
 
         "install_skill" => {
-            let id = args.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or("Missing skill id")?;
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| valid_skill_id(s))
+                .ok_or("Invalid skill id: must be a single path component")?;
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-            let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let target_dir = agent_dir().join("skills").join(id);
+            let skills_root = agent_dir().join("skills");
+            if fs::symlink_metadata(&skills_root)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err("Refusing symlink skills root".into());
+            }
+            fs::create_dir_all(&skills_root).map_err(|e| e.to_string())?;
+            let target_dir = skills_root.join(id);
+            if fs::symlink_metadata(&target_dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err("Refusing symlink skill directory".into());
+            }
             fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
             let skill_file = target_dir.join("SKILL.md");
             let formatted = if content.trim().starts_with("---") {
                 content.to_string()
             } else {
-                format!("---\nname: {}\ndescription: \"{}\"\n---\n\n{}\n", id, desc.replace('"', "\\\""), if content.is_empty() { format!("# {}\n\n{}", name, desc) } else { content.to_string() })
+                format!(
+                    "---\nname: {}\ndescription: \"{}\"\n---\n\n{}\n",
+                    id,
+                    desc.replace('"', "\\\""),
+                    if content.is_empty() {
+                        format!("# {}\n\n{}", name, desc)
+                    } else {
+                        content.to_string()
+                    }
+                )
             };
             fs::write(&skill_file, formatted).map_err(|e| e.to_string())?;
             Ok(conversation_capabilities(None))
         }
 
         "remove_skill" => {
-            let id = args.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or("Missing skill id")?;
-            let target_dir = agent_dir().join("skills").join(id);
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| valid_skill_id(s))
+                .ok_or("Invalid skill id: must be a single path component")?;
+            let skills_root = agent_dir().join("skills");
+            if fs::symlink_metadata(&skills_root)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err("Refusing symlink skills root".into());
+            }
+            let target_dir = skills_root.join(id);
+            if fs::symlink_metadata(&target_dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err("Refusing symlink skill directory".into());
+            }
             if target_dir.exists() {
                 fs::remove_dir_all(&target_dir).map_err(|e| e.to_string())?;
             }
@@ -1201,25 +1688,46 @@ pub async fn handle_invoke(
         }
 
         "install_conversation_package" | "remove_conversation_package" => {
-            let source = args.get("source").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or("Missing package source")?;
+            let source = args
+                .get("source")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing package source")?;
             let installing = channel == "install_conversation_package";
-            let op_name = if installing { "install_package" } else { "remove_package" };
-            let result = client.request(ClientRequest::App {
-                id: Uuid::new_v4().to_string(),
-                op: json!({ "name": op_name, "source": source }),
-            }).await?;
-            let entries = result.get("entries").and_then(Value::as_array)
+            let op_name = if installing {
+                "install_package"
+            } else {
+                "remove_package"
+            };
+            let result = client
+                .request(ClientRequest::App {
+                    id: Uuid::new_v4().to_string(),
+                    op: json!({ "name": op_name, "source": source }),
+                })
+                .await?;
+            let entries = result
+                .get("entries")
+                .and_then(Value::as_array)
                 .ok_or("Invalid package response from daemon")?;
-            let configured = entries.iter().any(|entry| entry.get("kind").and_then(Value::as_str) == Some("package")
-                && entry.get("source").and_then(Value::as_str) == Some(source));
+            let configured = entries.iter().any(|entry| {
+                entry.get("kind").and_then(Value::as_str) == Some("package")
+                    && entry.get("source").and_then(Value::as_str) == Some(source)
+            });
             if configured != installing {
-                return Err(format!("Package {} did not {}", source, if installing { "install" } else { "remove" }));
+                return Err(format!(
+                    "Package {} did not {}",
+                    source,
+                    if installing { "install" } else { "remove" }
+                ));
             }
             Ok(conversation_capabilities(Some(entries)))
         }
 
         "get_conversation_stats" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if !sid.is_empty() {
                 // Parse directly from session .jsonl file for fast, non-blocking stats
                 let file = find_session_file(sid);
@@ -1250,7 +1758,9 @@ pub async fn handle_invoke(
                                         let mid_lower = mid.to_lowercase();
                                         if mid_lower.contains("claude") {
                                             context_window = 200000;
-                                        } else if mid_lower.contains("kimi") || mid_lower.contains("sensenova") {
+                                        } else if mid_lower.contains("kimi")
+                                            || mid_lower.contains("sensenova")
+                                        {
                                             context_window = 262144;
                                         } else {
                                             context_window = 1048576;
@@ -1259,25 +1769,49 @@ pub async fn handle_invoke(
                                 } else if t == "message" {
                                     total_msgs += 1;
                                     if let Some(msg) = val.get("message") {
-                                        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                                        let role =
+                                            msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
                                         if role == "user" {
                                             user_msgs += 1;
                                         } else if role == "assistant" {
                                             asst_msgs += 1;
-                                            if let Some(content_arr) = msg.get("content").and_then(|c| c.as_array()) {
+                                            if let Some(content_arr) =
+                                                msg.get("content").and_then(|c| c.as_array())
+                                            {
                                                 for item in content_arr {
-                                                    if item.get("type").and_then(|v| v.as_str()) == Some("toolCall") {
+                                                    if item.get("type").and_then(|v| v.as_str())
+                                                        == Some("toolCall")
+                                                    {
                                                         tool_calls += 1;
                                                     }
                                                 }
                                             }
                                             if let Some(usage) = msg.get("usage") {
-                                                let inp = usage.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
-                                                let out = usage.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
-                                                let cr = usage.get("cacheRead").and_then(|v| v.as_u64()).unwrap_or(0);
-                                                let cw = usage.get("cacheWrite").and_then(|v| v.as_u64()).unwrap_or(0);
-                                                let tot = usage.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(inp + out + cr + cw);
-                                                let cost = usage.get("cost").and_then(|c| c.get("total")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                                let inp = usage
+                                                    .get("input")
+                                                    .and_then(|v| v.as_u64())
+                                                    .unwrap_or(0);
+                                                let out = usage
+                                                    .get("output")
+                                                    .and_then(|v| v.as_u64())
+                                                    .unwrap_or(0);
+                                                let cr = usage
+                                                    .get("cacheRead")
+                                                    .and_then(|v| v.as_u64())
+                                                    .unwrap_or(0);
+                                                let cw = usage
+                                                    .get("cacheWrite")
+                                                    .and_then(|v| v.as_u64())
+                                                    .unwrap_or(0);
+                                                let tot = usage
+                                                    .get("totalTokens")
+                                                    .and_then(|v| v.as_u64())
+                                                    .unwrap_or(inp + out + cr + cw);
+                                                let cost = usage
+                                                    .get("cost")
+                                                    .and_then(|c| c.get("total"))
+                                                    .and_then(|v| v.as_f64())
+                                                    .unwrap_or(0.0);
 
                                                 input_tokens += inp;
                                                 output_tokens += out;
@@ -1301,7 +1835,8 @@ pub async fn handle_invoke(
                         }
 
                         let percent = if context_window > 0 {
-                            ((last_context_tokens as f64 / context_window as f64) * 1000.0).round() / 10.0
+                            ((last_context_tokens as f64 / context_window as f64) * 1000.0).round()
+                                / 10.0
                         } else {
                             0.0
                         };
@@ -1345,19 +1880,26 @@ pub async fn handle_invoke(
             }))
         }
 
-        "get_provider_balance" => {
-            Ok(json!(null))
-        }
+        "get_provider_balance" => Ok(json!(null)),
 
         "get_session_todo" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if !sid.is_empty() {
                 let mut session_cwd = None;
-                if let Ok(s_val) = client.request_passive(ClientRequest::ListSessions { id: Uuid::new_v4().to_string() }).await {
+                if let Ok(s_val) = client
+                    .request_passive(ClientRequest::ListSessions {
+                        id: Uuid::new_v4().to_string(),
+                    })
+                    .await
+                {
                     if let Some(s_list) = s_val.get("sessions").and_then(|s| s.as_array()) {
                         for s in s_list {
                             if s.get("sessionId").and_then(|v| v.as_str()) == Some(sid) {
-                                session_cwd = s.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                session_cwd =
+                                    s.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
                                 break;
                             }
                         }
@@ -1366,10 +1908,15 @@ pub async fn handle_invoke(
                     let instances_path = openpi_dir().join("instances.json");
                     if instances_path.exists() {
                         if let Ok(content) = std::fs::read_to_string(&instances_path) {
-                            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&content) {
+                            if let Ok(arr) =
+                                serde_json::from_str::<Vec<serde_json::Value>>(&content)
+                            {
                                 for s in arr {
                                     if s.get("sessionId").and_then(|v| v.as_str()) == Some(sid) {
-                                        session_cwd = s.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                        session_cwd = s
+                                            .get("cwd")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string());
                                         break;
                                     }
                                 }
@@ -1379,7 +1926,10 @@ pub async fn handle_invoke(
                 }
 
                 if let Some(cwd) = session_cwd {
-                    let task_file = Path::new(&cwd).join(".pi").join("tasks").join(format!("{}.json", sid));
+                    let task_file = Path::new(&cwd)
+                        .join(".pi")
+                        .join("tasks")
+                        .join(format!("{}.json", sid));
                     if task_file.exists() {
                         if let Ok(raw) = fs::read_to_string(&task_file) {
                             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
@@ -1392,21 +1942,13 @@ pub async fn handle_invoke(
             Ok(json!(null))
         }
 
-        "get_status_segments" => {
-            Ok(json!([]))
-        }
+        "get_status_segments" => Ok(json!([])),
 
-        "get_session_events" => {
-            Ok(json!([]))
-        }
+        "get_session_events" => Ok(json!([])),
 
-        "get_session_task_state" => {
-            Ok(json!(null))
-        }
+        "get_session_task_state" => Ok(json!(null)),
 
-        "clear_conversation_queue" => {
-            Ok(json!({ "steering": [], "followUp": [] }))
-        }
+        "clear_conversation_queue" => Ok(json!({ "steering": [], "followUp": [] })),
 
         // ── Models & Specs ─────────────────────────────────────────────────
         "get_model_providers" => {
@@ -1430,7 +1972,12 @@ pub async fn handle_invoke(
         }
 
         "save_model_provider" => {
-            let provider = args.get("providerId").or_else(|| args.get("provider")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let provider = args
+                .get("providerId")
+                .or_else(|| args.get("provider"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if provider.is_empty() {
                 return Ok(json!(false));
             }
@@ -1448,19 +1995,29 @@ pub async fn handle_invoke(
             if let Some(obj) = root.get_mut("providers").and_then(|p| p.as_object_mut()) {
                 obj.insert(provider.to_string(), config);
                 let _ = fs::create_dir_all(agent_dir());
-                let _ = fs::write(&models_path, serde_json::to_string_pretty(&root).unwrap_or_default());
+                let _ = fs::write(
+                    &models_path,
+                    serde_json::to_string_pretty(&root).unwrap_or_default(),
+                );
             }
 
-            let _ = client.request_passive(ClientRequest::App {
-                id: Uuid::new_v4().to_string(),
-                op: json!({ "name": "reload_engine_config" }),
-            }).await;
+            let _ = client
+                .request_passive(ClientRequest::App {
+                    id: Uuid::new_v4().to_string(),
+                    op: json!({ "name": "reload_engine_config" }),
+                })
+                .await;
 
             Ok(json!(true))
         }
 
         "delete_model_provider" => {
-            let provider = args.get("providerId").or_else(|| args.get("provider")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let provider = args
+                .get("providerId")
+                .or_else(|| args.get("provider"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if provider.is_empty() {
                 return Ok(json!(false));
             }
@@ -1468,18 +2025,24 @@ pub async fn handle_invoke(
             if models_path.exists() {
                 if let Ok(content) = fs::read_to_string(&models_path) {
                     if let Ok(mut root) = serde_json::from_str::<Value>(&content) {
-                        if let Some(obj) = root.get_mut("providers").and_then(|p| p.as_object_mut()) {
+                        if let Some(obj) = root.get_mut("providers").and_then(|p| p.as_object_mut())
+                        {
                             obj.remove(provider);
-                            let _ = fs::write(&models_path, serde_json::to_string_pretty(&root).unwrap_or_default());
+                            let _ = fs::write(
+                                &models_path,
+                                serde_json::to_string_pretty(&root).unwrap_or_default(),
+                            );
                         }
                     }
                 }
             }
 
-            let _ = client.request_passive(ClientRequest::App {
-                id: Uuid::new_v4().to_string(),
-                op: json!({ "name": "reload_engine_config" }),
-            }).await;
+            let _ = client
+                .request_passive(ClientRequest::App {
+                    id: Uuid::new_v4().to_string(),
+                    op: json!({ "name": "reload_engine_config" }),
+                })
+                .await;
 
             Ok(json!(true))
         }
@@ -1494,25 +2057,52 @@ pub async fn handle_invoke(
                     if let Ok(json) = serde_json::from_str::<Value>(&content) {
                         if let Some(providers) = json.get("providers").and_then(|p| p.as_object()) {
                             for (p_name, p_val) in providers {
-                                if let Some(m_arr) = p_val.get("models").and_then(|m| m.as_array()) {
+                                if let Some(m_arr) = p_val.get("models").and_then(|m| m.as_array())
+                                {
                                     for m in m_arr {
                                         if let Some(m_obj) = m.as_object() {
-                                            let m_id = m_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                            if m_id.is_empty() || !is_chat_completion_model(m_id) { continue; }
-                                            let raw_name = m_obj.get("name").and_then(|v| v.as_str()).unwrap_or(m_id);
-                                            let m_name = if raw_name == m_id || raw_name.is_empty() {
+                                            let m_id = m_obj
+                                                .get("id")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            if m_id.is_empty() || !is_chat_completion_model(m_id) {
+                                                continue;
+                                            }
+                                            let raw_name = m_obj
+                                                .get("name")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or(m_id);
+                                            let m_name = if raw_name == m_id || raw_name.is_empty()
+                                            {
                                                 format_model_display_name(m_id)
                                             } else {
                                                 raw_name.to_string()
                                             };
-                                            let (inf_vis, inf_rea, inf_ctx, inf_max) = infer_model_specs(m_id);
-                                            let reasoning = m_obj.get("reasoning").and_then(|v| v.as_bool()).unwrap_or(inf_rea);
-                                            let context_window = m_obj.get("contextWindow").and_then(|v| v.as_u64()).or(Some(inf_ctx));
-                                            let max_tokens = m_obj.get("maxTokens").and_then(|v| v.as_u64()).or(Some(inf_max));
-                                            let supports_images = m_obj.get("input").and_then(|v| v.as_array()).map(|arr| {
-                                                arr.iter().any(|item| item.as_str() == Some("image"))
-                                            }).unwrap_or(inf_vis);
-                                            let is_default = def_model_id.as_deref() == Some(m_id) && (def_provider.is_none() || def_provider.as_deref() == Some(p_name));
+                                            let (inf_vis, inf_rea, inf_ctx, inf_max) =
+                                                infer_model_specs(m_id);
+                                            let reasoning = m_obj
+                                                .get("reasoning")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(inf_rea);
+                                            let context_window = m_obj
+                                                .get("contextWindow")
+                                                .and_then(|v| v.as_u64())
+                                                .or(Some(inf_ctx));
+                                            let max_tokens = m_obj
+                                                .get("maxTokens")
+                                                .and_then(|v| v.as_u64())
+                                                .or(Some(inf_max));
+                                            let supports_images = m_obj
+                                                .get("input")
+                                                .and_then(|v| v.as_array())
+                                                .map(|arr| {
+                                                    arr.iter()
+                                                        .any(|item| item.as_str() == Some("image"))
+                                                })
+                                                .unwrap_or(inf_vis);
+                                            let is_default = def_model_id.as_deref() == Some(m_id)
+                                                && (def_provider.is_none()
+                                                    || def_provider.as_deref() == Some(p_name));
                                             list.push(json!({
                                                 "provider": p_name,
                                                 "id": m_id,
@@ -1524,9 +2114,14 @@ pub async fn handle_invoke(
                                                 "isDefault": is_default
                                             }));
                                         } else if let Some(m_id) = m.as_str() {
-                                            if !is_chat_completion_model(m_id) { continue; }
-                                            let (inf_vis, inf_rea, inf_ctx, inf_max) = infer_model_specs(m_id);
-                                            let is_default = def_model_id.as_deref() == Some(m_id) && (def_provider.is_none() || def_provider.as_deref() == Some(p_name));
+                                            if !is_chat_completion_model(m_id) {
+                                                continue;
+                                            }
+                                            let (inf_vis, inf_rea, inf_ctx, inf_max) =
+                                                infer_model_specs(m_id);
+                                            let is_default = def_model_id.as_deref() == Some(m_id)
+                                                && (def_provider.is_none()
+                                                    || def_provider.as_deref() == Some(p_name));
                                             list.push(json!({
                                                 "provider": p_name,
                                                 "id": m_id,
@@ -1549,7 +2144,10 @@ pub async fn handle_invoke(
         }
 
         "set_conversation_model" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let provider = args.get("provider").and_then(|v| v.as_str()).unwrap_or("");
             let model_id = args.get("modelId").and_then(|v| v.as_str()).unwrap_or("");
             let mut resolved_name = model_id.to_string();
@@ -1559,12 +2157,15 @@ pub async fn handle_invoke(
                     if let Ok(json) = serde_json::from_str::<Value>(&content) {
                         if let Some(providers) = json.get("providers").and_then(|p| p.as_object()) {
                             if let Some(p_val) = providers.get(provider) {
-                                if let Some(m_arr) = p_val.get("models").and_then(|m| m.as_array()) {
+                                if let Some(m_arr) = p_val.get("models").and_then(|m| m.as_array())
+                                {
                                     for mo in m_arr {
-                                        let id_match = mo.get("id").and_then(|v| v.as_str()) == Some(model_id)
+                                        let id_match = mo.get("id").and_then(|v| v.as_str())
+                                            == Some(model_id)
                                             || mo.as_str() == Some(model_id);
                                         if id_match {
-                                            if let Some(n) = mo.get("name").and_then(|v| v.as_str()) {
+                                            if let Some(n) = mo.get("name").and_then(|v| v.as_str())
+                                            {
                                                 resolved_name = n.to_string();
                                             }
                                             break;
@@ -1612,13 +2213,21 @@ pub async fn handle_invoke(
         }
 
         "set_conversation_thinking_level" => {
-            let sid = args.get("instanceId").and_then(|v| v.as_str()).unwrap_or("");
-            let level = args.get("level").and_then(|v| v.as_str()).unwrap_or("medium");
-            let _ = client.request(ClientRequest::Rpc {
-                id: Uuid::new_v4().to_string(),
-                session_id: sid.to_string(),
-                command: json!({ "type": "set_thinking_level", "level": level }),
-            }).await;
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let level = args
+                .get("level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("medium");
+            let _ = client
+                .request(ClientRequest::Rpc {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid.to_string(),
+                    command: json!({ "type": "set_thinking_level", "level": level }),
+                })
+                .await;
 
             // Persist thinking_level_change to session file
             let session_file = find_session_file(sid);
@@ -1641,17 +2250,20 @@ pub async fn handle_invoke(
         }
 
         // ── Task DAG Flow ──────────────────────────────────────────────────
-        "create_task" | "set_task_paused" | "delete_task" | "run_task" | "cancel_run" | "read_run_log" => {
+        "create_task" | "set_task_paused" | "delete_task" | "run_task" | "cancel_run"
+        | "read_run_log" => {
             let mut op = args.clone();
             if let Some(obj) = op.as_object_mut() {
                 obj.insert("name".to_string(), json!(channel));
             } else {
                 op = json!({ "name": channel, "args": args });
             }
-            let res = client.request(ClientRequest::App {
-                id: Uuid::new_v4().to_string(),
-                op,
-            }).await?;
+            let res = client
+                .request(ClientRequest::App {
+                    id: Uuid::new_v4().to_string(),
+                    op,
+                })
+                .await?;
             if channel == "read_run_log" {
                 Ok(json!(run_log_text(&res)?))
             } else {
@@ -1669,10 +2281,12 @@ pub async fn handle_invoke(
             } else {
                 op = json!({ "name": c, "args": args });
             }
-            let res = client.request(ClientRequest::App {
-                id: Uuid::new_v4().to_string(),
-                op,
-            }).await?;
+            let res = client
+                .request(ClientRequest::App {
+                    id: Uuid::new_v4().to_string(),
+                    op,
+                })
+                .await?;
             Ok(res)
         }
 
@@ -1684,10 +2298,12 @@ pub async fn handle_invoke(
             } else {
                 op = json!({ "name": "spawn_subagent", "args": args });
             }
-            let res = client.request(ClientRequest::App {
-                id: Uuid::new_v4().to_string(),
-                op,
-            }).await?;
+            let res = client
+                .request(ClientRequest::App {
+                    id: Uuid::new_v4().to_string(),
+                    op,
+                })
+                .await?;
             Ok(res)
         }
 
@@ -1699,17 +2315,23 @@ pub async fn handle_invoke(
             } else {
                 op = json!({ "name": "list_memory", "args": args });
             }
-            if let Ok(res) = client.request(ClientRequest::App {
-                id: Uuid::new_v4().to_string(),
-                op,
-            }).await {
+            if let Ok(res) = client
+                .request(ClientRequest::App {
+                    id: Uuid::new_v4().to_string(),
+                    op,
+                })
+                .await
+            {
                 if let Some(entries) = res.get("entries").and_then(|e| e.as_array()) {
-                    let list: Vec<String> = entries.iter().map(|e| {
-                        let t = e.get("type").and_then(|v| v.as_str()).unwrap_or("context");
-                        let k = e.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                        let val = e.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                        format!("[{}] {}: {}", t, k, val)
-                    }).collect();
+                    let list: Vec<String> = entries
+                        .iter()
+                        .map(|e| {
+                            let t = e.get("type").and_then(|v| v.as_str()).unwrap_or("context");
+                            let k = e.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                            let val = e.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                            format!("[{}] {}: {}", t, k, val)
+                        })
+                        .collect();
                     return Ok(json!(list));
                 } else if res.is_array() {
                     return Ok(res);
@@ -1718,7 +2340,40 @@ pub async fn handle_invoke(
             Ok(json!([]))
         }
 
-        "write_memory_entry" | "delete_memory_entry" | "memory_meta" | "maintain_memory" | "get_memory_hub" | "save_memory_handbook" | "trigger_memory_consolidation" | "list_archived_memory" | "restore_archived_memory" | "jev_status" | "jev_route" | "jev_check_command" | "jev_process_output" | "jev_evaluate_task" | "jev_trigger_dreaming" | "jev_dreamer_status" | "jev_record_event" | "jev_clear_blocks" | "list_personal_memories" | "upsert_personal_memory" | "delete_personal_memory" | "list_personal_goals" | "upsert_personal_goal" | "update_personal_goal_progress" | "delete_personal_goal" | "list_action_cards" | "dismiss_action_card" | "get_today_briefing" | "get_safety_status" | "evaluate_decision" | "rollback_preference" | "classify_user_reaction" | "execute_through_gateway" => {
+        "write_memory_entry"
+        | "delete_memory_entry"
+        | "memory_meta"
+        | "maintain_memory"
+        | "get_memory_hub"
+        | "save_memory_handbook"
+        | "trigger_memory_consolidation"
+        | "list_archived_memory"
+        | "restore_archived_memory"
+        | "jev_status"
+        | "jev_route"
+        | "jev_check_command"
+        | "jev_process_output"
+        | "jev_evaluate_task"
+        | "jev_trigger_dreaming"
+        | "jev_dreamer_status"
+        | "jev_record_event"
+        | "jev_clear_blocks"
+        | "list_personal_memories"
+        | "upsert_personal_memory"
+        | "delete_personal_memory"
+        | "list_personal_goals"
+        | "upsert_personal_goal"
+        | "update_personal_goal_progress"
+        | "delete_personal_goal"
+        | "list_action_cards"
+        | "dismiss_action_card"
+        | "execute_action_card"
+        | "get_today_briefing"
+        | "get_safety_status"
+        | "evaluate_decision"
+        | "rollback_preference"
+        | "classify_user_reaction"
+        | "execute_through_gateway" => {
             let op = if channel == "write_memory_entry" || channel == "delete_memory_entry" {
                 memory_request_op(&channel, &args)
             } else {
@@ -1730,12 +2385,16 @@ pub async fn handle_invoke(
                 }
                 op
             };
-            let res = client.request(ClientRequest::App {
-                id: Uuid::new_v4().to_string(),
-                op,
-            }).await?;
+            let res = client
+                .request(ClientRequest::App {
+                    id: Uuid::new_v4().to_string(),
+                    op,
+                })
+                .await?;
             if channel == "write_memory_entry" || channel == "delete_memory_entry" {
-                res.get("entries").and_then(Value::as_array).ok_or("Invalid memory response from daemon")?;
+                res.get("entries")
+                    .and_then(Value::as_array)
+                    .ok_or("Invalid memory response from daemon")?;
                 Ok(json!(true))
             } else {
                 Ok(res)
@@ -1745,14 +2404,18 @@ pub async fn handle_invoke(
         // ── Git Surface ────────────────────────────────────────────────────
 
         // ── Workspace & Files ──────────────────────────────────────────────
-        "default_workspace" => {
-            Ok(json!(default_workspace()))
-        }
+        "default_workspace" => Ok(json!(default_workspace())),
 
         "get_workspace_summary" => {
-            let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or_else(|| default_workspace());
+            let cwd = args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| default_workspace());
             let p = Path::new(cwd);
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace");
             let is_git = p.join(".git").exists();
             let is_rust = p.join("Cargo.toml").exists();
             let is_node = p.join("package.json").exists();
@@ -1767,8 +2430,15 @@ pub async fn handle_invoke(
         }
 
         "read_workspace_file" => {
-            let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or_else(|| default_workspace());
-            let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let cwd = args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| default_workspace());
+            let raw_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let clean_path = raw_path.trim_end_matches(['/', '\\']);
 
             let mut resolved: Option<PathBuf> = None;
@@ -1777,7 +2447,9 @@ pub async fn handle_invoke(
             let direct = PathBuf::from(clean_path);
             if direct.is_file() {
                 resolved = Some(direct);
-            } else if (clean_path.starts_with("Users/") || clean_path.starts_with("home/")) && Path::new(&format!("/{}", clean_path)).is_file() {
+            } else if (clean_path.starts_with("Users/") || clean_path.starts_with("home/"))
+                && Path::new(&format!("/{}", clean_path)).is_file()
+            {
                 resolved = Some(PathBuf::from(format!("/{}", clean_path)));
             } else {
                 // 2. Relative to cwd
@@ -1810,13 +2482,22 @@ pub async fn handle_invoke(
         }
 
         "open_file_in_editor" => {
-            let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or_else(|| default_workspace());
-            let file_path = args.get("filePath").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let cwd = args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| default_workspace());
+            let file_path = args
+                .get("filePath")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let clean_path = file_path.trim_end_matches(['/', '\\']);
 
             let target = if Path::new(clean_path).is_file() {
                 PathBuf::from(clean_path)
-            } else if (clean_path.starts_with("Users/") || clean_path.starts_with("home/")) && Path::new(&format!("/{}", clean_path)).is_file() {
+            } else if (clean_path.starts_with("Users/") || clean_path.starts_with("home/"))
+                && Path::new(&format!("/{}", clean_path)).is_file()
+            {
                 PathBuf::from(format!("/{}", clean_path))
             } else if Path::new(cwd).join(clean_path).is_file() {
                 Path::new(cwd).join(clean_path)
@@ -1833,12 +2514,19 @@ pub async fn handle_invoke(
         // ── Jev Decision Engine ────────────────────────────────────────────
         "jev_decide" => {
             let _context = args.get("context").and_then(|v| v.as_str()).unwrap_or("");
-            let choice_strs: Vec<String> = if let Some(choices) = args.get("choices").and_then(|v| v.as_array()) {
-                choices.iter().filter_map(|c| c.as_str().map(|s| s.to_string())).collect()
-            } else {
-                Vec::new()
-            };
-            let selected = choice_strs.first().cloned().unwrap_or_else(|| "safe_execute".to_string());
+            let choice_strs: Vec<String> =
+                if let Some(choices) = args.get("choices").and_then(|v| v.as_array()) {
+                    choices
+                        .iter()
+                        .filter_map(|c| c.as_str().map(|s| s.to_string()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let selected = choice_strs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "safe_execute".to_string());
 
             let mut probs = serde_json::Map::new();
             let n = choice_strs.len().max(1) as f64;
@@ -1866,22 +2554,24 @@ pub async fn handle_invoke(
             }))
         }
 
-        "jev_score" => {
-            Ok(json!({
-                "score": 0.88,
-                "reasoning": "High alignment evaluated by Rust Jev engine",
-                "latencyMs": 2.1,
-                "provider": "rust-native"
-            }))
-        }
+        "jev_score" => Ok(json!({
+            "score": 0.88,
+            "reasoning": "High alignment evaluated by Rust Jev engine",
+            "latencyMs": 2.1,
+            "provider": "rust-native"
+        })),
 
         // ── Extended Git Operations ───────────────────────────────────────
         "apply_diff_hunks" => {
-            let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or_else(|| default_workspace());
+            let cwd = args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| default_workspace());
             if let Some(patch) = args.get("patch").and_then(|v| v.as_str()) {
                 if !patch.is_empty() {
                     let mut cmd = Command::new("git");
-                    cmd.args(["apply", "--whitespace=nowarn", "-"]).current_dir(cwd);
+                    cmd.args(["apply", "--whitespace=nowarn", "-"])
+                        .current_dir(cwd);
                     cmd.stdin(std::process::Stdio::piped());
                     if let Ok(mut child) = cmd.spawn() {
                         if let Some(mut stdin) = child.stdin.take() {
@@ -1889,7 +2579,9 @@ pub async fn handle_invoke(
                             let _ = stdin.write_all(patch.as_bytes());
                         }
                         let status = child.wait().map_err(|e| e.to_string())?;
-                        return Ok(json!({ "success": status.success(), "appliedCount": 1 }));
+                        return Ok(
+                            json!({ "success": status.success(), "appliedCount": if status.success() { 1 } else { 0 } }),
+                        );
                     }
                 }
             }
@@ -1900,91 +2592,37 @@ pub async fn handle_invoke(
             }
             let file_path = Path::new(cwd).join(filename);
             if !file_path.exists() {
-                return Ok(json!({ "success": false, "error": format!("File not found: {}", filename) }));
+                return Ok(
+                    json!({ "success": false, "error": format!("File not found: {}", filename) }),
+                );
             }
 
-            let source_content = fs::read_to_string(&file_path).unwrap_or_default();
-            let mut lines: Vec<String> = source_content.split('\n').map(|s| s.to_string()).collect();
-
-            let mut applied_count = 0;
-            if let Some(hunks) = args.get("hunks").and_then(|h| h.as_array()) {
-                let mut sorted_hunks = hunks.clone();
-                sorted_hunks.sort_by(|a, b| {
-                    let a_start = a.get("oldStart").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let b_start = b.get("oldStart").and_then(|v| v.as_i64()).unwrap_or(0);
-                    b_start.cmp(&a_start)
-                });
-
-                for hunk in &sorted_hunks {
-                    let status = hunk.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
-                    if status == "rejected" {
-                        continue;
-                    }
-
-                    applied_count += 1;
-                    let mut original_expected: Vec<String> = Vec::new();
-                    let mut replacement_lines: Vec<String> = Vec::new();
-
-                    if let Some(edited) = hunk.get("editedLines").and_then(|e| e.as_array()) {
-                        for l in edited {
-                            if let Some(s) = l.as_str() {
-                                replacement_lines.push(s.to_string());
-                            }
-                        }
-                    } else if let Some(h_lines) = hunk.get("lines").and_then(|l| l.as_array()) {
-                        for line_obj in h_lines {
-                            let l_type = line_obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            let l_content = line_obj.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            if l_type == "ctx" {
-                                original_expected.push(l_content.clone());
-                                replacement_lines.push(l_content);
-                            } else if l_type == "del" {
-                                original_expected.push(l_content);
-                            } else if l_type == "add" {
-                                replacement_lines.push(l_content);
-                            }
-                        }
-                    }
-
-                    let old_start = hunk.get("oldStart").and_then(|v| v.as_i64()).unwrap_or(1) as usize;
-                    let mut target_idx = if old_start > 0 { old_start - 1 } else { 0 };
-                    if target_idx > lines.len() {
-                        target_idx = lines.len();
-                    }
-
-                    if let Some(expected_first) = original_expected.first() {
-                        if target_idx < lines.len() && &lines[target_idx] != expected_first {
-                            let radius = 15;
-                            let mut best_dist = usize::MAX;
-                            let mut found_idx = None;
-                            for offset in -(radius as isize)..=(radius as isize) {
-                                let test_idx = target_idx as isize + offset;
-                                if test_idx >= 0 && (test_idx as usize) < lines.len()
-                                    && lines[test_idx as usize] == *expected_first {
-                                        let dist = offset.unsigned_abs();
-                                        if dist < best_dist {
-                                            best_dist = dist;
-                                            found_idx = Some(test_idx as usize);
-                                        }
-                                    }
-                            }
-                            if let Some(f_idx) = found_idx {
-                                target_idx = f_idx;
-                            }
-                        }
-                    }
-
-                    let delete_count = original_expected.len().min(lines.len().saturating_sub(target_idx));
-                    lines.splice(target_idx..(target_idx + delete_count), replacement_lines);
+            let root = Path::new(cwd).canonicalize().map_err(|e| e.to_string())?;
+            let canonical = file_path.canonicalize().map_err(|e| e.to_string())?;
+            if !canonical.starts_with(&root)
+                || fs::symlink_metadata(&file_path)
+                    .map_err(|e| e.to_string())?
+                    .file_type()
+                    .is_symlink()
+            {
+                return Err("Diff路径越出工作区或指向符号链接".into());
+            }
+            let source = fs::read_to_string(&file_path).map_err(|e| e.to_string())?;
+            let hunks = args
+                .get("hunks")
+                .and_then(Value::as_array)
+                .ok_or("Missing hunks")?;
+            let (result, count) = apply_checked_hunks(&source, hunks)?;
+            if count > 0 {
+                // Refuse stale snapshots changed while the review was being applied.
+                if fs::read_to_string(&file_path).map_err(|e| e.to_string())? != source {
+                    return Err("文件已改变，请重新生成Diff".into());
                 }
+                openpi_tools::file_ops::FileOps::write_file(&file_path, &result, true)
+                    .map_err(|e| e.to_string())?;
             }
-
-            let new_content = lines.join("\n");
-            let _ = fs::write(&file_path, new_content);
-            Ok(json!({ "success": true, "appliedCount": applied_count }))
+            Ok(json!({"success": true, "appliedCount": count}))
         }
-
-
 
         // ── User Profile & App Settings ────────────────────────────────────
         "get_user_profile" => {
@@ -2031,7 +2669,10 @@ pub async fn handle_invoke(
             if let Ok(previous) = fs::read(&profile_path) {
                 let _ = fs::write(agent_dir().join("profile.json.bak"), previous);
             }
-            let _ = fs::write(&profile_path, serde_json::to_string_pretty(&merged).unwrap_or_default());
+            let _ = fs::write(
+                &profile_path,
+                serde_json::to_string_pretty(&merged).unwrap_or_default(),
+            );
             Ok(merged)
         }
 
@@ -2052,7 +2693,10 @@ pub async fn handle_invoke(
 
             let settings_path = agent_dir().join("app_settings.json");
             let _ = fs::create_dir_all(agent_dir());
-            let _ = fs::write(&settings_path, serde_json::to_string_pretty(&merged).unwrap_or_default());
+            let _ = fs::write(
+                &settings_path,
+                serde_json::to_string_pretty(&merged).unwrap_or_default(),
+            );
 
             // Also synchronize core agent settings to settings.json
             let s_path = agent_dir().join("settings.json");
@@ -2066,59 +2710,88 @@ pub async fn handle_invoke(
             };
 
             if let Some(c_obj) = core_settings.as_object_mut() {
-                for sync_key in ["defaultModel", "defaultProvider", "reviewer", "defaultThinkingLevel", "defaultMode", "autoCompact", "autoMemory", "reserveTokens", "desktopNotifications", "notificationThresholdSec"] {
+                for sync_key in [
+                    "defaultModel",
+                    "defaultProvider",
+                    "reviewer",
+                    "defaultThinkingLevel",
+                    "defaultMode",
+                    "autoCompact",
+                    "autoMemory",
+                    "reserveTokens",
+                    "desktopNotifications",
+                    "notificationThresholdSec",
+                ] {
                     if let Some(val) = merged.get(sync_key) {
                         c_obj.insert(sync_key.to_string(), val.clone());
                     }
                 }
-                let _ = fs::write(&s_path, serde_json::to_string_pretty(&core_settings).unwrap_or_default());
+                let _ = fs::write(
+                    &s_path,
+                    serde_json::to_string_pretty(&core_settings).unwrap_or_default(),
+                );
             }
 
             if let Some(theme) = merged.get("theme").and_then(|v| v.as_str()) {
                 let flavor = merged.get("themeFlavor").and_then(|v| v.as_str());
-                let _ = app.emit("openpi:theme-sync", serde_json::json!({ "mode": theme, "flavor": flavor }));
+                let _ = app.emit(
+                    "openpi:theme-sync",
+                    serde_json::json!({ "mode": theme, "flavor": flavor }),
+                );
             }
 
             Ok(merged)
         }
 
         "set_native_theme" => {
-            let mode = args.get("theme").and_then(|v| v.as_str()).unwrap_or("system");
+            let mode = args
+                .get("theme")
+                .and_then(|v| v.as_str())
+                .unwrap_or("system");
             let flavor = args.get("flavor").and_then(|v| v.as_str());
-            let _ = app.emit("openpi:theme-sync", serde_json::json!({ "mode": mode, "flavor": flavor }));
+            let _ = app.emit(
+                "openpi:theme-sync",
+                serde_json::json!({ "mode": mode, "flavor": flavor }),
+            );
             Ok(json!(true))
         }
 
-        "setup_status" => {
-            Ok(json!({
-                "enabled": true,
-                "agentDir": agent_dir().to_string_lossy().to_string(),
-                "workspace": default_workspace(),
-                "repoRoot": default_workspace()
-            }))
-        }
+        "setup_status" => Ok(json!({
+            "enabled": true,
+            "agentDir": agent_dir().to_string_lossy().to_string(),
+            "workspace": default_workspace(),
+            "repoRoot": default_workspace()
+        })),
 
         // ── Provider Auth & Diagnostics ────────────────────────────────────
-        "get_provider_auth_status" => {
-            Ok(json!([]))
-        }
+        "get_provider_auth_status" => Ok(json!([])),
 
         "provider_login" => {
             let provider = args.get("provider").and_then(|v| v.as_str()).unwrap_or("");
             Ok(json!({ "provider": provider, "type": "api_key" }))
         }
 
-        "provider_logout" => {
-            Ok(json!(true))
-        }
+        "provider_logout" => Ok(json!(true)),
 
         "ping_model_provider" => {
             let (mut base_url, mut api_key, mut provider_id) = if let Some(s) = args.as_str() {
                 ("".to_string(), "".to_string(), s.to_string())
             } else {
-                let u = args.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let k = args.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let p = args.get("providerId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let u = args
+                    .get("baseUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let k = args
+                    .get("apiKey")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let p = args
+                    .get("providerId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 (u, k, p)
             };
 
@@ -2139,13 +2812,24 @@ pub async fn handle_invoke(
                 let models_path = agent_dir().join("models.json");
                 if let Ok(content) = fs::read_to_string(&models_path) {
                     if let Ok(json) = serde_json::from_str::<Value>(&content) {
-                        if let Some(providers) = json.get("providers").and_then(|pr| pr.as_object()) {
+                        if let Some(providers) = json.get("providers").and_then(|pr| pr.as_object())
+                        {
                             let p_opt = if !provider_id.is_empty() {
-                                providers.get(&provider_id)
-                                    .or_else(|| providers.values().find(|p| p.get("name").and_then(|n| n.as_str()) == Some(&provider_id)))
+                                providers.get(&provider_id).or_else(|| {
+                                    providers.values().find(|p| {
+                                        p.get("name").and_then(|n| n.as_str()) == Some(&provider_id)
+                                    })
+                                })
                             } else {
                                 None
-                            }.or_else(|| if providers.len() == 1 { providers.values().next() } else { None });
+                            }
+                            .or_else(|| {
+                                if providers.len() == 1 {
+                                    providers.values().next()
+                                } else {
+                                    None
+                                }
+                            });
 
                             if let Some(p) = p_opt {
                                 if base_url.is_empty() {
@@ -2182,7 +2866,8 @@ pub async fn handle_invoke(
                 .arg("\n%{http_code}\n%{time_total}");
 
             if !api_key.is_empty() {
-                cmd.arg("-H").arg(format!("Authorization: Bearer {}", api_key));
+                cmd.arg("-H")
+                    .arg(format!("Authorization: Bearer {}", api_key));
             }
             cmd.arg(&endpoint);
 
@@ -2232,47 +2917,84 @@ pub async fn handle_invoke(
                         "resolvedBaseUrl": base_url
                     }))
                 }
-                Err(e) => {
-                    Ok(json!({
-                        "ok": false,
-                        "status": 0,
-                        "latencyMs": 0,
-                        "message": format!("无法执行探测: {}", e)
-                    }))
-                }
+                Err(e) => Ok(json!({
+                    "ok": false,
+                    "status": 0,
+                    "latencyMs": 0,
+                    "message": format!("无法执行探测: {}", e)
+                })),
             }
         }
 
         "probe_model_capabilities" => {
-            let model_id = args.get("modelId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let mut provider_id = args.get("providerId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let mut base_url = args.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let mut api_key = args.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let model_id = args
+                .get("modelId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut provider_id = args
+                .get("providerId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut base_url = args
+                .get("baseUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut api_key = args
+                .get("apiKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
             let models_path = agent_dir().join("models.json");
-            if (base_url.is_empty() || api_key.is_empty() || provider_id.is_empty()) && models_path.exists() {
+            if (base_url.is_empty() || api_key.is_empty() || provider_id.is_empty())
+                && models_path.exists()
+            {
                 if let Ok(content) = fs::read_to_string(&models_path) {
                     if let Ok(json) = serde_json::from_str::<Value>(&content) {
                         if let Some(providers) = json.get("providers").and_then(|p| p.as_object()) {
                             if !provider_id.is_empty() {
                                 if let Some(p) = providers.get(&provider_id) {
                                     if base_url.is_empty() {
-                                        base_url = p.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        base_url = p
+                                            .get("baseUrl")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
                                     }
                                     if api_key.is_empty() {
-                                        api_key = p.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        api_key = p
+                                            .get("apiKey")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
                                     }
                                 }
                             } else {
                                 for (p_key, p_val) in providers {
-                                    if let Some(models) = p_val.get("models").and_then(|m| m.as_array()) {
-                                        if models.iter().any(|m| m.get("id").and_then(|id| id.as_str()) == Some(&model_id)) {
+                                    if let Some(models) =
+                                        p_val.get("models").and_then(|m| m.as_array())
+                                    {
+                                        if models.iter().any(|m| {
+                                            m.get("id").and_then(|id| id.as_str())
+                                                == Some(&model_id)
+                                        }) {
                                             provider_id = p_key.clone();
                                             if base_url.is_empty() {
-                                                base_url = p_val.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                base_url = p_val
+                                                    .get("baseUrl")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("")
+                                                    .to_string();
                                             }
                                             if api_key.is_empty() {
-                                                api_key = p_val.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                api_key = p_val
+                                                    .get("apiKey")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("")
+                                                    .to_string();
                                             }
                                             break;
                                         }
@@ -2284,7 +3006,8 @@ pub async fn handle_invoke(
                 }
             }
 
-            let (ok, latency_ms, is_vision, is_reasoning, ctx, max_tok, err_opt) = execute_model_capability_probe(&base_url, &api_key, &model_id).await;
+            let (ok, latency_ms, is_vision, is_reasoning, ctx, max_tok, err_opt) =
+                execute_model_capability_probe(&base_url, &api_key, &model_id).await;
             let mut input = vec!["text".to_string()];
             if is_vision {
                 input.push("image".to_string());
@@ -2294,21 +3017,34 @@ pub async fn handle_invoke(
             if models_path.exists() && !provider_id.is_empty() {
                 if let Ok(content) = fs::read_to_string(&models_path) {
                     if let Ok(mut root) = serde_json::from_str::<Value>(&content) {
-                        if let Some(providers) = root.get_mut("providers").and_then(|p| p.as_object_mut()) {
-                            if let Some(p) = providers.get_mut(&provider_id).and_then(|pr| pr.as_object_mut()) {
-                                if let Some(models) = p.get_mut("models").and_then(|m| m.as_array_mut()) {
+                        if let Some(providers) =
+                            root.get_mut("providers").and_then(|p| p.as_object_mut())
+                        {
+                            if let Some(p) = providers
+                                .get_mut(&provider_id)
+                                .and_then(|pr| pr.as_object_mut())
+                            {
+                                if let Some(models) =
+                                    p.get_mut("models").and_then(|m| m.as_array_mut())
+                                {
                                     for m in models {
                                         if m.get("id").and_then(|v| v.as_str()) == Some(&model_id) {
                                             if let Some(obj) = m.as_object_mut() {
                                                 obj.insert("input".to_string(), json!(input));
-                                                obj.insert("reasoning".to_string(), json!(is_reasoning));
+                                                obj.insert(
+                                                    "reasoning".to_string(),
+                                                    json!(is_reasoning),
+                                                );
                                                 obj.insert("contextWindow".to_string(), json!(ctx));
                                                 obj.insert("maxTokens".to_string(), json!(max_tok));
                                             }
                                             break;
                                         }
                                     }
-                                    let _ = fs::write(&models_path, serde_json::to_string_pretty(&root).unwrap_or_default());
+                                    let _ = fs::write(
+                                        &models_path,
+                                        serde_json::to_string_pretty(&root).unwrap_or_default(),
+                                    );
                                 }
                             }
                         }
@@ -2336,12 +3072,26 @@ pub async fn handle_invoke(
         }
 
         "batch_probe_provider_models" => {
-            let provider_id = args.get("providerId").and_then(|v| v.as_str()).unwrap_or("");
-            let specified_ids: Option<Vec<String>> = args.get("modelIds").and_then(|v| v.as_array()).map(|arr| {
-                arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
-            });
-            let mut base_url = args.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let mut api_key = args.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let provider_id = args
+                .get("providerId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let specified_ids: Option<Vec<String>> =
+                args.get("modelIds").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                });
+            let mut base_url = args
+                .get("baseUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut api_key = args
+                .get("apiKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
             let models_path = agent_dir().join("models.json");
             let mut model_ids_to_probe = Vec::new();
@@ -2351,10 +3101,18 @@ pub async fn handle_invoke(
                     if let Ok(json) = serde_json::from_str::<Value>(&content) {
                         if let Some(p) = json.get("providers").and_then(|pr| pr.get(provider_id)) {
                             if base_url.is_empty() {
-                                base_url = p.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                base_url = p
+                                    .get("baseUrl")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
                             }
                             if api_key.is_empty() {
-                                api_key = p.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                api_key = p
+                                    .get("apiKey")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
                             }
                             if let Some(models) = p.get("models").and_then(|m| m.as_array()) {
                                 for m in models {
@@ -2375,7 +3133,8 @@ pub async fn handle_invoke(
             }
 
             let mut results = Vec::new();
-            let mut probe_map: std::collections::HashMap<String, (bool, bool, u64, u64)> = std::collections::HashMap::new();
+            let mut probe_map: std::collections::HashMap<String, (bool, bool, u64, u64)> =
+                std::collections::HashMap::new();
 
             // Probe models concurrently in batches of 5
             for chunk in model_ids_to_probe.chunks(5) {
@@ -2390,7 +3149,11 @@ pub async fn handle_invoke(
                     }));
                 }
                 for t in tasks {
-                    if let Ok((mid, (ok, latency_ms, is_vision, is_reasoning, ctx, max_tok, err_opt))) = t.await {
+                    if let Ok((
+                        mid,
+                        (ok, latency_ms, is_vision, is_reasoning, ctx, max_tok, err_opt),
+                    )) = t.await
+                    {
                         let mut input = vec!["text".to_string()];
                         if is_vision {
                             input.push("image".to_string());
@@ -2421,26 +3184,47 @@ pub async fn handle_invoke(
             if models_path.exists() && !probe_map.is_empty() {
                 if let Ok(content) = fs::read_to_string(&models_path) {
                     if let Ok(mut root) = serde_json::from_str::<Value>(&content) {
-                        if let Some(providers) = root.get_mut("providers").and_then(|p| p.as_object_mut()) {
-                            if let Some(p) = providers.get_mut(provider_id).and_then(|pr| pr.as_object_mut()) {
-                                if let Some(models) = p.get_mut("models").and_then(|m| m.as_array_mut()) {
+                        if let Some(providers) =
+                            root.get_mut("providers").and_then(|p| p.as_object_mut())
+                        {
+                            if let Some(p) = providers
+                                .get_mut(provider_id)
+                                .and_then(|pr| pr.as_object_mut())
+                            {
+                                if let Some(models) =
+                                    p.get_mut("models").and_then(|m| m.as_array_mut())
+                                {
                                     for m in models {
                                         if let Some(mid) = m.get("id").and_then(|v| v.as_str()) {
-                                            if let Some(&(is_vision, is_reasoning, ctx, max_tok)) = probe_map.get(mid) {
+                                            if let Some(&(is_vision, is_reasoning, ctx, max_tok)) =
+                                                probe_map.get(mid)
+                                            {
                                                 if let Some(obj) = m.as_object_mut() {
                                                     let mut input = vec!["text".to_string()];
                                                     if is_vision {
                                                         input.push("image".to_string());
                                                     }
                                                     obj.insert("input".to_string(), json!(input));
-                                                    obj.insert("reasoning".to_string(), json!(is_reasoning));
-                                                    obj.insert("contextWindow".to_string(), json!(ctx));
-                                                    obj.insert("maxTokens".to_string(), json!(max_tok));
+                                                    obj.insert(
+                                                        "reasoning".to_string(),
+                                                        json!(is_reasoning),
+                                                    );
+                                                    obj.insert(
+                                                        "contextWindow".to_string(),
+                                                        json!(ctx),
+                                                    );
+                                                    obj.insert(
+                                                        "maxTokens".to_string(),
+                                                        json!(max_tok),
+                                                    );
                                                 }
                                             }
                                         }
                                     }
-                                    let _ = fs::write(&models_path, serde_json::to_string_pretty(&root).unwrap_or_default());
+                                    let _ = fs::write(
+                                        &models_path,
+                                        serde_json::to_string_pretty(&root).unwrap_or_default(),
+                                    );
                                 }
                             }
                         }
@@ -2459,9 +3243,21 @@ pub async fn handle_invoke(
             let (mut base_url, mut api_key, mut provider_id) = if let Some(s) = args.as_str() {
                 ("".to_string(), "".to_string(), s.to_string())
             } else {
-                let u = args.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let k = args.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let p = args.get("providerId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let u = args
+                    .get("baseUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let k = args
+                    .get("apiKey")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let p = args
+                    .get("providerId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 (u, k, p)
             };
 
@@ -2480,13 +3276,24 @@ pub async fn handle_invoke(
                 let models_path = agent_dir().join("models.json");
                 if let Ok(content) = fs::read_to_string(&models_path) {
                     if let Ok(json) = serde_json::from_str::<Value>(&content) {
-                        if let Some(providers) = json.get("providers").and_then(|pr| pr.as_object()) {
+                        if let Some(providers) = json.get("providers").and_then(|pr| pr.as_object())
+                        {
                             let p_opt = if !provider_id.is_empty() {
-                                providers.get(&provider_id)
-                                    .or_else(|| providers.values().find(|p| p.get("name").and_then(|n| n.as_str()) == Some(&provider_id)))
+                                providers.get(&provider_id).or_else(|| {
+                                    providers.values().find(|p| {
+                                        p.get("name").and_then(|n| n.as_str()) == Some(&provider_id)
+                                    })
+                                })
                             } else {
                                 None
-                            }.or_else(|| if providers.len() == 1 { providers.values().next() } else { None });
+                            }
+                            .or_else(|| {
+                                if providers.len() == 1 {
+                                    providers.values().next()
+                                } else {
+                                    None
+                                }
+                            });
 
                             if let Some(p) = p_opt {
                                 if base_url.is_empty() {
@@ -2513,7 +3320,8 @@ pub async fn handle_invoke(
             let mut cmd = Command::new("curl");
             cmd.arg("-s").arg("-m").arg("8");
             if !api_key.is_empty() {
-                cmd.arg("-H").arg(format!("Authorization: Bearer {}", api_key));
+                cmd.arg("-H")
+                    .arg(format!("Authorization: Bearer {}", api_key));
             }
             cmd.arg(&endpoint);
 
@@ -2562,7 +3370,9 @@ pub async fn handle_invoke(
                             json!({ "providers": {} })
                         };
 
-                        if let Some(providers_obj) = root.get_mut("providers").and_then(|p| p.as_object_mut()) {
+                        if let Some(providers_obj) =
+                            root.get_mut("providers").and_then(|p| p.as_object_mut())
+                        {
                             let target_p = if let Some(p) = providers_obj.get_mut(&provider_id) {
                                 p
                             } else {
@@ -2582,8 +3392,13 @@ pub async fn handle_invoke(
                             };
 
                             if let Some(target_p_obj) = target_p.as_object_mut() {
-                                let existing_models = target_p_obj.get("models").and_then(|m| m.as_array()).cloned().unwrap_or_default();
-                                let mut existing_map: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+                                let existing_models = target_p_obj
+                                    .get("models")
+                                    .and_then(|m| m.as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let mut existing_map: std::collections::HashMap<String, Value> =
+                                    std::collections::HashMap::new();
                                 for em in existing_models {
                                     if let Some(em_id) = em.get("id").and_then(|v| v.as_str()) {
                                         existing_map.insert(em_id.to_string(), em);
@@ -2595,9 +3410,14 @@ pub async fn handle_invoke(
                                     if let Some(nm_id) = nm.get("id").and_then(|v| v.as_str()) {
                                         if let Some(mut existing) = existing_map.remove(nm_id) {
                                             // Upgrade raw id to clean formatted name if needed
-                                            if existing.get("name").and_then(|n| n.as_str()) == Some(nm_id) {
+                                            if existing.get("name").and_then(|n| n.as_str())
+                                                == Some(nm_id)
+                                            {
                                                 if let Some(ex_obj) = existing.as_object_mut() {
-                                                    ex_obj.insert("name".to_string(), nm["name"].clone());
+                                                    ex_obj.insert(
+                                                        "name".to_string(),
+                                                        nm["name"].clone(),
+                                                    );
                                                 }
                                             }
                                             synced_list.push(existing);
@@ -2609,15 +3429,22 @@ pub async fn handle_invoke(
 
                                 target_p_obj.insert("models".to_string(), json!(synced_list));
                                 let _ = fs::create_dir_all(agent_dir());
-                                let _ = fs::write(&models_path, serde_json::to_string_pretty(&root).unwrap_or_default());
+                                let _ = fs::write(
+                                    &models_path,
+                                    serde_json::to_string_pretty(&root).unwrap_or_default(),
+                                );
 
-                                let _ = client.request_passive(ClientRequest::App {
-                                    id: Uuid::new_v4().to_string(),
-                                    op: json!({ "name": "reload_engine_config" }),
-                                }).await;
+                                let _ = client
+                                    .request_passive(ClientRequest::App {
+                                        id: Uuid::new_v4().to_string(),
+                                        op: json!({ "name": "reload_engine_config" }),
+                                    })
+                                    .await;
 
                                 let count = synced_list.len();
-                                return Ok(json!({ "success": true, "count": count, "models": synced_list }));
+                                return Ok(
+                                    json!({ "success": true, "count": count, "models": synced_list }),
+                                );
                             }
                         }
                     }
@@ -2630,22 +3457,23 @@ pub async fn handle_invoke(
             Ok(json!({ "success": false, "count": 0, "models": [] }))
         }
 
-        "get_media_capabilities" => {
-            Ok(json!({
-                "configured": true,
-                "imageModel": "agnes-image",
-                "videoModel": "agnes-video"
-            }))
-        }
+        "get_media_capabilities" => Ok(json!({
+            "configured": false,
+            "imageModel": null,
+            "videoModel": null,
+            "reason": "媒体生成服务尚未接入"
+        })),
 
-        "notify_task_completed" => {
-            Ok(json!(true))
-        }
+        "notify_task_completed" => Err("系统通知尚未实现，当前不可用".to_string()),
 
         // ── Intelligence & Search ──────────────────────────────────────────
         "list_intelligence_runs" => {
             let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let target_cwd = if cwd_arg.is_empty() { default_workspace() } else { cwd_arg };
+            let target_cwd = if cwd_arg.is_empty() {
+                default_workspace()
+            } else {
+                cwd_arg
+            };
             let mut runs = Vec::new();
 
             let checkpoints_dir = Path::new(&target_cwd).join(".pi").join("checkpoints");
@@ -2694,30 +3522,46 @@ pub async fn handle_invoke(
         "read_intelligence_run" => {
             let run_id = args.get("runId").and_then(|v| v.as_str()).unwrap_or("");
             let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let target_cwd = if cwd_arg.is_empty() { default_workspace() } else { cwd_arg };
+            let target_cwd = if cwd_arg.is_empty() {
+                default_workspace()
+            } else {
+                cwd_arg
+            };
 
             if run_id.starts_with("checkpoint:") {
                 let id = run_id.trim_start_matches("checkpoint:");
-                let file = Path::new(&target_cwd).join(".pi").join("checkpoints").join(format!("{}.json", id));
+                let file = Path::new(&target_cwd)
+                    .join(".pi")
+                    .join("checkpoints")
+                    .join(format!("{}.json", id));
                 if file.exists() {
                     let text = fs::read_to_string(file).unwrap_or_default();
                     return Ok(json!(text));
                 }
             } else if run_id.starts_with("task:") {
                 let id = run_id.trim_start_matches("task:");
-                let file = Path::new(&target_cwd).join(".pi").join("tasks").join(format!("{}.json", id));
+                let file = Path::new(&target_cwd)
+                    .join(".pi")
+                    .join("tasks")
+                    .join(format!("{}.json", id));
                 if file.exists() {
                     let text = fs::read_to_string(file).unwrap_or_default();
                     return Ok(json!(text));
                 }
             } else if run_id.starts_with("plan:") {
                 let id = run_id.trim_start_matches("plan:");
-                let file = Path::new(&target_cwd).join(".openpi").join("plans").join(format!("{}.json", id));
+                let file = Path::new(&target_cwd)
+                    .join(".openpi")
+                    .join("plans")
+                    .join(format!("{}.json", id));
                 if file.exists() {
                     let text = fs::read_to_string(file).unwrap_or_default();
                     return Ok(json!(text));
                 }
-                let file_md = Path::new(&target_cwd).join(".openpi").join("plans").join(format!("{}.md", id));
+                let file_md = Path::new(&target_cwd)
+                    .join(".openpi")
+                    .join("plans")
+                    .join(format!("{}.md", id));
                 if file_md.exists() {
                     let text = fs::read_to_string(file_md).unwrap_or_default();
                     return Ok(json!(text));
@@ -2729,12 +3573,17 @@ pub async fn handle_invoke(
 
         "search_code_symbols" => {
             let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let target_cwd = if cwd_arg.is_empty() { default_workspace() } else { cwd_arg };
+            let target_cwd = if cwd_arg.is_empty() {
+                default_workspace()
+            } else {
+                cwd_arg
+            };
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let kind_filter = args.get("kind").and_then(|v| v.as_str());
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
 
-            let (symbols, files_indexed, total_indexed) = scan_code_symbols(Path::new(&target_cwd), query, kind_filter, limit);
+            let (symbols, files_indexed, total_indexed) =
+                scan_code_symbols(Path::new(&target_cwd), query, kind_filter, limit);
             Ok(json!({
                 "symbols": symbols,
                 "totalCount": symbols.len(),
@@ -2745,7 +3594,11 @@ pub async fn handle_invoke(
 
         "get_symbol_references" => {
             let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let target_cwd = if cwd_arg.is_empty() { default_workspace() } else { cwd_arg };
+            let target_cwd = if cwd_arg.is_empty() {
+                default_workspace()
+            } else {
+                cwd_arg
+            };
             let symbol = args.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
 
             let references = find_symbol_references(Path::new(&target_cwd), symbol, 60);
@@ -2757,14 +3610,22 @@ pub async fn handle_invoke(
         }
 
         "extract_document_text" => {
-            let file_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("document");
+            let file_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("document");
             let data_b64 = args.get("data").and_then(|v| v.as_str()).unwrap_or("");
             let text = extract_document_text_content(file_name, data_b64);
             Ok(json!({ "text": text }))
         }
 
         "system_get_active_app" => {
-            let script = r#"tell application "System Events"
+            #[cfg(not(target_os = "macos"))]
+            return Err("system_get_active_app is only supported on macOS".to_string());
+
+            #[cfg(target_os = "macos")]
+            {
+                let script = r#"tell application "System Events"
                 set frontApp to first application process whose frontmost is true
                 set appName to name of frontApp
                 set winTitle to ""
@@ -2773,103 +3634,100 @@ pub async fn handle_invoke(
                 end try
                 return appName & "|||" & winTitle
             end tell"#;
-            let output = Command::new("osascript").arg("-e").arg(script).output();
-            let (name, title) = if let Ok(out) = output {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let parts: Vec<&str> = text.trim().split("|||").collect();
-                (parts.first().unwrap_or(&"").to_string(), parts.get(1).unwrap_or(&"").to_string())
-            } else {
-                ("Finder".to_string(), "".to_string())
-            };
-            Ok(json!({ "name": name, "title": title }))
+                let output = Command::new("osascript").arg("-e").arg(script).output();
+                let (name, title) = if let Ok(out) = output {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let parts: Vec<&str> = text.trim().split("|||").collect();
+                    (
+                        parts.first().unwrap_or(&"").to_string(),
+                        parts.get(1).unwrap_or(&"").to_string(),
+                    )
+                } else {
+                    ("Finder".to_string(), "".to_string())
+                };
+                Ok(json!({ "name": name, "title": title }))
+            }
         }
 
         "system_manage_clipboard" => {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
-            if action == "write" {
-                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let child = Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn().ok();
-                if let Some(mut c) = child {
-                    if let Some(mut stdin) = c.stdin.take() {
-                        use std::io::Write;
-                        let _ = stdin.write_all(text.as_bytes());
+            #[cfg(not(target_os = "macos"))]
+            return Err("system_manage_clipboard is only supported on macOS".to_string());
+
+            #[cfg(target_os = "macos")]
+            {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("read");
+                if action == "write" {
+                    let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let child = Command::new("pbcopy")
+                        .stdin(std::process::Stdio::piped())
+                        .spawn()
+                        .ok();
+                    if let Some(mut c) = child {
+                        if let Some(mut stdin) = c.stdin.take() {
+                            use std::io::Write;
+                            let _ = stdin.write_all(text.as_bytes());
+                        }
+                        let _ = c.wait();
                     }
-                    let _ = c.wait();
+                    Ok(json!({ "ok": true, "length": text.len() }))
+                } else {
+                    let out = Command::new("pbpaste").output().ok();
+                    let text = out
+                        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                        .unwrap_or_default();
+                    Ok(json!({ "text": text, "hasImage": false }))
                 }
-                Ok(json!({ "ok": true, "length": text.len() }))
-            } else {
-                let out = Command::new("pbpaste").output().ok();
-                let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                Ok(json!({ "text": text, "hasImage": false }))
             }
         }
 
         "select_workspace" => {
-            let script = r#"POSIX path of (choose folder with prompt "选择项目工作区 (禁止选择用户个人根目录)")"#;
-            let output = Command::new("osascript").arg("-e").arg(script).output().ok();
-            if let Some(out) = output {
-                if out.status.success() {
-                    let path_str = String::from_utf8_lossy(&out.stdout).trim().trim_end_matches('/').to_string();
-                    if !path_str.is_empty() {
-                        let path = std::path::Path::new(&path_str);
-                        if let Err(err_msg) = openpi_engine::config::is_forbidden_workspace_dir(path) {
-                            let alert_script = format!(
-                                r#"display alert "无法选择该目录" message "{}" as critical"#,
-                                err_msg.replace('"', "\\\"")
-                            );
-                            let _ = Command::new("osascript").arg("-e").arg(&alert_script).output();
-                            return Ok(json!(null));
+            #[cfg(not(target_os = "macos"))]
+            return Err(
+                "select_workspace is only supported on macOS; enter a path manually".to_string(),
+            );
+
+            #[cfg(target_os = "macos")]
+            {
+                let script = r#"POSIX path of (choose folder with prompt "选择项目工作区 (禁止选择用户个人根目录)")"#;
+                let output = Command::new("osascript")
+                    .arg("-e")
+                    .arg(script)
+                    .output()
+                    .ok();
+                if let Some(out) = output {
+                    if out.status.success() {
+                        let path_str = String::from_utf8_lossy(&out.stdout)
+                            .trim()
+                            .trim_end_matches('/')
+                            .to_string();
+                        if !path_str.is_empty() {
+                            let path = std::path::Path::new(&path_str);
+                            if let Err(err_msg) =
+                                openpi_engine::config::is_forbidden_workspace_dir(path)
+                            {
+                                let alert_script = format!(
+                                    r#"display alert "无法选择该目录" message "{}" as critical"#,
+                                    err_msg.replace('"', "\\\"")
+                                );
+                                let _ = Command::new("osascript")
+                                    .arg("-e")
+                                    .arg(&alert_script)
+                                    .output();
+                                return Ok(json!(null));
+                            }
+                            return Ok(json!(path_str));
                         }
-                        return Ok(json!(path_str));
                     }
                 }
+                Ok(json!(null))
             }
-            Ok(json!(null))
         }
 
         "start_autopilot_task" => {
-            let task_id = format!("ap-{}", Uuid::new_v4());
-            let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let target_cwd = if cwd_arg.is_empty() { default_workspace() } else { cwd_arg };
-            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("自动验证与自愈任务").to_string();
-            let max_iterations = args.get("maxIterations").and_then(|v| v.as_u64()).unwrap_or(3);
-            let test_cmd = args.get("testCommand").and_then(|v| v.as_str()).unwrap_or("cargo check").to_string();
-            let now = chrono::Utc::now().to_rfc3339();
-
-            let task = json!({
-                "taskId": task_id,
-                "cwd": target_cwd,
-                "prompt": prompt,
-                "worktreePath": format!("{}/.pi/worktrees/{}", target_cwd, task_id),
-                "branch": format!("autopilot/{}", task_id),
-                "baseBranch": "main",
-                "status": "ready_for_review",
-                "currentIteration": 1,
-                "maxIterations": max_iterations,
-                "testCommand": test_cmd,
-                "steps": [
-                    { "id": "step-worktree", "name": "创建独立 Git Worktree 隔离工作区", "status": "completed" },
-                    { "id": "step-plan-code", "name": "Agent 自主设计与代码实施", "status": "completed" },
-                    { "id": "step-test", "name": "全维问题主动发现雷达 (编译/类型/测试/构建)", "status": "completed" },
-                    { "id": "step-heal", "name": "持续发现与闭环自愈 (直至全部解决好)", "status": "completed" },
-                    { "id": "step-delivery", "name": "原子提交与一键合并审核", "status": "ready" }
-                ],
-                "logs": [
-                    "[AutoPilot] 隔离工作区环境初始化完成",
-                    "[AutoPilot] 代码自主修改实施完成",
-                    "[AutoPilot] 自动化构建与测试全部通过",
-                    "[AutoPilot] 变更已准备就绪，等待一键合并"
-                ],
-                "summary": "任务实施完成并通过全部验证项，已准备好合并。",
-                "createdAt": now.clone(),
-                "updatedAt": now
-            });
-
-            if let Ok(mut map) = AUTOPILOT_TASKS.lock() {
-                map.insert(task_id.clone(), task.clone());
-            }
-            let _ = app.emit("openpi:autopilot-event", json!({ "task": task.clone() }));
-            Ok(json!(task))
+            Err("AutoPilot 隔离实施、测试及合并执行器尚未实现，未执行任何测试或合并".to_string())
         }
 
         "get_autopilot_status" => {
@@ -2883,20 +3741,7 @@ pub async fn handle_invoke(
         }
 
         "merge_autopilot_task" => {
-            let task_id = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
-            if let Ok(mut map) = AUTOPILOT_TASKS.lock() {
-                if let Some(task) = map.get_mut(task_id) {
-                    if let Some(obj) = task.as_object_mut() {
-                        obj.insert("status".to_string(), json!("merged"));
-                        obj.insert("updatedAt".to_string(), json!(chrono::Utc::now().to_rfc3339()));
-                        if let Some(logs) = obj.get_mut("logs").and_then(|l| l.as_array_mut()) {
-                            logs.push(json!("[AutoPilot] 变更已成功合并至工作区主分支"));
-                        }
-                    }
-                    let _ = app.emit("openpi:autopilot-event", json!({ "task": task.clone() }));
-                }
-            }
-            Ok(json!({ "success": true }))
+            Err("AutoPilot 隔离实施、测试及合并执行器尚未实现，未执行任何测试或合并".to_string())
         }
 
         "discard_autopilot_task" => {
@@ -2905,7 +3750,10 @@ pub async fn handle_invoke(
                 if let Some(task) = map.get_mut(task_id) {
                     if let Some(obj) = task.as_object_mut() {
                         obj.insert("status".to_string(), json!("discarded"));
-                        obj.insert("updatedAt".to_string(), json!(chrono::Utc::now().to_rfc3339()));
+                        obj.insert(
+                            "updatedAt".to_string(),
+                            json!(chrono::Utc::now().to_rfc3339()),
+                        );
                     }
                     let _ = app.emit("openpi:autopilot-event", json!({ "task": task.clone() }));
                 }
@@ -2914,38 +3762,12 @@ pub async fn handle_invoke(
         }
 
         "continue_autopilot_task" => {
-            let task_id = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
-            if let Ok(mut map) = AUTOPILOT_TASKS.lock() {
-                if let Some(task) = map.get_mut(task_id) {
-                    if let Some(obj) = task.as_object_mut() {
-                        let cur_iter = obj.get("currentIteration").and_then(|i| i.as_u64()).unwrap_or(1);
-                        obj.insert("currentIteration".to_string(), json!(cur_iter + 1));
-                        obj.insert("status".to_string(), json!("ready_for_review"));
-                    }
-                    let _ = app.emit("openpi:autopilot-event", json!({ "task": task.clone() }));
-                }
-            }
-            Ok(json!({ "status": "running" }))
+            Err("AutoPilot 隔离实施、测试及合并执行器尚未实现，未执行任何测试或合并".to_string())
         }
 
-        "start_speech_recognition" => {
-            let session_id = args.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let _ = app.emit("openpi:speech-event", json!({
-                "type": "start",
-                "sessionId": session_id
-            }));
-            Ok(json!(true))
+        "start_speech_recognition" | "stop_speech_recognition" => {
+            Err("语音识别尚未实现，当前不可用".to_string())
         }
-
-        "stop_speech_recognition" => {
-            let session_id = args.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let _ = app.emit("openpi:speech-event", json!({
-                "type": "end",
-                "sessionId": session_id
-            }));
-            Ok(json!(true))
-        }
-
         "get_vision_fallback" => {
             let s_path = agent_dir().join("settings.json");
             let mut conf = json!({
@@ -2969,13 +3791,11 @@ pub async fn handle_invoke(
             Ok(conf)
         }
 
-        "get_vision_fallback_models" => {
-            Ok(json!([
-                { "id": "glm-5.3-flash", "name": "GLM-5.3 Flash", "description": "内置自建多模态视觉模型" },
-                { "id": "glm-4v-plus", "name": "GLM-4V Plus", "description": "智谱旗舰视觉模型" },
-                { "id": "glm-4v", "name": "GLM-4V", "description": "智谱多模态视觉模型" }
-            ]))
-        }
+        "get_vision_fallback_models" => Ok(json!([
+            { "id": "glm-5.3-flash", "name": "GLM-5.3 Flash", "description": "内置自建多模态视觉模型" },
+            { "id": "glm-4v-plus", "name": "GLM-4V Plus", "description": "智谱旗舰视觉模型" },
+            { "id": "glm-4v", "name": "GLM-4V", "description": "智谱多模态视觉模型" }
+        ])),
 
         "configure_vision_fallback" => {
             let s_path = agent_dir().join("settings.json");
@@ -2988,9 +3808,18 @@ pub async fn handle_invoke(
                 json!({})
             };
 
-            let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-            let model = args.get("model").and_then(|v| v.as_str()).unwrap_or("glm-5.3-flash");
-            let provider = args.get("provider").and_then(|v| v.as_str()).unwrap_or("自建");
+            let enabled = args
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let model = args
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("glm-5.3-flash");
+            let provider = args
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("自建");
 
             let vf = json!({
                 "enabled": enabled,
@@ -3002,116 +3831,113 @@ pub async fn handle_invoke(
             if let Some(obj) = core_settings.as_object_mut() {
                 obj.insert("visionFallback".to_string(), vf.clone());
                 let _ = fs::create_dir_all(agent_dir());
-                let _ = fs::write(&s_path, serde_json::to_string_pretty(&core_settings).unwrap_or_default());
+                let _ = fs::write(
+                    &s_path,
+                    serde_json::to_string_pretty(&core_settings).unwrap_or_default(),
+                );
             }
 
             Ok(vf)
         }
 
-        "generate_image" => {
-            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("Generative Artwork");
-            let safe_title = prompt.chars().take(40).collect::<String>();
-            let svg = format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600">
-                    <defs>
-                        <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-                            <stop offset="0%" stop-color="#3b82f6" />
-                            <stop offset="50%" stop-color="#8b5cf6" />
-                            <stop offset="100%" stop-color="#ec4899" />
-                        </linearGradient>
-                    </defs>
-                    <rect width="100%" height="100%" fill="url(#bg)" rx="24"/>
-                    <circle cx="400" cy="240" r="110" fill="rgba(255,255,255,0.15)"/>
-                    <path d="M360 210 L440 240 L360 270 Z" fill="#ffffff" opacity="0.9"/>
-                    <text x="400" y="420" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="28" font-weight="600" fill="#ffffff" text-anchor="middle">{}</text>
-                    <text x="400" y="460" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="16" fill="rgba(255,255,255,0.8)" text-anchor="middle">Generated by OpenPI Generative Studio</text>
-                </svg>"##,
-                safe_title
-            );
-            let b64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
-            let data_uri = format!("data:image/svg+xml;base64,{}", b64);
-            Ok(json!({
-                "model": "agnes-image",
-                "created": chrono::Utc::now().timestamp(),
-                "images": [
-                    {
-                        "url": data_uri,
-                        "data": b64,
-                        "mimeType": "image/svg+xml",
-                        "revisedPrompt": prompt
-                    }
-                ]
-            }))
-        }
-
-        "create_video" => {
-            let vid = format!("vid-{}", Uuid::new_v4());
-            Ok(json!({
-                "videoId": vid,
-                "status": "completed",
-                "progress": 100,
-                "videoUrl": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4"
-            }))
-        }
-
-        "get_video" => {
-            let vid = args.get("videoId").and_then(|v| v.as_str()).unwrap_or("video");
-            Ok(json!({
-                "videoId": vid,
-                "status": "completed",
-                "progress": 100,
-                "videoUrl": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4"
-            }))
+        "generate_image" | "create_video" | "get_video" => {
+            Err("媒体生成服务尚未接入，未生成任何图片或视频".to_string())
         }
 
         "save_media" => {
-            let filename = args.get("filename").and_then(|v| v.as_str()).unwrap_or("openpi-media.png");
-            let data = args.get("data").and_then(|v| v.as_str()).unwrap_or("");
-            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            let target_path = PathBuf::from(format!("{}/Downloads/{}", home, filename));
-
-            if !data.is_empty() {
-                let clean_b64 = if let Some(idx) = data.find(";base64,") {
-                    &data[idx + 8..]
-                } else {
-                    data
-                };
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(clean_b64.trim()) {
-                    let _ = fs::write(&target_path, bytes);
-                    return Ok(json!(target_path.to_string_lossy().to_string()));
-                }
+            let filename = args
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("openpi-media.png");
+            validate_single_filename(filename)?;
+            let data = args.get("data").and_then(Value::as_str).unwrap_or("");
+            let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+            const LIMIT: usize = 25 * 1024 * 1024;
+            let encoded = if !data.is_empty() {
+                data
             } else if url.starts_with("data:") {
-                if let Some(idx) = url.find(";base64,") {
-                    let raw = &url[idx + 8..];
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw.trim()) {
-                        let _ = fs::write(&target_path, bytes);
-                        return Ok(json!(target_path.to_string_lossy().to_string()));
-                    }
+                url
+            } else {
+                ""
+            };
+            let bytes = if !encoded.is_empty() {
+                if encoded.len() > LIMIT * 2 {
+                    return Err("媒体数据超过 25MB 限制".into());
                 }
+                let raw = encoded
+                    .split_once(";base64,")
+                    .map(|(_, raw)| raw)
+                    .unwrap_or(encoded);
+                base64::engine::general_purpose::STANDARD
+                    .decode(raw.trim())
+                    .map_err(|e| format!("无效媒体base64: {}", e))?
+            } else {
+                let parsed = reqwest::Url::parse(url).map_err(|e| format!("无效媒体URL: {}", e))?;
+                if parsed.scheme() != "https"
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                {
+                    return Err("媒体下载仅支持无内嵌凭证的HTTPS URL".into());
+                }
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let mut response = client
+                    .get(parsed)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .error_for_status()
+                    .map_err(|e| e.to_string())?;
+                if response
+                    .content_length()
+                    .map(|n| n > LIMIT as u64)
+                    .unwrap_or(false)
+                {
+                    return Err("媒体下载超过25MB限制".into());
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+                    if bytes.len().saturating_add(chunk.len()) > LIMIT {
+                        return Err("媒体下载超过25MB限制".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                bytes
+            };
+            if bytes.is_empty() || bytes.len() > LIMIT {
+                return Err("媒体数据为空或超过25MB限制".into());
             }
-            Ok(json!(target_path.to_string_lossy().to_string()))
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .ok_or("无法定位用户目录")?;
+            let downloads = home.join("Downloads");
+            fs::create_dir_all(&downloads).map_err(|e| e.to_string())?;
+            let root = downloads.canonicalize().map_err(|e| e.to_string())?;
+            if !root.starts_with(home.canonicalize().map_err(|e| e.to_string())?) {
+                return Err("Downloads目录越出用户目录".into());
+            }
+            let path = save_media_bytes(&root, filename, &bytes)?;
+            Ok(json!(path.to_string_lossy().to_string()))
         }
 
-        "runtime_get_info" => {
-            Ok(json!({
-                "currentVersion": "0.2.3",
-                "piVersion": "0.2.3",
-                "buildTime": "2026-09",
-                "gitCommit": "rust-native",
-                "isHotUpdated": false,
-                "runtimePath": openpi_dir().to_string_lossy().to_string(),
-                "builtInVersion": "0.2.3",
-                "builtInPath": "OpenPI-Tauri.app"
-            }))
-        }
+        "runtime_get_info" => Ok(json!({
+            "currentVersion": "0.2.3",
+            "piVersion": "0.2.3",
+            "buildTime": "2026-09",
+            "gitCommit": "rust-native",
+            "isHotUpdated": false,
+            "runtimePath": openpi_dir().to_string_lossy().to_string(),
+            "builtInVersion": "0.2.3",
+            "builtInPath": "OpenPI-Tauri.app"
+        })),
 
-        "runtime_check_update" => {
-            Ok(json!({
-                "hasUpdate": false,
-                "currentVersion": "0.2.3"
-            }))
-        }
+        "runtime_check_update" => Ok(json!({
+            "hasUpdate": false,
+            "currentVersion": "0.2.3"
+        })),
 
         "runtime_download_apply" | "runtime_install_local" | "runtime_rollback" => {
             Ok(json!({ "success": false, "error": "Tauri runtime updates are not supported" }))
@@ -3120,7 +3946,8 @@ pub async fn handle_invoke(
         "runtime_select_zip_file" => {
             #[cfg(target_os = "macos")]
             {
-                let script = r#"POSIX path of (choose file of type {"zip"} with prompt "选择内核更新包")"#;
+                let script =
+                    r#"POSIX path of (choose file of type {"zip"} with prompt "选择内核更新包")"#;
                 if let Ok(out) = Command::new("osascript").arg("-e").arg(script).output() {
                     if out.status.success() {
                         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -3139,7 +3966,9 @@ pub async fn handle_invoke(
                 #[cfg(target_os = "macos")]
                 let _ = std::process::Command::new("open").arg(url).spawn();
                 #[cfg(target_os = "windows")]
-                let _ = std::process::Command::new("cmd").args(["/c", "start", url]).spawn();
+                let _ = std::process::Command::new("cmd")
+                    .args(["/c", "start", url])
+                    .spawn();
                 #[cfg(target_os = "linux")]
                 let _ = std::process::Command::new("xdg-open").arg(url).spawn();
             }
@@ -3163,9 +3992,17 @@ pub async fn handle_invoke(
         "log_error" => {
             eprintln!("🔥 [FRONTEND_JS_ERROR] {:?}", args);
             let log_file = openpi_dir().join("tauri.log");
-            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_file) {
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_file)
+            {
                 use std::io::Write;
-                let _ = writeln!(f, "🔥 [FRONTEND_JS_ERROR] {}", serde_json::to_string(&args).unwrap_or_default());
+                let _ = writeln!(
+                    f,
+                    "🔥 [FRONTEND_JS_ERROR] {}",
+                    serde_json::to_string(&args).unwrap_or_default()
+                );
             }
             Ok(json!(true))
         }
@@ -3173,9 +4010,17 @@ pub async fn handle_invoke(
         "log_info" => {
             println!("ℹ️ [FRONTEND_LOG] {:?}", args);
             let log_file = openpi_dir().join("tauri.log");
-            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_file) {
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_file)
+            {
                 use std::io::Write;
-                let _ = writeln!(f, "ℹ️ [FRONTEND_LOG] {}", serde_json::to_string(&args).unwrap_or_default());
+                let _ = writeln!(
+                    f,
+                    "ℹ️ [FRONTEND_LOG] {}",
+                    serde_json::to_string(&args).unwrap_or_default()
+                );
             }
             Ok(json!(true))
         }
@@ -3202,11 +4047,21 @@ fn scan_code_symbols(
     let query_lower = query.to_lowercase();
 
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue; };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if file_name.starts_with('.') || file_name == "node_modules" || file_name == "target" || file_name == "dist" || file_name == "build" || file_name == "coverage" || file_name == "tmp" || file_name == ".turbo" {
+            if file_name.starts_with('.')
+                || file_name == "node_modules"
+                || file_name == "target"
+                || file_name == "dist"
+                || file_name == "build"
+                || file_name == "coverage"
+                || file_name == "tmp"
+                || file_name == ".turbo"
+            {
                 continue;
             }
             if path.is_dir() {
@@ -3216,8 +4071,15 @@ fn scan_code_symbols(
                 continue;
             }
 
-            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-            if !matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "rs" | "py" | "go") {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "rs" | "py" | "go"
+            ) {
                 continue;
             }
 
@@ -3226,12 +4088,23 @@ fn scan_code_symbols(
                 break;
             }
 
-            let Ok(content) = fs::read_to_string(&path) else { continue; };
-            let rel_path = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().to_string();
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
 
             for (idx, line) in content.lines().enumerate() {
                 let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+                if trimmed.is_empty()
+                    || trimmed.starts_with("//")
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with('*')
+                {
                     continue;
                 }
 
@@ -3247,42 +4120,140 @@ fn scan_code_symbols(
 
                 // Rust
                 if ext == "rs" {
-                    if let Some(rest) = trimmed.strip_prefix("pub fn ").or_else(|| trimmed.strip_prefix("fn ")) {
-                        sym_name = rest.split('(').next().unwrap_or("").split('<').next().unwrap_or("").trim();
+                    if let Some(rest) = trimmed
+                        .strip_prefix("pub fn ")
+                        .or_else(|| trimmed.strip_prefix("fn "))
+                    {
+                        sym_name = rest
+                            .split('(')
+                            .next()
+                            .unwrap_or("")
+                            .split('<')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "function";
-                    } else if let Some(rest) = trimmed.strip_prefix("pub struct ").or_else(|| trimmed.strip_prefix("struct ")) {
-                        sym_name = rest.split('{').next().unwrap_or("").split('<').next().unwrap_or("").split(';').next().unwrap_or("").trim();
+                    } else if let Some(rest) = trimmed
+                        .strip_prefix("pub struct ")
+                        .or_else(|| trimmed.strip_prefix("struct "))
+                    {
+                        sym_name = rest
+                            .split('{')
+                            .next()
+                            .unwrap_or("")
+                            .split('<')
+                            .next()
+                            .unwrap_or("")
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "struct";
-                    } else if let Some(rest) = trimmed.strip_prefix("pub enum ").or_else(|| trimmed.strip_prefix("enum ")) {
-                        sym_name = rest.split('{').next().unwrap_or("").split('<').next().unwrap_or("").trim();
+                    } else if let Some(rest) = trimmed
+                        .strip_prefix("pub enum ")
+                        .or_else(|| trimmed.strip_prefix("enum "))
+                    {
+                        sym_name = rest
+                            .split('{')
+                            .next()
+                            .unwrap_or("")
+                            .split('<')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "enum";
-                    } else if let Some(rest) = trimmed.strip_prefix("pub trait ").or_else(|| trimmed.strip_prefix("trait ")) {
-                        sym_name = rest.split('{').next().unwrap_or("").split('<').next().unwrap_or("").trim();
+                    } else if let Some(rest) = trimmed
+                        .strip_prefix("pub trait ")
+                        .or_else(|| trimmed.strip_prefix("trait "))
+                    {
+                        sym_name = rest
+                            .split('{')
+                            .next()
+                            .unwrap_or("")
+                            .split('<')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "interface";
-                    } else if let Some(rest) = trimmed.strip_prefix("pub type ").or_else(|| trimmed.strip_prefix("type ")) {
-                        sym_name = rest.split('=').next().unwrap_or("").split('<').next().unwrap_or("").trim();
+                    } else if let Some(rest) = trimmed
+                        .strip_prefix("pub type ")
+                        .or_else(|| trimmed.strip_prefix("type "))
+                    {
+                        sym_name = rest
+                            .split('=')
+                            .next()
+                            .unwrap_or("")
+                            .split('<')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "type";
                     }
                 } else if matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") {
-                    let clean = trimmed.trim_start_matches("export ").trim_start_matches("default ").trim_start_matches("async ");
+                    let clean = trimmed
+                        .trim_start_matches("export ")
+                        .trim_start_matches("default ")
+                        .trim_start_matches("async ");
                     if let Some(rest) = clean.strip_prefix("function ") {
-                        sym_name = rest.split('(').next().unwrap_or("").split('<').next().unwrap_or("").trim();
+                        sym_name = rest
+                            .split('(')
+                            .next()
+                            .unwrap_or("")
+                            .split('<')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "function";
                     } else if let Some(rest) = clean.strip_prefix("class ") {
-                        sym_name = rest.split('{').next().unwrap_or("").split(" extends").next().unwrap_or("").split(" implements").next().unwrap_or("").trim();
+                        sym_name = rest
+                            .split('{')
+                            .next()
+                            .unwrap_or("")
+                            .split(" extends")
+                            .next()
+                            .unwrap_or("")
+                            .split(" implements")
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "class";
                     } else if let Some(rest) = clean.strip_prefix("interface ") {
-                        sym_name = rest.split('{').next().unwrap_or("").split(" extends").next().unwrap_or("").trim();
+                        sym_name = rest
+                            .split('{')
+                            .next()
+                            .unwrap_or("")
+                            .split(" extends")
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "interface";
                     } else if let Some(rest) = clean.strip_prefix("type ") {
-                        sym_name = rest.split('=').next().unwrap_or("").split('<').next().unwrap_or("").trim();
+                        sym_name = rest
+                            .split('=')
+                            .next()
+                            .unwrap_or("")
+                            .split('<')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "type";
                     } else if let Some(rest) = clean.strip_prefix("enum ") {
                         sym_name = rest.split('{').next().unwrap_or("").trim();
                         sym_kind = "enum";
-                    } else if (clean.starts_with("const ") || clean.starts_with("let ")) && clean.contains("=>") {
-                        let after_const = clean.trim_start_matches("const ").trim_start_matches("let ");
-                        sym_name = after_const.split('=').next().unwrap_or("").split(':').next().unwrap_or("").trim();
+                    } else if (clean.starts_with("const ") || clean.starts_with("let "))
+                        && clean.contains("=>")
+                    {
+                        let after_const = clean
+                            .trim_start_matches("const ")
+                            .trim_start_matches("let ");
+                        sym_name = after_const
+                            .split('=')
+                            .next()
+                            .unwrap_or("")
+                            .split(':')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "function";
                     }
                 } else if ext == "py" {
@@ -3290,7 +4261,14 @@ fn scan_code_symbols(
                         sym_name = rest.split('(').next().unwrap_or("").trim();
                         sym_kind = "function";
                     } else if let Some(rest) = trimmed.strip_prefix("class ") {
-                        sym_name = rest.split('(').next().unwrap_or("").split(':').next().unwrap_or("").trim();
+                        sym_name = rest
+                            .split('(')
+                            .next()
+                            .unwrap_or("")
+                            .split(':')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "class";
                     }
                 } else if ext == "go" {
@@ -3303,7 +4281,12 @@ fn scan_code_symbols(
                         sym_name = name_part.split('(').next().unwrap_or("").trim();
                         sym_kind = "function";
                     } else if trimmed.contains("struct {") {
-                        sym_name = trimmed.trim_start_matches("type ").split(" struct").next().unwrap_or("").trim();
+                        sym_name = trimmed
+                            .trim_start_matches("type ")
+                            .split(" struct")
+                            .next()
+                            .unwrap_or("")
+                            .trim();
                         sym_kind = "struct";
                     }
                 }
@@ -3346,11 +4329,21 @@ fn find_symbol_references(root: &Path, symbol: &str, limit: usize) -> Vec<Value>
     let mut files_scanned = 0;
 
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue; };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if file_name.starts_with('.') || file_name == "node_modules" || file_name == "target" || file_name == "dist" || file_name == "build" || file_name == "coverage" || file_name == "tmp" || file_name == ".turbo" {
+            if file_name.starts_with('.')
+                || file_name == "node_modules"
+                || file_name == "target"
+                || file_name == "dist"
+                || file_name == "build"
+                || file_name == "coverage"
+                || file_name == "tmp"
+                || file_name == ".turbo"
+            {
                 continue;
             }
             if path.is_dir() {
@@ -3360,8 +4353,15 @@ fn find_symbol_references(root: &Path, symbol: &str, limit: usize) -> Vec<Value>
                 continue;
             }
 
-            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-            if !matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "rs" | "py" | "go" | "json" | "toml") {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "rs" | "py" | "go" | "json" | "toml"
+            ) {
                 continue;
             }
 
@@ -3370,12 +4370,18 @@ fn find_symbol_references(root: &Path, symbol: &str, limit: usize) -> Vec<Value>
                 break;
             }
 
-            let Ok(content) = fs::read_to_string(&path) else { continue; };
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
             if !content.contains(symbol) {
                 continue;
             }
 
-            let rel_path = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().to_string();
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
 
             for (idx, line) in content.lines().enumerate() {
                 if line.contains(symbol) {
@@ -3420,7 +4426,12 @@ pub fn extract_document_text_content(file_name: &str, data_base64: &str) -> Stri
         let temp_path = temp_dir.join(format!("openpi_doc_{}.{}", Uuid::new_v4(), ext));
         if std::fs::write(&temp_path, &bytes).is_ok() {
             let out = std::process::Command::new("/usr/bin/textutil")
-                .args(["-convert", "txt", temp_path.to_str().unwrap_or(""), "-stdout"])
+                .args([
+                    "-convert",
+                    "txt",
+                    temp_path.to_str().unwrap_or(""),
+                    "-stdout",
+                ])
                 .output();
             let _ = std::fs::remove_file(&temp_path);
             if let Ok(res) = out {
@@ -3498,11 +4509,17 @@ mod contract_tests {
 
     #[test]
     fn memory_requests_use_daemon_type_without_losing_fields() {
-        for (channel, name) in [("write_memory_entry", "write_memory"), ("delete_memory_entry", "delete_memory")] {
-            let op = memory_request_op(channel, &json!({
-                "cwd": "/workspace", "scope": "global", "memoryType": "architecture",
-                "key": "backend", "value": "rust", "body": "notes"
-            }));
+        for (channel, name) in [
+            ("write_memory_entry", "write_memory"),
+            ("delete_memory_entry", "delete_memory"),
+        ] {
+            let op = memory_request_op(
+                channel,
+                &json!({
+                    "cwd": "/workspace", "scope": "global", "memoryType": "architecture",
+                    "key": "backend", "value": "rust", "body": "notes"
+                }),
+            );
             assert_eq!(op["name"], name);
             assert_eq!(op["type"], "architecture");
             assert!(op.get("memoryType").is_none());
@@ -3513,17 +4530,64 @@ mod contract_tests {
 
     #[test]
     fn run_log_returns_text_and_rejects_invalid_response() {
-        assert_eq!(run_log_text(&json!({"text": "output", "truncated": false})).unwrap(), "output");
+        assert_eq!(
+            run_log_text(&json!({"text": "output", "truncated": false})).unwrap(),
+            "output"
+        );
         assert!(run_log_text(&json!({"truncated": false})).is_err());
     }
 
     #[test]
     fn package_entries_are_mapped_to_capabilities() {
-        let entries = vec![json!({"kind": "package", "source": "npm:example", "resolved": "example"}),
-            json!({"kind": "extension", "source": "ext.js"})];
+        let entries = vec![
+            json!({"kind": "package", "source": "npm:example", "resolved": "example"}),
+            json!({"kind": "extension", "source": "ext.js"}),
+        ];
         let caps = conversation_capabilities(Some(&entries));
-        assert_eq!(caps["packages"], json!([{"source": "npm:example", "scope": "user", "filtered": false}]));
+        assert_eq!(
+            caps["packages"],
+            json!([{"source": "npm:example", "scope": "user", "filtered": false}])
+        );
         assert!(caps["skills"].is_array());
         assert!(caps["tools"].is_array());
+    }
+}
+
+#[cfg(test)]
+mod safety_regressions {
+    use super::*;
+    #[test]
+    fn inline_diff_replaces_original_and_stale_diff_fails() {
+        let hunk = json!({"oldStart":1,"oldCount":1,"newCount":1,"lines":[{"type":"del","content":"before"},{"type":"add","content":"after"}],"editedLines":["edited","extra"]});
+        let (result, count) = apply_checked_hunks("before\n", std::slice::from_ref(&hunk)).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(result, "edited\nextra\n");
+        assert!(apply_checked_hunks("stale\n", &[hunk]).is_err());
+    }
+    #[test]
+    fn ambiguous_diff_fails_without_partial_result() {
+        let h = json!({"oldStart":1,"oldCount":1,"newCount":1,"lines":[{"type":"del","content":"same"},{"type":"add","content":"new"}]});
+        assert!(apply_checked_hunks("same\nsame\n", &[h]).is_err());
+    }
+    #[test]
+    fn media_filename_is_single_component() {
+        for name in [
+            "../outside",
+            "/absolute",
+            "..",
+            "a/b",
+            "a\\b",
+            "C:drive",
+            "",
+        ] {
+            assert!(validate_single_filename(name).is_err(), "{}", name);
+        }
+        assert!(validate_single_filename("中文文件.png").is_ok());
+        let root = std::env::temp_dir().join(format!("openpi-media-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = save_media_bytes(&root, "test.png", b"actual bytes").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"actual bytes");
+        assert!(save_media_bytes(&root, "test.png", b"no overwrite").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
-use serde::{Deserialize, Serialize};
 use super::types::{DiscoveryNode, FailureClass, TaskContext};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// 发现树结构：管理一个长程任务中的所有探索分支和尝试节点
 #[derive(Debug, Clone, Serialize, Deserialize)]

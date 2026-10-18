@@ -100,17 +100,16 @@ export const SettingsSurface: FC<SettingsSurfaceProps> = ({
 			<header className="settings-header" data-tauri-drag-region>
 				<div className="settings-header-left">
 					<button
-						type="button"
-						className="icon-button quiet"
-						title="返回聊天"
-						aria-label="返回聊天"
-						onClick={onClose}
-					>
-						<ArrowLeft size={18} />
+							type="button"
+							className="icon-button quiet"
+							title="返回上一页"
+							aria-label="返回上一页"
+							onClick={onClose}
+						>
+							<ArrowLeft size={18} />
 					</button>
 					<div className="settings-header-title">
 						<strong>设置</strong>
-						<span>偏好首选项、模型服务与扩展能力</span>
 					</div>
 				</div>
 

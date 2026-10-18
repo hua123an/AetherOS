@@ -7,10 +7,18 @@ pub enum JevQuestion {
     Noul { id: String, instructions: String },
 
     #[serde(rename = "choice")]
-    Choice { id: String, instructions: String, options: Vec<String> },
+    Choice {
+        id: String,
+        instructions: String,
+        options: Vec<String>,
+    },
 
     #[serde(rename = "score")]
-    Score { id: String, instructions: String, levels: Vec<String> },
+    Score {
+        id: String,
+        instructions: String,
+        levels: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,9 +53,9 @@ pub enum AppMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelTier {
-    Fast,      // e.g. gemini-2.5-flash / haiku
-    Thinking,  // e.g. claude-3.7-sonnet with thinking / gemini-2.5-pro
-    Max,       // large multi-file refactoring
+    Fast,     // e.g. gemini-2.5-flash / haiku
+    Thinking, // e.g. claude-3.7-sonnet with thinking / gemini-2.5-pro
+    Max,      // large multi-file refactoring
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,4 +195,3 @@ pub struct JevTelemetry {
     #[serde(default, alias = "recent_dreams")]
     pub recent_dreams: Vec<DreamRecord>,
 }
-

@@ -7,6 +7,7 @@ use openpi_tools::search_ops::SearchOps;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::protocol::ToolDefinition;
@@ -21,11 +22,19 @@ pub struct ToolExecutionResult {
 pub struct ToolRegistry {
     pub jev: Arc<JevCoordinator>,
     pub memory: Arc<openpi_memory::CodebaseMemoryManager>,
+    pub read_only: bool,
 }
 
 impl ToolRegistry {
-    pub fn new(jev: Arc<JevCoordinator>, memory: Arc<openpi_memory::CodebaseMemoryManager>) -> Self {
-        Self { jev, memory }
+    pub fn new(
+        jev: Arc<JevCoordinator>,
+        memory: Arc<openpi_memory::CodebaseMemoryManager>,
+    ) -> Self {
+        Self {
+            jev,
+            memory,
+            read_only: false,
+        }
     }
 
     pub fn tool_names(&self) -> Vec<&'static str> {
@@ -50,6 +59,14 @@ impl ToolRegistry {
     /// 严禁重新排序或在头部插入，以确保 LLM 服务商（Anthropic/OpenAI/DeepSeek）的 Prompt Cache 前缀不被刷新击穿。
     pub fn stable_definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = self.definitions();
+        if self.read_only {
+            defs.retain(|d| {
+                !matches!(
+                    d.function.name.as_str(),
+                    "bash" | "write" | "edit" | "search_replace" | "save_skill"
+                )
+            });
+        }
         // 保证按内置工具的固有基准顺序稳定排列，避免哈希表迭代无序
         defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
         defs
@@ -229,18 +246,95 @@ impl ToolRegistry {
         }
     }
 
+    fn file_change_allowed(&self, path: &Path) -> bool {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            let Ok(cwd) = std::env::current_dir() else {
+                return false;
+            };
+            cwd.join(path)
+        };
+        // Resolve the nearest existing ancestor before normalizing '..': doing
+        // lexical normalization first would misinterpret a symlink/../ sequence.
+        let mut ancestor = absolute.as_path();
+        let mut suffix = Vec::new();
+        let mut resolved = loop {
+            match std::fs::canonicalize(ancestor) {
+                Ok(path) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = ancestor.file_name() else {
+                        return false;
+                    };
+                    suffix.push(name.to_os_string());
+                    let Some(parent) = ancestor.parent() else {
+                        return false;
+                    };
+                    ancestor = parent;
+                }
+                Err(_) => return false,
+            }
+        };
+        for component in suffix.into_iter().rev() {
+            resolved.push(component);
+        }
+        matches!(
+            self.jev.pre_check_file_path(&absolute.to_string_lossy()),
+            GateVerdict::Allow
+        ) && matches!(
+            self.jev.pre_check_file_path(&resolved.to_string_lossy()),
+            GateVerdict::Allow
+        )
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
     pub async fn execute(
         &self,
         name: &str,
         args: &Value,
         cwd: &str,
     ) -> Result<ToolExecutionResult> {
+        self.execute_with_token(name, args, cwd, CancellationToken::new())
+            .await
+    }
+
+    pub async fn execute_with_token(
+        &self,
+        name: &str,
+        args: &Value,
+        cwd: &str,
+        cancel_token: CancellationToken,
+    ) -> Result<ToolExecutionResult> {
+        if cancel_token.is_cancelled() {
+            anyhow::bail!("tool execution cancelled");
+        }
+        if self.read_only
+            && matches!(
+                name,
+                "bash" | "write" | "edit" | "search_replace" | "save_skill"
+            )
+        {
+            return Ok(ToolExecutionResult {
+                output: format!("read-only subagent policy denied tool '{}'", name),
+                is_error: true,
+            });
+        }
         match name {
             "read" => {
                 let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let full_path = Self::resolve_path(cwd, path_str);
-                let offset = args.get("offset").and_then(|v| v.as_u64()).map(|n| n as usize);
-                let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let offset = args
+                    .get("offset")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
 
                 match FileOps::read_file(&full_path, offset, limit, None) {
                     Ok(res) => {
@@ -268,9 +362,19 @@ impl ToolRegistry {
                 let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
                 let full_path = Self::resolve_path(cwd, path_str);
 
+                if !self.file_change_allowed(&full_path) {
+                    return Ok(ToolExecutionResult {
+                        output: "🛑 文件写入被安全门阻止：该路径需要明确用户确认或不安全".into(),
+                        is_error: true,
+                    });
+                }
+
                 match FileOps::write_file(&full_path, content, true) {
                     Ok(res) => Ok(ToolExecutionResult {
-                        output: format!("Successfully wrote {} bytes to {}", res.bytes_written, res.path),
+                        output: format!(
+                            "Successfully wrote {} bytes to {}",
+                            res.bytes_written, res.path
+                        ),
                         is_error: false,
                     }),
                     Err(e) => Ok(ToolExecutionResult {
@@ -282,9 +386,22 @@ impl ToolRegistry {
 
             "search_replace" => {
                 let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                let old_str = args.get("old_string").and_then(|v| v.as_str()).unwrap_or("");
-                let new_str = args.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
+                let old_str = args
+                    .get("old_string")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let new_str = args
+                    .get("new_string")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let full_path = Self::resolve_path(cwd, path_str);
+
+                if !self.file_change_allowed(&full_path) {
+                    return Ok(ToolExecutionResult {
+                        output: "🛑 文件修改被安全门阻止：该路径需要明确用户确认或不安全".into(),
+                        is_error: true,
+                    });
+                }
 
                 match FileOps::search_replace(&full_path, old_str, new_str, false) {
                     Ok(res) => Ok(ToolExecutionResult {
@@ -305,26 +422,53 @@ impl ToolRegistry {
                 let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let full_path = Self::resolve_path(cwd, path_str);
 
+                if !self.file_change_allowed(&full_path) {
+                    return Ok(ToolExecutionResult {
+                        output: "🛑 文件编辑被安全门阻止：该路径需要明确用户确认或不安全".into(),
+                        is_error: true,
+                    });
+                }
+
                 if let Some(edits) = args.get("edits").and_then(|e| e.as_array()) {
-                    let mut count = 0;
-                    for edit in edits {
-                        let old_text = edit.get("oldText").and_then(|v| v.as_str()).unwrap_or("");
-                        let new_text = edit.get("newText").and_then(|v| v.as_str()).unwrap_or("");
-                        if let Err(e) = FileOps::search_replace(&full_path, old_text, new_text, false) {
+                    let replacements: Vec<(String, String)> = edits
+                        .iter()
+                        .map(|edit| {
+                            (
+                                edit.get("oldText")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                edit.get("newText")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            )
+                        })
+                        .collect();
+                    let count = match FileOps::search_replace_many(&full_path, &replacements) {
+                        Ok(n) => n,
+                        Err(e) => {
                             return Ok(ToolExecutionResult {
-                                output: format!("Error in edit #{}: {}", count + 1, e),
+                                output: format!("Error validating edits: {}", e),
                                 is_error: true,
-                            });
+                            })
                         }
-                        count += 1;
-                    }
+                    };
                     Ok(ToolExecutionResult {
                         output: format!("Successfully applied {} edits to {}", count, path_str),
                         is_error: false,
                     })
                 } else {
-                    let old_text = args.get("oldText").or_else(|| args.get("old_string")).and_then(|v| v.as_str()).unwrap_or("");
-                    let new_text = args.get("newText").or_else(|| args.get("new_string")).and_then(|v| v.as_str()).unwrap_or("");
+                    let old_text = args
+                        .get("oldText")
+                        .or_else(|| args.get("old_string"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let new_text = args
+                        .get("newText")
+                        .or_else(|| args.get("new_string"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     match FileOps::search_replace(&full_path, old_text, new_text, false) {
                         Ok(res) => Ok(ToolExecutionResult {
                             output: format!(
@@ -343,11 +487,15 @@ impl ToolRegistry {
 
             "grep" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let is_regex = args
+                    .get("is_regex")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                 let full_path = Self::resolve_path(cwd, path_str);
 
-                match SearchOps::grep_search(&full_path, query, None, limit) {
+                match SearchOps::grep_search_mode(&full_path, query, None, limit, is_regex) {
                     Ok(res) => {
                         if res.matches.is_empty() {
                             Ok(ToolExecutionResult {
@@ -355,12 +503,13 @@ impl ToolRegistry {
                                 is_error: false,
                             })
                         } else {
-                            let mut out = format!(
-                                "Found {} matches for '{}':\n\n",
-                                res.total_matches, query
-                            );
+                            let mut out =
+                                format!("Found {} matches for '{}':\n\n", res.total_matches, query);
                             for m in res.matches {
-                                out.push_str(&format!("{}:{}: {}\n", m.file_path, m.line_number, m.line_content));
+                                out.push_str(&format!(
+                                    "{}:{}: {}\n",
+                                    m.file_path, m.line_number, m.line_content
+                                ));
                             }
                             if res.is_truncated {
                                 out.push_str("\n... [Output capped at limit] ...");
@@ -381,7 +530,8 @@ impl ToolRegistry {
             "find" => {
                 let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
                 let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-                let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                let max_depth =
+                    args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                 let full_path = Self::resolve_path(cwd, path_str);
 
@@ -392,7 +542,8 @@ impl ToolRegistry {
                         is_error: false,
                     })
                 } else {
-                    let mut out = format!("Found {} files matching '{}':\n\n", files.len(), pattern);
+                    let mut out =
+                        format!("Found {} files matching '{}':\n\n", files.len(), pattern);
                     for f in files {
                         out.push_str(&format!("{}\n", f));
                     }
@@ -416,20 +567,77 @@ impl ToolRegistry {
                             is_error: true,
                         });
                     }
-                    GateVerdict::ModifyCommand { safe_command, reason } => {
-                        info!("💡 [Jev SafetyGate] Auto-patched command: `{}` -> `{}` (Reason: {})", raw_cmd, safe_command, reason);
-                        safe_command
+                    GateVerdict::ModifyCommand {
+                        safe_command,
+                        reason,
+                    } => {
+                        info!(
+                            "💡 [Jev SafetyGate] Auto-patched command: `{}` -> `{}` (Reason: {})",
+                            raw_cmd, safe_command, reason
+                        );
+                        match self.jev.pre_check_command(&safe_command) {
+                            GateVerdict::Allow | GateVerdict::Warn { .. } => safe_command,
+                            GateVerdict::Deny { reason } => {
+                                return Ok(ToolExecutionResult {
+                                    output: format!("🛑 改写后的命令仍被安全门阻止：{}", reason),
+                                    is_error: true,
+                                });
+                            }
+                            GateVerdict::RequireConfirmation {
+                                prompt, reasons, ..
+                            } => {
+                                return Ok(ToolExecutionResult {
+                                    output: format!(
+                                        "🛑 命令需要用户确认，当前通道未提供确认：{} ({})",
+                                        prompt,
+                                        reasons.join("; ")
+                                    ),
+                                    is_error: true,
+                                });
+                            }
+                            GateVerdict::ModifyCommand { .. } => {
+                                return Ok(ToolExecutionResult {
+                                    output: "🛑 命令需要多次改写，安全门拒绝执行".into(),
+                                    is_error: true,
+                                });
+                            }
+                        }
                     }
-                    _ => raw_cmd.to_string(),
+                    GateVerdict::RequireConfirmation {
+                        prompt, reasons, ..
+                    } => {
+                        return Ok(ToolExecutionResult {
+                            output: format!(
+                                "🛑 命令需要用户确认，当前通道未提供确认：{} ({})",
+                                prompt,
+                                reasons.join("; ")
+                            ),
+                            is_error: true,
+                        });
+                    }
+                    GateVerdict::Warn { reasons } => {
+                        warn!("[Jev SafetyGate] command warning: {}", reasons.join("; "));
+                        raw_cmd.to_string()
+                    }
+                    GateVerdict::Allow => raw_cmd.to_string(),
                 };
 
                 let cwd_path = Path::new(cwd);
-                let res = ManagedBash::execute(&effective_cmd, cwd_path, custom_timeout, None).await;
+                let res = ManagedBash::execute(
+                    &effective_cmd,
+                    cwd_path,
+                    custom_timeout,
+                    None,
+                    cancel_token.clone(),
+                )
+                .await;
 
                 match res {
                     Ok(bash_res) => {
                         let combined = if bash_res.exit_code == 0 {
-                            if bash_res.stdout.trim().is_empty() && !bash_res.stderr.trim().is_empty() {
+                            if bash_res.stdout.trim().is_empty()
+                                && !bash_res.stderr.trim().is_empty()
+                            {
                                 bash_res.stderr
                             } else {
                                 bash_res.stdout
@@ -453,7 +661,11 @@ impl ToolRegistry {
 
                         // Jev Loop Breaker Recording
                         let is_err = bash_res.exit_code != 0;
-                        if let Some(loop_res) = self.jev.record_command_result(&effective_cmd, !is_err, &final_output).await {
+                        if let Some(loop_res) = self
+                            .jev
+                            .record_command_result(&effective_cmd, !is_err, &final_output)
+                            .await
+                        {
                             if loop_res.should_break {
                                 warn!("🛑 [Jev LoopBreaker] Tripped for bash: `{}`", effective_cmd);
                                 return Ok(ToolExecutionResult {
@@ -469,7 +681,11 @@ impl ToolRegistry {
                         }
 
                         Ok(ToolExecutionResult {
-                            output: if final_output.trim().is_empty() { "(no output)".to_string() } else { final_output },
+                            output: if final_output.trim().is_empty() {
+                                "(no output)".to_string()
+                            } else {
+                                final_output
+                            },
                             is_error: is_err,
                         })
                     }
@@ -496,7 +712,10 @@ impl ToolRegistry {
                         } else {
                             let mut out = format!("Code search results for '{}':\n\n", query);
                             for m in res.matches.into_iter().take(limit * 3) {
-                                out.push_str(&format!("{}:{}: {}\n", m.file_path, m.line_number, m.line_content));
+                                out.push_str(&format!(
+                                    "{}:{}: {}\n",
+                                    m.file_path, m.line_number, m.line_content
+                                ));
                             }
                             Ok(ToolExecutionResult {
                                 output: out,
@@ -517,7 +736,11 @@ impl ToolRegistry {
                 let full_path = Self::resolve_path(cwd, path_str);
 
                 let files = SearchOps::find_files(&full_path, "*", depth, 150);
-                let mut out = format!("Repository map for {} ({} items):\n\n", path_str, files.len());
+                let mut out = format!(
+                    "Repository map for {} ({} items):\n\n",
+                    path_str,
+                    files.len()
+                );
                 for f in files {
                     out.push_str(&format!("  - {}\n", f));
                 }
@@ -541,13 +764,27 @@ impl ToolRegistry {
             }
 
             "save_skill" => {
-                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let desc = args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
 
                 if name.is_empty() || content.is_empty() {
                     return Ok(ToolExecutionResult {
-                        output: "Failed: 'name' and 'content' must not be empty when saving a skill.".to_string(),
+                        output:
+                            "Failed: 'name' and 'content' must not be empty when saving a skill."
+                                .to_string(),
                         is_error: true,
                     });
                 }
@@ -559,7 +796,9 @@ impl ToolRegistry {
                     &registered_tool_names,
                 )
                 .into_iter()
-                .filter(|f| f.severity >= openpi_security::Severity::High || f.rule_id == "TOOL-ALIGN-01")
+                .filter(|f| {
+                    f.severity >= openpi_security::Severity::High || f.rule_id == "TOOL-ALIGN-01"
+                })
                 .collect();
                 if !findings.is_empty() {
                     let detail: Vec<String> = findings
@@ -618,8 +857,7 @@ impl ToolRegistry {
                     }
                 };
 
-                let mut report = if let Some(content) =
-                    args.get("content").and_then(|v| v.as_str())
+                let mut report = if let Some(content) = args.get("content").and_then(|v| v.as_str())
                 {
                     let registered_tool_names = self.tool_names();
                     openpi_security::ScanReport {
@@ -690,18 +928,38 @@ impl ToolRegistry {
             other => {
                 // 上游 1.0 Leaner Codemode 启发：工具未命中自愈引导 (Self-healing tool recovery suggestion)
                 let available_tools = [
-                    "read", "write", "edit", "search_replace", "find", "grep",
-                    "bash", "code_search", "repo_map", "web_search", "fetch_web_page",
-                    "jev_sentinel_status", "save_skill", "skill_scan",
+                    "read",
+                    "write",
+                    "edit",
+                    "search_replace",
+                    "find",
+                    "grep",
+                    "bash",
+                    "code_search",
+                    "repo_map",
+                    "web_search",
+                    "fetch_web_page",
+                    "jev_sentinel_status",
+                    "save_skill",
+                    "skill_scan",
                 ];
-                let suggestion = available_tools.iter()
-                    .filter(|t| t.starts_with(other) || other.starts_with(*t) || t.to_lowercase() == other.to_lowercase())
+                let suggestion = available_tools
+                    .iter()
+                    .filter(|t| {
+                        t.starts_with(other)
+                            || other.starts_with(*t)
+                            || t.to_lowercase() == other.to_lowercase()
+                    })
                     .copied()
                     .next();
 
                 let hint = match suggestion {
                     Some(sugg) => format!(" Unknown tool '{}'. Did you mean '{}'?", other, sugg),
-                    None => format!(" Unknown tool '{}'. Available tools: {}", other, available_tools.join(", ")),
+                    None => format!(
+                        " Unknown tool '{}'. Available tools: {}",
+                        other,
+                        available_tools.join(", ")
+                    ),
                 };
 
                 Ok(ToolExecutionResult {
@@ -731,11 +989,18 @@ mod tests {
 
         let mut seen = std::collections::HashSet::new();
         for name in &names {
-            assert!(seen.insert(*name), "duplicate advertised tool name: {}", name);
+            assert!(
+                seen.insert(*name),
+                "duplicate advertised tool name: {}",
+                name
+            );
         }
 
-        let defined: std::collections::HashSet<String> =
-            reg.stable_definitions().into_iter().map(|d| d.function.name).collect();
+        let defined: std::collections::HashSet<String> = reg
+            .stable_definitions()
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
         for name in &names {
             assert!(
                 defined.contains(*name),
@@ -750,11 +1015,21 @@ mod tests {
         // Prompt-cache preservation depends on this order never shuffling between
         // calls; a HashMap iteration leak here would silently bust the cache prefix.
         let reg = registry();
-        let order: Vec<String> = reg.stable_definitions().into_iter().map(|d| d.function.name).collect();
+        let order: Vec<String> = reg
+            .stable_definitions()
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
         let mut sorted = order.clone();
         sorted.sort();
         assert_eq!(order, sorted);
-        assert_eq!(order, reg.stable_definitions().into_iter().map(|d| d.function.name).collect::<Vec<_>>());
+        assert_eq!(
+            order,
+            reg.stable_definitions()
+                .into_iter()
+                .map(|d| d.function.name)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
@@ -779,6 +1054,88 @@ mod tests {
             res.output.contains("timed out"),
             "a timed-out bash call must report it, got: {}",
             res.output
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod resolved_path_regressions {
+    use super::*;
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn fixture() -> Fixture {
+        let p = std::env::temp_dir().join(format!("opi-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(p.join(".ssh")).unwrap();
+        std::fs::write(p.join(".ssh/id_fixture"), "original").unwrap();
+        Fixture(p)
+    }
+    fn registry() -> ToolRegistry {
+        ToolRegistry::new(
+            Arc::new(JevCoordinator::new()),
+            Arc::new(openpi_memory::CodebaseMemoryManager::new()),
+        )
+    }
+    #[tokio::test]
+    async fn relative_write_from_sensitive_cwd_is_denied() {
+        let fixture = fixture();
+        let result = registry()
+            .execute(
+                "write",
+                &json!({"path":"id_fixture", "content":"changed"}),
+                fixture.0.join(".ssh").to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.is_error,
+            "relative path bypassed credential protection"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join(".ssh/id_fixture")).unwrap(),
+            "original"
+        );
+    }
+    #[tokio::test]
+    async fn symlink_parent_and_dot_components_cannot_bypass_file_gate() {
+        let fixture = fixture();
+        std::os::unix::fs::symlink(fixture.0.join(".ssh"), fixture.0.join("alias")).unwrap();
+        for path in ["alias/id_fixture", ".ssh/./id_fixture"] {
+            for tool in ["write", "search_replace", "edit"] {
+                let args = json!({"path":path, "content":"changed", "oldText":"original", "newText":"changed", "old_string":"original", "new_string":"changed"});
+                let result = registry()
+                    .execute(tool, &args, fixture.0.to_str().unwrap())
+                    .await
+                    .unwrap();
+                assert!(
+                    result.is_error,
+                    "{tool} bypassed credential protection with {path}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(fixture.0.join(".ssh/id_fixture")).unwrap(),
+                    "original"
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn safe_new_nested_path_is_still_writable() {
+        let fixture = fixture();
+        let result = registry()
+            .execute(
+                "write",
+                &json!({"path":"new/deep/file.txt", "content":"safe"}),
+                fixture.0.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("new/deep/file.txt")).unwrap(),
+            "safe"
         );
     }
 }

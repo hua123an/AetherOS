@@ -12,16 +12,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum DecisionAction {
-    Ignore { reason: String },
-    Remember { category: String, content: String },
+    Ignore {
+        reason: String,
+    },
+    Remember {
+        category: String,
+        content: String,
+    },
     CardSuggestion {
         title: String,
         description: String,
         action_type: String,
         payload: serde_json::Value,
     },
-    ExecuteProactive { task_name: String, objective: String },
-    AskUser { question: String, choices: Vec<String> },
+    ExecuteProactive {
+        task_name: String,
+        objective: String,
+    },
+    AskUser {
+        question: String,
+        choices: Vec<String>,
+    },
 }
 
 pub struct DecisionEngine;
@@ -79,7 +90,9 @@ impl DecisionEngine {
             if event.event_type == "morning_brief" {
                 DecisionAction::ExecuteProactive {
                     task_name: "morning_brief_synthesis".to_string(),
-                    objective: "Synthesize daily progress and active goals into a clean morning brief".to_string(),
+                    objective:
+                        "Synthesize daily progress and active goals into a clean morning brief"
+                            .to_string(),
                 }
             } else {
                 DecisionAction::AskUser {
@@ -106,7 +119,10 @@ mod tests {
             payload: serde_json::json!({}),
             importance: 0.1,
         };
-        assert!(matches!(DecisionEngine::evaluate(&low_evt), DecisionAction::Ignore { .. }));
+        assert!(matches!(
+            DecisionEngine::evaluate(&low_evt),
+            DecisionAction::Ignore { .. }
+        ));
 
         // 晨报事件高置信度高分
         let brief_evt = AgentEvent {
@@ -117,6 +133,9 @@ mod tests {
             payload: serde_json::json!({}),
             importance: 0.95,
         };
-        assert!(matches!(DecisionEngine::evaluate(&brief_evt), DecisionAction::ExecuteProactive { .. }));
+        assert!(matches!(
+            DecisionEngine::evaluate(&brief_evt),
+            DecisionAction::ExecuteProactive { .. }
+        ));
     }
 }

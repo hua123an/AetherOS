@@ -1,12 +1,12 @@
 pub mod file_ops;
-pub mod search_ops;
 pub mod managed_bash;
 pub mod radar;
+pub mod search_ops;
 
-pub use file_ops::{FileOps, ReadFileResult, WriteFileResult, SearchReplaceResult};
-pub use search_ops::{SearchOps, SearchResult, GrepMatch};
-pub use managed_bash::{ManagedBash, BashResult};
-pub use radar::{WebRadar, TrendingRepo};
+pub use file_ops::{FileOps, ReadFileResult, SearchReplaceResult, WriteFileResult};
+pub use managed_bash::{BashResult, ManagedBash};
+pub use radar::{TrendingRepo, WebRadar};
+pub use search_ops::{GrepMatch, SearchOps, SearchResult};
 
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -47,7 +47,10 @@ impl FileScanner {
     }
 
     /// Fast in-file text grep
-    pub fn grep_content<P: AsRef<Path>>(file_path: P, query: &str) -> anyhow::Result<Vec<(usize, String)>> {
+    pub fn grep_content<P: AsRef<Path>>(
+        file_path: P,
+        query: &str,
+    ) -> anyhow::Result<Vec<(usize, String)>> {
         let content = std::fs::read_to_string(file_path)?;
         let q = query.to_lowercase();
         let mut matches = Vec::new();
@@ -69,11 +72,21 @@ mod tests {
 
     #[test]
     fn test_file_scanner_and_grep() {
-        let temp_dir = std::env::temp_dir().join(format!("test_scanner_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "test_scanner_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("test_code.rs");
         let mut f = std::fs::File::create(&file_path).unwrap();
-        writeln!(f, "fn test_function() {{\n    println!(\"Target Line\");\n}}").unwrap();
+        writeln!(
+            f,
+            "fn test_function() {{\n    println!(\"Target Line\");\n}}"
+        )
+        .unwrap();
 
         let files = FileScanner::find_files(&temp_dir, "test", 5);
         assert_eq!(files.len(), 1);

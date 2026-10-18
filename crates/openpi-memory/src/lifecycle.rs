@@ -116,7 +116,10 @@ mod tests {
     #[test]
     fn test_memory_categories() {
         assert_eq!(MemoryCategory::Decision.as_str(), "decision");
-        assert_eq!("preference".parse::<MemoryCategory>(), Ok(MemoryCategory::Preference));
+        assert_eq!(
+            "preference".parse::<MemoryCategory>(),
+            Ok(MemoryCategory::Preference)
+        );
         assert!(MemoryCategory::Decision.default_importance() >= 0.9);
     }
 
@@ -127,12 +130,14 @@ mod tests {
         assert!((score_fresh - 0.9).abs() < 1e-4);
 
         // 经过 1 个半衰期，分数衰减为 ~ 0.9 * 0.3678 = ~0.33
-        let score_decayed = compute_memory_effective_score(0.9, 1.0, 0, now - 86400, None, 86400.0, now);
+        let score_decayed =
+            compute_memory_effective_score(0.9, 1.0, 0, now - 86400, None, 86400.0, now);
         assert!(score_decayed < score_fresh);
         assert!(score_decayed > 0.2);
 
         // 高频访问强化衰减抵抗
-        let score_reinforced = compute_memory_effective_score(0.9, 1.0, 10, now - 86400, None, 86400.0, now);
+        let score_reinforced =
+            compute_memory_effective_score(0.9, 1.0, 10, now - 86400, None, 86400.0, now);
         assert!(score_reinforced > score_decayed);
     }
 }

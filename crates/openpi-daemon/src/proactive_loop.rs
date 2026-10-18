@@ -57,7 +57,11 @@ async fn handle_event(
     }
 
     // 不变量 10：熔断 / 降级态下不产生任何自主行动
-    if !supervisor.gateway.circuit_breaker.is_autonomous_action_allowed() {
+    if !supervisor
+        .gateway
+        .circuit_breaker
+        .is_autonomous_action_allowed()
+    {
         return;
     }
 
@@ -189,6 +193,7 @@ fn persist_card(
         payload: serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string()),
         status: "open".to_string(),
         created_at: now.clone(),
+        execution: None,
     };
     let _ = storage.upsert_action_card(&rec);
 
@@ -242,6 +247,7 @@ fn spawn_via_gateway(
     let event_type = event_type.to_string();
     tokio::spawn(async move {
         let req = crate::gateway::PersonalExecutionRequest {
+            cwd: None,
             goal_id: None,
             action: format!("proactive:{}", task_name),
             priority: "normal".to_string(),
@@ -321,11 +327,20 @@ mod tests {
     #[test]
     fn card_identity_ignores_volatile_file_count() {
         // 关键回归：文件数变化不能产生新卡片，否则每次 Git 轮询都刷一张。
-        let a = card_identity("git_uncommitted", &json!({ "cwd": "/repo", "changedFiles": 72 }));
-        let b = card_identity("git_uncommitted", &json!({ "cwd": "/repo", "changedFiles": 3 }));
+        let a = card_identity(
+            "git_uncommitted",
+            &json!({ "cwd": "/repo", "changedFiles": 72 }),
+        );
+        let b = card_identity(
+            "git_uncommitted",
+            &json!({ "cwd": "/repo", "changedFiles": 3 }),
+        );
         assert_eq!(a, b);
         // 不同目录仍然是不同的卡片。
-        let c = card_identity("git_uncommitted", &json!({ "cwd": "/other", "changedFiles": 3 }));
+        let c = card_identity(
+            "git_uncommitted",
+            &json!({ "cwd": "/other", "changedFiles": 3 }),
+        );
         assert_ne!(a, c);
         // 未知 action_type 保持整体 payload 语义（不做激进合并）。
         assert_ne!(
@@ -368,4 +383,3 @@ mod tests {
         assert_eq!(dirs, vec!["/repo".to_string()]);
     }
 }
-

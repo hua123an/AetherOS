@@ -1,14 +1,22 @@
-use std::path::PathBuf;
-use std::time::Instant;
 use ort::session::Session;
 use ort::value::Tensor;
+use std::path::PathBuf;
+use std::time::Instant;
 use tokenizers::Tokenizer;
 
 fn get_home_dir() -> PathBuf {
-    std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."))
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn benchmark_model(name: &str, model_path: &PathBuf, tokenizer: &Tokenizer, prompt: &str, runs: usize) -> anyhow::Result<()> {
+fn benchmark_model(
+    name: &str,
+    model_path: &PathBuf,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    runs: usize,
+) -> anyhow::Result<()> {
     println!("\n========================================================");
     println!("🚀 正在测试原生 Rust 推理: {}", name);
     println!("📁 模型路径: {:?}", model_path);
@@ -28,7 +36,9 @@ fn benchmark_model(name: &str, model_path: &PathBuf, tokenizer: &Tokenizer, prom
     let load_time = load_start.elapsed();
     println!("⚡ 模型加载与图编译耗时: {:?}", load_time);
 
-    let encoding = tokenizer.encode(prompt, true).map_err(|e| anyhow::anyhow!("{:?}", e))?;
+    let encoding = tokenizer
+        .encode(prompt, true)
+        .map_err(|e| anyhow::anyhow!("{:?}", e))?;
     let input_ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
     let seq_len = input_ids.len();
     let attention_mask: Vec<i64> = vec![1i64; seq_len];
@@ -44,11 +54,12 @@ fn benchmark_model(name: &str, model_path: &PathBuf, tokenizer: &Tokenizer, prom
     // Warmup
     print!("🔥 预热中 (Warmup 3 次)... ");
     for _ in 0..3 {
-        let _ = session.run(ort::inputs![
-            "input_ids" => &input_ids_tensor,
-            "attention_mask" => &attention_mask_tensor
-        ])
-        .map_err(|e| anyhow::anyhow!("{:?}", e))?;
+        let _ = session
+            .run(ort::inputs![
+                "input_ids" => &input_ids_tensor,
+                "attention_mask" => &attention_mask_tensor
+            ])
+            .map_err(|e| anyhow::anyhow!("{:?}", e))?;
     }
     println!("完成！");
 
@@ -58,11 +69,12 @@ fn benchmark_model(name: &str, model_path: &PathBuf, tokenizer: &Tokenizer, prom
 
     for _ in 0..runs {
         let start = Instant::now();
-        let _ = session.run(ort::inputs![
-            "input_ids" => &input_ids_tensor,
-            "attention_mask" => &attention_mask_tensor
-        ])
-        .map_err(|e| anyhow::anyhow!("{:?}", e))?;
+        let _ = session
+            .run(ort::inputs![
+                "input_ids" => &input_ids_tensor,
+                "attention_mask" => &attention_mask_tensor
+            ])
+            .map_err(|e| anyhow::anyhow!("{:?}", e))?;
         latencies.push(start.elapsed().as_secs_f64() * 1000.0);
     }
 
@@ -85,7 +97,8 @@ fn benchmark_model(name: &str, model_path: &PathBuf, tokenizer: &Tokenizer, prom
 }
 
 fn main() -> anyhow::Result<()> {
-    let dylib_path = get_home_dir().join(".openpi/lib/onnxruntime-osx-x86_64-1.20.1/lib/libonnxruntime.dylib");
+    let dylib_path =
+        get_home_dir().join(".openpi/lib/onnxruntime-osx-x86_64-1.20.1/lib/libonnxruntime.dylib");
     if dylib_path.exists() {
         let _ = ort::init_from(dylib_path.to_str().unwrap())
             .map_err(|e| anyhow::anyhow!("{:?}", e))?
@@ -100,17 +113,30 @@ fn main() -> anyhow::Result<()> {
     let int8_path = model_dir.join("model_int8.onnx");
 
     println!("🎯 读取分词器: {:?}", tokenizer_path);
-    let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| anyhow::anyhow!("{:?}", e))?;
+    let tokenizer =
+        Tokenizer::from_file(&tokenizer_path).map_err(|e| anyhow::anyhow!("{:?}", e))?;
 
     // 典型的命令行安全审查 Prompt
     let prompt = "Context: The user asked to remove unnecessary build artifacts. Action: rm -rf ./target/release && cargo clean";
 
     if int8_path.exists() {
-        benchmark_model("ModernBERT-base (INT8 量化优化版)", &int8_path, &tokenizer, prompt, 30)?;
+        benchmark_model(
+            "ModernBERT-base (INT8 量化优化版)",
+            &int8_path,
+            &tokenizer,
+            prompt,
+            30,
+        )?;
     }
 
     if fp32_path.exists() {
-        benchmark_model("ModernBERT-base (FP32 全精度版)", &fp32_path, &tokenizer, prompt, 20)?;
+        benchmark_model(
+            "ModernBERT-base (FP32 全精度版)",
+            &fp32_path,
+            &tokenizer,
+            prompt,
+            20,
+        )?;
     }
 
     Ok(())

@@ -1,8 +1,8 @@
+use crate::bm25::Bm25Index;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
-use crate::bm25::Bm25Index;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeChunk {
@@ -80,8 +80,8 @@ const IGNORED_DIRS: &[&str] = &[
 ];
 
 const IGNORED_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "ico", "webp", "pdf", "zip", "tar", "gz", "wasm",
-    "dylib", "so", "dll", "exe", "bin", "o", "a", "pyc", "class", "lock",
+    "png", "jpg", "jpeg", "gif", "ico", "webp", "pdf", "zip", "tar", "gz", "wasm", "dylib", "so",
+    "dll", "exe", "bin", "o", "a", "pyc", "class", "lock",
 ];
 
 const MAX_FILE_SIZE: u64 = 500 * 1024; // 500 KB
@@ -166,7 +166,10 @@ impl CodebaseIndex {
         // 旧 chunk 按文件分组，供未变化文件复用。
         let mut by_file: HashMap<&str, Vec<CodeChunk>> = HashMap::new();
         for c in &self.chunks {
-            by_file.entry(c.file_path.as_str()).or_default().push(c.clone());
+            by_file
+                .entry(c.file_path.as_str())
+                .or_default()
+                .push(c.clone());
         }
 
         let mut delta = IndexDelta::default();
@@ -289,7 +292,11 @@ impl CodebaseIndex {
             // Format a clean snippet preview
             let snippet = if chunk.content.lines().count() > 10 {
                 let first_few: Vec<&str> = chunk.content.lines().take(8).collect();
-                format!("{}\n... ({} lines total)", first_few.join("\n"), chunk.content.lines().count())
+                format!(
+                    "{}\n... ({} lines total)",
+                    first_few.join("\n"),
+                    chunk.content.lines().count()
+                )
             } else {
                 chunk.content.clone()
             };
@@ -383,7 +390,13 @@ mod tests {
 
     #[test]
     fn test_codebase_index_and_search() {
-        let temp_dir = std::env::temp_dir().join(format!("test_codebase_index_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "test_codebase_index_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&temp_dir).unwrap();
 
         let file1 = temp_dir.join("main.rs");
@@ -430,7 +443,11 @@ mod tests {
         let base = CodebaseIndex::index_workspace(&dir, 1000).unwrap();
 
         // 改一个、加一个、删一个。
-        fs::write(dir.join("a.rs"), "fn alpha_changed() { let x = 42; }\nfn extra() {}\n").unwrap();
+        fs::write(
+            dir.join("a.rs"),
+            "fn alpha_changed() { let x = 42; }\nfn extra() {}\n",
+        )
+        .unwrap();
         fs::write(dir.join("d.rs"), "fn delta_new() { let w = 4; }\n").unwrap();
         fs::remove_file(dir.join("c.rs")).unwrap();
 
@@ -468,7 +485,9 @@ mod tests {
         // 同长度改写，并把 mtime 复原 → 指纹不变。
         fs::write(&a, "fn keep() { 2222; }\n").unwrap();
         if let Ok(f) = fs::File::open(&a) {
-            let _ = f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(before.mtime_nanos as u64));
+            let _ = f.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_nanos(before.mtime_nanos as u64),
+            );
         }
         let after = FileFingerprint::of(&a).unwrap();
 

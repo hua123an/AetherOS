@@ -2,6 +2,7 @@ import { useState, useEffect, type FC } from "react";
 import { X, Shield, LogIn, LogOut, Check, AlertCircle, Wrench, UserRound, UploadCloud, Github, Google } from "../../icons";
 import { desktopApi, type CloudSyncStatus } from "../../../api";
 import { supabase, type SupabaseUser } from "../../../lib/supabase-client";
+import { formatShortcut } from "../../../lib/platform";
 
 interface AuthAccountDialogProps {
 	profile: { nickname?: string; avatarEmoji?: string; avatarUrl?: string };
@@ -304,7 +305,7 @@ export const AuthAccountDialog: FC<AuthAccountDialogProps> = ({
 			}
 			setErrorMessage("剪贴板中未找到包含 access_token 的授权链接");
 		} catch {
-			setErrorMessage("无法访问剪贴板，请手动在输入框中粘贴 (⌘V)");
+			setErrorMessage(`无法访问剪贴板，请手动在输入框中粘贴 (${formatShortcut("⌘V")})`);
 		}
 	};
 

@@ -587,8 +587,7 @@
 	background:
 		linear-gradient(180deg, rgba(13, 20, 36, 0.65) 0%, rgba(10, 15, 26, 0.95) 100%),
 		radial-gradient(circle at 80% 25%, rgba(245, 158, 11, 0.22) 0%, transparent 60%),
-		radial-gradient(circle at 20% 10%, rgba(59, 130, 246, 0.16) 0%, transparent 50%),
-		url("/assets/sunset-mountains.jpg") center/cover no-repeat;
+		radial-gradient(circle at 20% 10%, rgba(59, 130, 246, 0.16) 0%, transparent 50%);
 }
 
 .today-os-hero-header-row {

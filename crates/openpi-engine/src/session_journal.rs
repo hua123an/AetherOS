@@ -31,9 +31,17 @@ fn message_chars(m: &ChatMessage) -> usize {
     let args: usize = m
         .tool_calls
         .as_ref()
-        .map(|calls| calls.iter().map(|c| c.function.arguments.chars().count()).sum())
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|c| c.function.arguments.chars().count())
+                .sum()
+        })
         .unwrap_or(0);
-    let reasoning = m.reasoning_content.as_ref().map_or(0, |r| r.chars().count());
+    let reasoning = m
+        .reasoning_content
+        .as_ref()
+        .map_or(0, |r| r.chars().count());
     content + args + reasoning
 }
 
@@ -47,7 +55,9 @@ fn longest_string_len(raw: &str) -> usize {
             _ => 0,
         }
     }
-    serde_json::from_str::<Value>(raw).map(|v| walk(&v)).unwrap_or(0)
+    serde_json::from_str::<Value>(raw)
+        .map(|v| walk(&v))
+        .unwrap_or(0)
 }
 
 /// Replace every over-long string value in a tool call's JSON arguments with a
@@ -226,7 +236,10 @@ impl SessionJournal {
         }
     }
 
-    pub fn prune_history_messages(mut raw_messages: Vec<ChatMessage>, max_turns: usize) -> Vec<ChatMessage> {
+    pub fn prune_history_messages(
+        mut raw_messages: Vec<ChatMessage>,
+        max_turns: usize,
+    ) -> Vec<ChatMessage> {
         if raw_messages.is_empty() {
             return raw_messages;
         }
@@ -272,7 +285,8 @@ impl SessionJournal {
                     if idx < last_user_turn_idx {
                         if total_chars > 600 {
                             let head: String = txt.chars().take(250).collect();
-                            let tail: String = txt.chars().skip(total_chars.saturating_sub(150)).collect();
+                            let tail: String =
+                                txt.chars().skip(total_chars.saturating_sub(150)).collect();
                             *txt = format!(
                                 "{}\n... [历史工具执行结果已自动截断，已省略 {} 字符以节省上下文] ...\n{}",
                                 head,
@@ -284,7 +298,8 @@ impl SessionJournal {
                         // Even in the most recent turn from history, cap massive outputs (> 3,500 chars)
                         if total_chars > 3500 {
                             let head: String = txt.chars().take(1500).collect();
-                            let tail: String = txt.chars().skip(total_chars.saturating_sub(600)).collect();
+                            let tail: String =
+                                txt.chars().skip(total_chars.saturating_sub(600)).collect();
                             *txt = format!(
                                 "{}\n... [单步执行结果过大已保护性截断，已省略 {} 字符] ...\n{}",
                                 head,
@@ -413,6 +428,7 @@ impl SessionJournal {
 
                 "assistant" => {
                     let mut text_parts = Vec::new();
+                    let mut reasoning_parts = Vec::new();
                     let mut tool_calls = Vec::new();
 
                     if let Some(contents) = msg.get("content").and_then(|c| c.as_array()) {
@@ -421,6 +437,15 @@ impl SessionJournal {
                             if c_type == "text" {
                                 if let Some(txt) = c.get("text").and_then(|t| t.as_str()) {
                                     text_parts.push(txt.to_string());
+                                }
+                            } else if c_type == "thinking" || c_type == "reasoning" {
+                                if let Some(txt) = c
+                                    .get("thinking")
+                                    .or_else(|| c.get("text"))
+                                    .or_else(|| c.get("reasoning"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    reasoning_parts.push(txt.to_string());
                                 }
                             } else if c_type == "toolCall" {
                                 let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -445,6 +470,16 @@ impl SessionJournal {
                     }
 
                     let mut chat_msg = ChatMessage::assistant(text_parts.join("\n"));
+                    if let Some(r) = msg
+                        .get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .and_then(|v| v.as_str())
+                    {
+                        reasoning_parts.push(r.to_string());
+                    }
+                    if !reasoning_parts.is_empty() {
+                        chat_msg.reasoning_content = Some(reasoning_parts.join("\n"));
+                    }
                     if !tool_calls.is_empty() {
                         chat_msg.tool_calls = Some(tool_calls);
                     }
@@ -623,7 +658,12 @@ impl SessionJournal {
         Ok(entry_id)
     }
 
-    pub fn append_model_change(&mut self, provider: &str, model_id: &str, model_name: &str) -> Result<String> {
+    pub fn append_model_change(
+        &mut self,
+        provider: &str,
+        model_id: &str,
+        model_name: &str,
+    ) -> Result<String> {
         let entry_id = Uuid::new_v4().simple().to_string()[..8].to_string();
         let now = Utc::now();
 
@@ -678,7 +718,10 @@ mod tests {
                 },
             }]);
             raw.push(asst);
-            raw.push(ChatMessage::tool_result(format!("call_{}", i), format!("Output {}", i)));
+            raw.push(ChatMessage::tool_result(
+                format!("call_{}", i),
+                format!("Output {}", i),
+            ));
         }
 
         assert_eq!(raw.len(), 30);
@@ -757,7 +800,10 @@ mod tests {
                 },
             }]);
             raw.push(asst);
-            raw.push(ChatMessage::tool_result(format!("call_{}", i), "Z".repeat(3000)));
+            raw.push(ChatMessage::tool_result(
+                format!("call_{}", i),
+                "Z".repeat(3000),
+            ));
         }
 
         let pruned = SessionJournal::prune_history_messages(raw, 5);
@@ -800,7 +846,11 @@ mod tests {
         let mut raw = Vec::new();
         raw.push(ChatMessage::user("write a lot of files"));
         for i in 0..20 {
-            raw.push(write_call(&format!("call_{i}"), &format!("/tmp/f{i}.txt"), 15_000));
+            raw.push(write_call(
+                &format!("call_{i}"),
+                &format!("/tmp/f{i}.txt"),
+                15_000,
+            ));
             raw.push(ChatMessage::tool_result(format!("call_{i}"), "ok"));
         }
         raw.push(ChatMessage::user("now summarize"));
@@ -843,7 +893,9 @@ mod tests {
         let pruned = SessionJournal::prune_history_messages(raw, 5);
         let body_kept = pruned.iter().any(|m| {
             m.tool_calls.as_ref().is_some_and(|calls| {
-                calls.iter().any(|c| c.function.arguments.contains(&"B".repeat(8_000)))
+                calls
+                    .iter()
+                    .any(|c| c.function.arguments.contains(&"B".repeat(8_000)))
             })
         });
         assert!(body_kept, "the live turn's arguments must survive intact");
@@ -935,6 +987,10 @@ mod tests {
             total <= MAX_TOTAL_CHARS,
             "reasoning alone must be folded to fit, got {total} chars"
         );
-        assert!(pruned[1].reasoning_content.as_ref().unwrap().contains("已省略"));
+        assert!(pruned[1]
+            .reasoning_content
+            .as_ref()
+            .unwrap()
+            .contains("已省略"));
     }
 }

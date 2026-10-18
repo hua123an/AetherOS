@@ -1,7 +1,7 @@
-use tracing::info;
 use openpi_daemon::{run_ipc_server, Supervisor};
 use openpi_scheduler::Scheduler;
 use openpi_storage::Storage;
+use tracing::info;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -10,13 +10,14 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing_subscriber::fmt::init();
 
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let socket_path = std::env::var("OPENPI_SOCKET_PATH")
-        .unwrap_or_else(|_| format!("{}/.openpi/openpi.sock", home));
-
+    let state_dir = openpi_engine::config::openpi_dir();
+    std::fs::create_dir_all(&state_dir)?;
+    let socket_path = match std::env::var("OPENPI_SOCKET_PATH") {
+        Ok(endpoint) => openpi_transport::endpoint_for_path(&endpoint)?,
+        Err(_) => openpi_transport::default_endpoint(&state_dir)?,
+    };
     let db_path = std::env::var("OPENPI_DB_PATH")
-        .unwrap_or_else(|_| format!("{}/.openpi/openpi.db", home));
-
+        .unwrap_or_else(|_| state_dir.join("openpi.db").to_string_lossy().into_owned());
     let engine_mode = "native-rust";
 
     let pi_cli_path = std::env::var("OPENPI_PI_CLI_PATH").unwrap_or_default();
@@ -27,6 +28,7 @@ async fn main() -> anyhow::Result<()> {
     info!("Database: {}", db_path);
 
     let storage = Storage::open(&db_path)?;
+    storage.recover_interrupted_action_cards(&chrono::Utc::now().to_rfc3339())?;
     let scheduler = Scheduler::new(storage.clone());
     let supervisor = Supervisor::new();
     let cloud = openpi_daemon::CloudSync::new(storage.clone());
@@ -48,19 +50,34 @@ async fn main() -> anyhow::Result<()> {
     // 统一执行网关的真实分发器：把「个人层主动执行」穿透到执行核心。
     // 只读、受超时约束；返回真实 token 消耗供预算 Meter 核销。
     let dispatcher_supervisor = supervisor.clone();
-    let dispatcher: openpi_daemon::gateway::Dispatcher =
-        std::sync::Arc::new(move |req: openpi_daemon::gateway::PersonalExecutionRequest| {
+    let dispatcher: openpi_daemon::gateway::Dispatcher = std::sync::Arc::new(
+        move |req: openpi_daemon::gateway::PersonalExecutionRequest| {
             let sup = dispatcher_supervisor.clone();
             Box::pin(async move {
-                let cwd = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-                let timeout_secs = (req.constraint.timeout_ms / 1000).max(10);
+                let cwd = req.cwd.clone().unwrap_or_else(|| {
+                    std::env::var("HOME")
+                        .or_else(|_| std::env::var("USERPROFILE"))
+                        .unwrap_or_else(|_| ".".to_string())
+                });
+                let timeout_secs = req.constraint.timeout_ms.div_ceil(1000).max(1);
                 let text = sup
-                    .run_ephemeral_subagent(&req.context, "proactive-agent", &cwd, timeout_secs)
+                    .run_ephemeral_subagent_with_policy(
+                        &req.context,
+                        "proactive-agent",
+                        &cwd,
+                        timeout_secs,
+                        req.is_read_only,
+                        Some(req.constraint.tool_call_limit as usize),
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok((text.len() / 4) as u64)
+                Ok(openpi_daemon::gateway::DispatchOutput {
+                    tokens_used: (text.len() / 4) as u64,
+                    text,
+                })
             })
-        });
+        },
+    );
     supervisor.gateway.set_dispatcher(dispatcher);
 
     // Spawn cloud sync background loop (no-op until the renderer pushes a token)
@@ -87,13 +104,25 @@ async fn main() -> anyhow::Result<()> {
             supervisor_for_sched,
             storage_clone,
             pi_cli_clone,
-        ).await;
+        )
+        .await;
     });
 
     let supervisor_clone = supervisor.clone();
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::spawn(async move {
-        if let Ok(()) = tokio::signal::ctrl_c().await {
-            info!("Received termination signal (Ctrl-C), cleanly reaping all managed session subprocesses...");
+        #[cfg(unix)]
+        let received = tokio::select! {
+            result = tokio::signal::ctrl_c() => result.is_ok(),
+            signal = terminate.recv() => signal.is_some(),
+        };
+        #[cfg(not(unix))]
+        let received = tokio::signal::ctrl_c().await.is_ok();
+        if received {
+            info!(
+                "Received termination signal, cleanly reaping all managed session subprocesses..."
+            );
             supervisor_clone.shutdown_all().await;
             std::process::exit(0);
         }
@@ -106,7 +135,15 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    run_ipc_server(&socket_path, supervisor, storage, scheduler, pi_cli_path, cloud).await?;
+    run_ipc_server(
+        &socket_path,
+        supervisor,
+        storage,
+        scheduler,
+        pi_cli_path,
+        cloud,
+    )
+    .await?;
 
     Ok(())
 }

@@ -53,7 +53,10 @@ impl PromptCacheMode {
     /// Lenient parse of a models.json `"promptCache"` value. Anything other
     /// than an explicit disable keeps the default (on).
     pub fn from_json(value: Option<&Value>) -> Self {
-        match value.and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()) {
+        match value
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
             Some(s) if matches!(s.as_str(), "off" | "none" | "disabled" | "false" | "no") => {
                 PromptCacheMode::Off
             }
@@ -130,6 +133,8 @@ pub struct EngineConfig {
     pub max_steps: usize,
     pub models: HashMap<String, ModelConfig>,
     pub providers: HashMap<String, ProviderConfig>,
+    pub global_kill_switch: bool,
+    pub tool_call_limit: usize,
 }
 
 impl EngineConfig {
@@ -143,6 +148,8 @@ impl EngineConfig {
         let mut default_provider = None;
         let mut default_thinking_level = None;
         let mut reviewer = ReviewerConfig::default();
+        let mut global_kill_switch = false;
+        let mut tool_call_limit = 0usize;
         let mut max_steps = std::env::var("OPENPI_MAX_STEPS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -168,6 +175,25 @@ impl EngineConfig {
                     if let Some(s) = v.get("maxSteps").and_then(|x| x.as_u64()) {
                         max_steps = s as usize;
                     }
+                    global_kill_switch = v
+                        .get("globalKillSwitch")
+                        .and_then(|x| x.as_bool())
+                        .or_else(|| {
+                            v.get("security")
+                                .and_then(|x| x.get("globalKillSwitch"))
+                                .and_then(|x| x.as_bool())
+                        })
+                        .unwrap_or(global_kill_switch);
+                    tool_call_limit = v
+                        .get("toolCallLimit")
+                        .and_then(|x| x.as_u64())
+                        .or_else(|| {
+                            v.get("security")
+                                .and_then(|x| x.get("toolCallLimit"))
+                                .and_then(|x| x.as_u64())
+                        })
+                        .map(|x| x as usize)
+                        .unwrap_or(tool_call_limit);
                 }
             }
         }
@@ -192,6 +218,25 @@ impl EngineConfig {
                     if let Some(s) = v.get("maxSteps").and_then(|x| x.as_u64()) {
                         max_steps = s as usize;
                     }
+                    global_kill_switch = v
+                        .get("globalKillSwitch")
+                        .and_then(|x| x.as_bool())
+                        .or_else(|| {
+                            v.get("security")
+                                .and_then(|x| x.get("globalKillSwitch"))
+                                .and_then(|x| x.as_bool())
+                        })
+                        .unwrap_or(global_kill_switch);
+                    tool_call_limit = v
+                        .get("toolCallLimit")
+                        .and_then(|x| x.as_u64())
+                        .or_else(|| {
+                            v.get("security")
+                                .and_then(|x| x.get("toolCallLimit"))
+                                .and_then(|x| x.as_u64())
+                        })
+                        .map(|x| x as usize)
+                        .unwrap_or(tool_call_limit);
                 }
             }
         }
@@ -239,11 +284,11 @@ impl EngineConfig {
                                     let context_window = m
                                         .get("contextWindow")
                                         .and_then(|c| c.as_u64())
-                                        .unwrap_or(128_000) as usize;
-                                    let max_tokens = m
-                                        .get("maxTokens")
-                                        .and_then(|c| c.as_u64())
-                                        .unwrap_or(8192) as usize;
+                                        .unwrap_or(128_000)
+                                        as usize;
+                                    let max_tokens =
+                                        m.get("maxTokens").and_then(|c| c.as_u64()).unwrap_or(8192)
+                                            as usize;
                                     let reasoning = m
                                         .get("reasoning")
                                         .and_then(|r| r.as_bool())
@@ -264,12 +309,14 @@ impl EngineConfig {
                                         reasoning,
                                         sampling_params_by_thinking_level: sampling_params,
                                         prompt_cache: PromptCacheMode::from_json(
-                                            m.get("promptCache").or_else(|| prov_val.get("promptCache")),
+                                            m.get("promptCache")
+                                                .or_else(|| prov_val.get("promptCache")),
                                         ),
                                     };
 
                                     // Store with both plain ID and "provider/id"
-                                    models.insert(format!("{}/{}", prov_name, model_id), cfg.clone());
+                                    models
+                                        .insert(format!("{}/{}", prov_name, model_id), cfg.clone());
                                     models.entry(model_id).or_insert(cfg);
                                 }
                             }
@@ -287,6 +334,8 @@ impl EngineConfig {
             max_steps,
             models,
             providers: providers_map,
+            global_kill_switch,
+            tool_call_limit,
         })
     }
 
@@ -427,41 +476,50 @@ impl PersonaConfig {
         }
         if let Ok(c) = std::fs::read_to_string(&profile_path) {
             if let Ok(val) = serde_json::from_str::<Value>(&c) {
-                let user_name = val.get("nickname")
+                let user_name = val
+                    .get("nickname")
                     .or_else(|| val.get("userName"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
 
-                let user_role = val.get("userRole")
+                let user_role = val
+                    .get("userRole")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
 
-                let user_habits = val.get("userHabits")
+                let user_habits = val
+                    .get("userHabits")
                     .or_else(|| val.get("habits"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
 
-                let assistant_name = val.get("assistantName")
+                let assistant_name = val
+                    .get("assistantName")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
 
-                let assistant_role = val.get("assistantRole")
+                let assistant_role = val
+                    .get("assistantRole")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
 
-                let tone = val.get("tone")
+                let tone = val
+                    .get("tone")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
 
-                let custom_tone_prompt = val.get("customTonePrompt")
+                let custom_tone_prompt = val
+                    .get("customTonePrompt")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
 
-                let code_style = val.get("codeStyle")
+                let code_style = val
+                    .get("codeStyle")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
 
-                let response_language = val.get("responseLanguage")
+                let response_language = val
+                    .get("responseLanguage")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
 
@@ -541,7 +599,10 @@ impl PersonaConfig {
             "en" | "en-us" | "english" => "Must always respond in English.",
             other => other,
         };
-        sections.push(format!("- 强制回答语言 (Mandatory Language): {}", lang_rule));
+        sections.push(format!(
+            "- 强制回答语言 (Mandatory Language): {}",
+            lang_rule
+        ));
 
         if sections.is_empty() {
             return String::new();
@@ -582,7 +643,15 @@ pub fn is_forbidden_workspace_dir(path: &std::path::Path) -> std::result::Result
     }
 
     let forbidden_exact = [
-        "/System", "/Applications", "/Library", "/usr", "/bin", "/sbin", "/etc", "/var", "/private"
+        "/System",
+        "/Applications",
+        "/Library",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/etc",
+        "/var",
+        "/private",
     ];
     for p in &forbidden_exact {
         if path_str == *p {
@@ -602,7 +671,9 @@ pub fn default_project_workspace() -> std::path::PathBuf {
         }
     }
 
-    let home_str = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
+    let home_str = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
     let home = std::path::Path::new(&home_str);
 
     let candidates = [
@@ -638,5 +709,3 @@ mod workspace_tests {
         assert!(is_forbidden_workspace_dir(&project_dir).is_ok());
     }
 }
-
-

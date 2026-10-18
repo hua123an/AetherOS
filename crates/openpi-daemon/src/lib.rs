@@ -1,23 +1,25 @@
 pub mod app_ops;
 pub mod cloud_sync;
-pub mod ipc;
-pub mod lan;
-pub mod supervisor;
-pub mod task_runner;
+pub mod decision;
 pub mod event_bus;
 pub mod event_producers;
-pub mod decision;
+pub mod gateway;
+pub mod ipc;
+pub mod lan;
 pub mod proactive;
 pub mod proactive_loop;
-pub mod gateway;
+pub mod supervisor;
+pub mod task_runner;
 
 pub use cloud_sync::{run_cloud_sync_loop, CloudAuth, CloudStatus, CloudSync};
-pub use ipc::run_ipc_server;
-pub use supervisor::Supervisor;
-pub use task_runner::{execute_task_run, run_scheduler_loop};
+pub use decision::{DecisionAction, DecisionEngine};
 pub use event_bus::{AgentEvent, EventBus};
 pub use event_producers as producers;
-pub use decision::{DecisionAction, DecisionEngine};
+pub use gateway::{
+    DispatchOutput, ExecutionGateway, ExecutionGatewayResult, PersonalExecutionRequest,
+};
+pub use ipc::run_ipc_server;
 pub use proactive::{ActionCard, BriefingInput, ProactiveEngine, TodayBriefing};
 pub use proactive_loop::run_proactive_loop;
-pub use gateway::{ExecutionGateway, ExecutionGatewayResult, PersonalExecutionRequest};
+pub use supervisor::Supervisor;
+pub use task_runner::{execute_task_run, run_scheduler_loop};

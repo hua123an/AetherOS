@@ -15,7 +15,10 @@ fn test_pillar1_router() {
     assert_eq!(r2.mode, AppMode::Code);
 
     // Heavy refactoring
-    let r3 = coordinator.route_prompt("请帮我进行全栈重构，把 Electron 迁移到 Tauri 并重写架构", true);
+    let r3 = coordinator.route_prompt(
+        "请帮我进行全栈重构，把 Electron 迁移到 Tauri 并重写架构",
+        true,
+    );
     assert_eq!(r3.mode, AppMode::Code);
     assert_eq!(r3.recommended_tier, ModelTier::Max);
 }
@@ -46,7 +49,8 @@ fn test_pillar2_gatekeeper() {
     assert_eq!(v4, GateVerdict::Allow);
 
     // Broad recursive grep on home or /Users/xxx -> Denied
-    let v5 = coordinator.pre_check_command("grep -rn \"Tavily returned\" /Users/huaan --exclude-dir=\".openpi\"");
+    let v5 = coordinator
+        .pre_check_command("grep -rn \"Tavily returned\" /Users/huaan --exclude-dir=\".openpi\"");
     assert!(matches!(v5, GateVerdict::Deny { .. }));
 
     let v6 = coordinator.pre_check_command("grep -r \"foo\" ~");
@@ -83,7 +87,9 @@ fn test_pillar3_compressor() {
     assert!(comp2.lines_truncated > 100);
     assert!(comp2.estimated_tokens_saved > 500);
     // Crucial error preserved!
-    assert!(comp2.content.contains("could not find symbol 'JevCoordinator'"));
+    assert!(comp2
+        .content
+        .contains("could not find symbol 'JevCoordinator'"));
 }
 
 #[tokio::test]
@@ -94,26 +100,45 @@ async fn test_pillar4_loop_breaker() {
     let err = "error: no bin target named `non_existent`\nerror: could not compile";
 
     // 1st failure: recorded, no break
-    let a1 = coordinator.record_command_result(cmd, false, err).await.unwrap();
+    let a1 = coordinator
+        .record_command_result(cmd, false, err)
+        .await
+        .unwrap();
     assert!(!a1.should_break);
 
     // 2nd identical failure: circuit breaker triggers!
-    let a2 = coordinator.record_command_result(cmd, false, err).await.unwrap();
+    let a2 = coordinator
+        .record_command_result(cmd, false, err)
+        .await
+        .unwrap();
     assert!(a2.should_break);
     assert!(a2.corrective_hint.is_some());
 
     // Success resets loop
-    coordinator.record_command_result("cargo build", true, "Finished").await;
-    let a3 = coordinator.record_command_result(cmd, false, err).await.unwrap();
+    coordinator
+        .record_command_result("cargo build", true, "Finished")
+        .await;
+    let a3 = coordinator
+        .record_command_result(cmd, false, err)
+        .await
+        .unwrap();
     assert!(!a3.should_break);
 
     // Repetitive read queries (e.g. grep) that succeed also trigger circuit breaker if repeated
     let grep_cmd = "grep -rn \"defrost\" src/";
     let grep_res = "src/view.tsx:10: defrost";
-    coordinator.record_command_result("ls -la", true, "src").await; // reset with another command
-    let g1 = coordinator.record_command_result(grep_cmd, true, grep_res).await.unwrap();
+    coordinator
+        .record_command_result("ls -la", true, "src")
+        .await; // reset with another command
+    let g1 = coordinator
+        .record_command_result(grep_cmd, true, grep_res)
+        .await
+        .unwrap();
     assert!(!g1.should_break);
-    let g2 = coordinator.record_command_result(grep_cmd, true, grep_res).await.unwrap();
+    let g2 = coordinator
+        .record_command_result(grep_cmd, true, grep_res)
+        .await
+        .unwrap();
     assert!(g2.should_break);
     assert!(g2.corrective_hint.unwrap().contains("grep"));
 }
@@ -159,7 +184,13 @@ async fn test_telemetry_and_records() {
 
     // 2. Loop breaker
     for _ in 0..4 {
-        let _ = coordinator.record_command_result("npm run build", false, "error TS2322: Type 'string' is not assignable").await;
+        let _ = coordinator
+            .record_command_result(
+                "npm run build",
+                false,
+                "error TS2322: Type 'string' is not assignable",
+            )
+            .await;
     }
 
     // 3. Leak & compression
@@ -215,27 +246,52 @@ fn test_multi_world_branching_and_scoring() {
     let test_score = parser.estimate_score("test result: ok. 12 passed; 0 failed", false);
     assert!(test_score >= 0.95);
 
-    let build_score = parser.estimate_score("Finished `release` profile [optimized] target(s) in 2.1s", false);
+    let build_score = parser.estimate_score(
+        "Finished `release` profile [optimized] target(s) in 2.1s",
+        false,
+    );
     assert!((build_score - 0.85).abs() < 1e-4);
 
-    let git_score = parser.estimate_score("[main a1b2c3d] fix: resolved compile error\n 1 file changed, 2 insertions(+)", false);
+    let git_score = parser.estimate_score(
+        "[main a1b2c3d] fix: resolved compile error\n 1 file changed, 2 insertions(+)",
+        false,
+    );
     assert!((git_score - 0.80).abs() < 1e-4);
 
-    let warning_score = parser.estimate_score("warning: unused variable: `x`\n[main a1b2c3d] committed", false);
+    let warning_score = parser.estimate_score(
+        "warning: unused variable: `x`\n[main a1b2c3d] committed",
+        false,
+    );
     assert!(warning_score < git_score);
 
-    let repairable_score = parser.estimate_score("error[E0425]: cannot find value `foo` in this scope", true);
+    let repairable_score =
+        parser.estimate_score("error[E0425]: cannot find value `foo` in this scope", true);
     assert!((repairable_score - 0.20).abs() < 1e-4);
 
-    let hard_score = parser.estimate_score("fatal: not a git repository (or any of the parent directories): .git", true);
+    let hard_score = parser.estimate_score(
+        "fatal: not a git repository (or any of the parent directories): .git",
+        true,
+    );
     assert_eq!(hard_score, 0.0);
 
     // 2. Verify multi-world branching DAG
     let records = vec![
         ("cat src/main.rs".into(), "fn main() {}".into(), false), // Step 1: OK (score 0.6) -> baseline
-        ("cargo check".into(), "error[E0425]: cannot find value `foo`".into(), true), // Step 2: Failed attempt 1 (score 0.2)
-        ("cargo check".into(), "error[E0308]: mismatched types".into(), true), // Step 3: Failed attempt 2 -> Sibling branch!
-        ("git commit -m 'fix'".into(), "[main 9876543] fix\n 1 file changed".into(), false), // Step 4: Fixed!
+        (
+            "cargo check".into(),
+            "error[E0425]: cannot find value `foo`".into(),
+            true,
+        ), // Step 2: Failed attempt 1 (score 0.2)
+        (
+            "cargo check".into(),
+            "error[E0308]: mismatched types".into(),
+            true,
+        ), // Step 3: Failed attempt 2 -> Sibling branch!
+        (
+            "git commit -m 'fix'".into(),
+            "[main 9876543] fix\n 1 file changed".into(),
+            false,
+        ), // Step 4: Fixed!
     ];
 
     let tree = parser.build_from_records("test_task", &records);
@@ -263,5 +319,3 @@ fn test_multi_world_branching_and_scoring() {
     assert_eq!(s4.parent_id.as_deref(), Some("test_task_step_1"));
     assert_eq!(s4.branch_id, 2);
 }
-
-

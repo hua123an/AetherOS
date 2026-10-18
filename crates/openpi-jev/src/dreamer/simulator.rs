@@ -1,6 +1,6 @@
-use std::collections::HashSet;
 use super::tree::DiscoveryTree;
 use super::types::DiscoveryNode;
+use std::collections::HashSet;
 
 /// 离线回放模拟器（Replay Simulator / World Model）
 ///
@@ -62,7 +62,10 @@ impl ReplaySimulator {
     ///
     /// 输入为策略控制器选择的起始父节点 ID 列表（大小不超过 max_parallelism）。
     /// 返回本次探测揭示出的新子节点观察。
-    pub fn probe_batch(&mut self, parent_node_ids: &[String]) -> anyhow::Result<Vec<&DiscoveryNode>> {
+    pub fn probe_batch(
+        &mut self,
+        parent_node_ids: &[String],
+    ) -> anyhow::Result<Vec<&DiscoveryNode>> {
         if parent_node_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -84,7 +87,10 @@ impl ReplaySimulator {
             // 按照 step / created_at 排序确定时间先后
             children.sort_by_key(|c| c.step);
 
-            if let Some(next_unrevealed) = children.into_iter().find(|c| !self.revealed_nodes.contains(&c.id)) {
+            if let Some(next_unrevealed) = children
+                .into_iter()
+                .find(|c| !self.revealed_nodes.contains(&c.id))
+            {
                 newly_revealed_ids.push(next_unrevealed.id.clone());
                 self.revealed_nodes.insert(next_unrevealed.id.clone());
                 self.probe_count += 1;

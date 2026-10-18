@@ -1,0 +1,246 @@
+/* The active inspector is not the legacy .context-panel. Keep its styles
+   scoped so memory/project cards elsewhere retain their own layout. */
+.pa-inspector-sidebar .pa-inspector-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex: 0 0 auto;
+	min-height: 54px;
+	padding: 10px 12px;
+	border-bottom: 1px solid var(--border);
+	box-sizing: border-box;
+}
+
+.pa-inspector-sidebar .pa-inspector-tabs,
+.pa-inspector-sidebar .pa-inspector-actions {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+}
+
+.pa-inspector-sidebar button {
+	appearance: none;
+	font: inherit;
+	color: inherit;
+	cursor: pointer;
+}
+
+.pa-inspector-sidebar .pa-inspector-tab {
+	border: 0;
+	border-radius: 7px;
+	background: transparent;
+	padding: 7px 9px;
+	min-height: 32px;
+	font-size: 12px;
+	font-weight: 500;
+	white-space: nowrap;
+	color: var(--text-secondary);
+}
+
+.pa-inspector-sidebar .pa-inspector-tab.active {
+	background: var(--accent-soft);
+	color: var(--accent);
+}
+
+.pa-inspector-sidebar .pa-inspector-icon-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: 0 0 28px;
+	width: 28px;
+	height: 32px;
+	padding: 0;
+	border: 0;
+	border-radius: 7px;
+	background: transparent;
+	color: var(--text-secondary);
+}
+
+.pa-inspector-sidebar button:hover {
+	background: var(--bg-muted);
+	color: var(--text);
+}
+
+.pa-inspector-sidebar button:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+.pa-inspector-sidebar .pa-inspector-content {
+	flex: 1 1 0;
+	min-height: 0;
+	min-width: 0;
+	overflow-y: auto;
+	overflow-x: hidden;
+	overscroll-behavior: contain;
+	padding: 16px 14px 24px;
+	font-size: 12px;
+	line-height: 1.55;
+	overflow-wrap: anywhere;
+}
+
+.pa-inspector-sidebar .pa-inspector-section + .pa-inspector-section {
+	margin-top: 20px;
+}
+
+.pa-inspector-sidebar .pa-section-label-row {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	min-width: 0;
+	margin-bottom: 9px;
+	color: var(--text-secondary);
+}
+
+.pa-inspector-sidebar .pa-section-label {
+	font-size: 11px;
+	font-weight: 600;
+}
+
+.pa-inspector-sidebar svg {
+	flex-shrink: 0;
+}
+
+.pa-inspector-sidebar .pa-section-icon,
+.pa-inspector-sidebar .pa-chevron {
+	color: var(--text-tertiary);
+}
+
+.pa-inspector-sidebar .pa-goal-card,
+.pa-inspector-sidebar .pa-project-card,
+.pa-inspector-sidebar .pa-memory-item,
+.pa-inspector-sidebar .pa-metrics-card,
+.pa-inspector-sidebar .pa-inspector-card,
+.pa-inspector-sidebar .pa-activity-link-card {
+	min-width: 0;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	background: var(--bg);
+	padding: 11px;
+	box-sizing: border-box;
+}
+
+.pa-inspector-sidebar .pa-goal-title,
+.pa-inspector-sidebar .pa-project-title,
+.pa-inspector-sidebar .pa-memory-title {
+	min-width: 0;
+	font-weight: 600;
+	color: var(--text);
+}
+
+.pa-inspector-sidebar .pa-goal-desc,
+.pa-inspector-sidebar .pa-project-desc,
+.pa-inspector-sidebar .pa-memory-desc,
+.pa-inspector-sidebar .pa-metric-desc {
+	font-size: 11px;
+	color: var(--text-secondary);
+}
+
+.pa-inspector-sidebar .pa-goal-desc,
+.pa-inspector-sidebar .pa-project-desc,
+.pa-inspector-sidebar .pa-memory-desc {
+	margin-top: 6px;
+}
+
+.pa-inspector-sidebar .pa-project-card,
+.pa-inspector-sidebar .pa-activity-link-card {
+	display: block;
+	width: 100%;
+	text-align: left;
+}
+
+.pa-inspector-sidebar .pa-project-title-row,
+.pa-inspector-sidebar .pa-memory-header,
+.pa-inspector-sidebar .pa-activity-link-card,
+.pa-inspector-sidebar .pa-activity-left {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+}
+
+.pa-inspector-sidebar .pa-project-title-row,
+.pa-inspector-sidebar .pa-activity-link-card {
+	justify-content: space-between;
+}
+
+.pa-inspector-sidebar .pa-memories-list {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.pa-inspector-sidebar .pa-memory-icon-wrap {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: 0 0 22px;
+	width: 22px;
+	height: 22px;
+	border-radius: 6px;
+	color: var(--accent);
+	background: var(--accent-soft);
+}
+
+.pa-inspector-sidebar .pa-memory-tag,
+.pa-inspector-sidebar .pa-status-badge {
+	flex-shrink: 0;
+	margin-left: auto;
+	border-radius: 5px;
+	padding: 1px 5px;
+	font-size: 10px;
+	font-weight: 500;
+	color: var(--text-secondary);
+	background: var(--bg-muted);
+}
+
+.pa-inspector-sidebar .pa-status-badge {
+	color: var(--accent);
+	background: var(--accent-soft);
+}
+
+.pa-inspector-sidebar .pa-progress-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 10px;
+}
+
+.pa-inspector-sidebar .pa-progress-bar {
+	flex: 1;
+	height: 5px;
+	min-width: 0;
+	overflow: hidden;
+	border-radius: 8px;
+	background: var(--bg-muted);
+}
+
+.pa-inspector-sidebar .pa-progress-bar.small {
+	height: 4px;
+	margin-top: 6px;
+}
+
+.pa-inspector-sidebar .pa-progress-fill {
+	height: 100%;
+	border-radius: inherit;
+	background: var(--accent);
+}
+
+.pa-inspector-sidebar .pa-progress-text {
+	font-size: 10px;
+	color: var(--text-secondary);
+}
+
+.pa-inspector-sidebar .pa-metric-item + .pa-metric-item {
+	margin-top: 12px;
+}
+
+.pa-inspector-sidebar .pa-metric-label-row {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 10px;
+	font-size: 11px;
+	color: var(--text-secondary);
+}

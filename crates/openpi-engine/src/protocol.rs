@@ -30,7 +30,9 @@ pub struct CacheControl {
 
 impl CacheControl {
     pub fn ephemeral() -> Self {
-        Self { r#type: "ephemeral".into() }
+        Self {
+            r#type: "ephemeral".into(),
+        }
     }
 }
 
@@ -317,7 +319,11 @@ impl TokenUsage {
     /// shapes we see in the wild: OpenAI `prompt_tokens_details.cached_tokens`,
     /// DeepSeek `prompt_cache_hit_tokens`, Anthropic `cache_read_input_tokens`.
     pub fn cache_read_tokens(&self) -> usize {
-        let openai = self.prompt_tokens_details.as_ref().map(|d| d.cached_tokens).unwrap_or(0);
+        let openai = self
+            .prompt_tokens_details
+            .as_ref()
+            .map(|d| d.cached_tokens)
+            .unwrap_or(0);
         self.cache_read_input_tokens
             .max(self.prompt_cache_hit_tokens)
             .max(openai)
@@ -406,8 +412,10 @@ mod tests {
         assert_eq!(anthropic.cache_creation_tokens(), 128);
 
         // A provider that reports no cache fields stays at zero (no false hits).
-        let plain: TokenUsage =
-            serde_json::from_value(serde_json::json!({ "prompt_tokens": 10, "completion_tokens": 2 })).unwrap();
+        let plain: TokenUsage = serde_json::from_value(
+            serde_json::json!({ "prompt_tokens": 10, "completion_tokens": 2 }),
+        )
+        .unwrap();
         assert_eq!(plain.cache_read_tokens(), 0);
         assert_eq!(plain.cache_creation_tokens(), 0);
     }
@@ -459,7 +467,10 @@ mod tests {
         let v = serde_json::to_value(&msg).unwrap();
         assert_eq!(v["content"], serde_json::json!("hi"));
 
-        let mut empty = ChatMessage { content: None, ..ChatMessage::user("x") };
+        let mut empty = ChatMessage {
+            content: None,
+            ..ChatMessage::user("x")
+        };
         assert!(!empty.mark_cache_breakpoint());
         assert!(empty.content.is_none());
     }
@@ -479,7 +490,8 @@ mod tests {
     #[test]
     fn test_tool_result_large_payload_bypassed_with_artifact() {
         let large_content = "A".repeat(500);
-        let (msg, offloaded) = ChatMessage::tool_result_with_bypass("call_large_123", &large_content, 50);
+        let (msg, offloaded) =
+            ChatMessage::tool_result_with_bypass("call_large_123", &large_content, 50);
         assert_eq!(offloaded, Some(large_content));
         let art = msg.artifact.expect("artifact ref should be present");
         assert_eq!(art.original_len, 500);

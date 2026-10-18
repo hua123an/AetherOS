@@ -281,7 +281,9 @@ mod tests {
     #[test]
     fn ignored_paths_are_filtered() {
         assert!(is_ignored_path(Path::new("/repo/target/debug/foo")));
-        assert!(is_ignored_path(Path::new("/repo/node_modules/pkg/index.js")));
+        assert!(is_ignored_path(Path::new(
+            "/repo/node_modules/pkg/index.js"
+        )));
         assert!(is_ignored_path(Path::new("/repo/.git/HEAD")));
         assert!(!is_ignored_path(Path::new("/repo/src/main.rs")));
         assert!(!is_ignored_path(Path::new("/repo/README.md")));
@@ -295,4 +297,3 @@ mod tests {
         assert_eq!(owner, PathBuf::from("/repo/a"));
     }
 }
-

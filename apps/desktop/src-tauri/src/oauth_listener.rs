@@ -9,7 +9,10 @@ pub fn start_oauth_listener(app_handle: AppHandle) {
         let addr = "127.0.0.1:5179";
         let listener = match TcpListener::bind(addr).await {
             Ok(l) => {
-                info!("OAuth callback listener successfully bound on http://{}", addr);
+                info!(
+                    "OAuth callback listener successfully bound on http://{}",
+                    addr
+                );
                 l
             }
             Err(e) => {
@@ -99,14 +102,16 @@ pub fn start_oauth_listener(app_handle: AppHandle) {
                         info!("Received OAuth token callback! Delivering to OpenPI app...");
 
                         // Emit globally
-                        let _ = app_clone.emit("openpi:oauth-callback", serde_json::json!({ "hash": hash }));
+                        let _ = app_clone
+                            .emit("openpi:oauth-callback", serde_json::json!({ "hash": hash }));
 
                         // Bring main window to front and directly evaluate JS
                         if let Some(main) = app_clone.get_webview_window("main") {
                             let _ = main.unminimize();
                             let _ = main.show();
                             let _ = main.set_focus();
-                            let _ = main.emit("openpi:oauth-callback", serde_json::json!({ "hash": hash }));
+                            let _ = main
+                                .emit("openpi:oauth-callback", serde_json::json!({ "hash": hash }));
 
                             let eval_js = format!(
                                 r#"(function() {{

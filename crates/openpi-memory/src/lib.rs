@@ -1,24 +1,24 @@
 pub mod bm25;
-pub mod vector;
-pub mod indexer;
-pub mod repomap;
-pub mod decay;
-pub mod metal;
-pub mod lifecycle;
 pub mod context_builder;
+pub mod decay;
+pub mod indexer;
+pub mod lifecycle;
+pub mod metal;
+pub mod repomap;
+pub mod vector;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 pub use bm25::Bm25Index;
-pub use vector::cosine_similarity;
-pub use indexer::{CodeChunk, CodeSearchHit, CodebaseIndex, FileFingerprint, IndexDelta};
-pub use repomap::RepoMapGenerator;
-pub use lifecycle::MemoryCategory;
 pub use context_builder::{ContextBuilder, ContextPackage};
+pub use indexer::{CodeChunk, CodeSearchHit, CodebaseIndex, FileFingerprint, IndexDelta};
+pub use lifecycle::MemoryCategory;
+pub use repomap::RepoMapGenerator;
+use serde::{Deserialize, Serialize};
+pub use vector::cosine_similarity;
 
 #[derive(Clone)]
 pub struct CodebaseMemoryManager {
@@ -67,7 +67,12 @@ impl CodebaseMemoryManager {
     /// 显式增量刷新指定工作区（忽略 TTL 缓存），返回增量统计。
     pub fn refresh(&self, cwd: &Path, max_files: usize) -> anyhow::Result<IndexDelta> {
         let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-        let prev = self.indices.read().unwrap().get(&root).map(|(_, i)| i.clone());
+        let prev = self
+            .indices
+            .read()
+            .unwrap()
+            .get(&root)
+            .map(|(_, i)| i.clone());
         let (idx, delta) = match prev {
             Some(p) => p.refresh_from(&root, max_files)?,
             None => (
@@ -82,7 +87,12 @@ impl CodebaseMemoryManager {
         Ok(delta)
     }
 
-    pub fn search(&self, cwd: &Path, query: &str, limit: usize) -> anyhow::Result<Vec<CodeSearchHit>> {
+    pub fn search(
+        &self,
+        cwd: &Path,
+        query: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<CodeSearchHit>> {
         let index = self.get_or_index(cwd, 3000)?;
         Ok(index.search(query, limit))
     }
@@ -158,7 +168,11 @@ impl HybridSearchEngine {
             });
         }
 
-        hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         hits.truncate(limit);
         hits
     }
@@ -173,7 +187,8 @@ mod tests {
         let docs = vec![
             MemoryDoc {
                 id: "doc1".into(),
-                content: "OpenPI is an autonomous coding workbench built with Electron and Rust".into(),
+                content: "OpenPI is an autonomous coding workbench built with Electron and Rust"
+                    .into(),
                 vector: Some(vec![1.0, 0.0, 0.0]),
             },
             MemoryDoc {

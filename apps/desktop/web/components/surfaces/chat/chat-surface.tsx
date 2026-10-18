@@ -65,6 +65,7 @@ import {
 } from "../../../lib/media";
 import { extractLatestSuggestions } from "../../../lib/recap";
 import { joinSpeechText } from "../../../lib/speech-recognition";
+import { desktopCapabilities, formatShortcut } from "../../../lib/platform";
 import type { TurnProgress } from "../../../lib/turn-progress";
 import type {
 	AgentInstance,
@@ -1625,7 +1626,7 @@ export function ChatSurface({
 								? "描述想生成的画面"
 								: composerMode === "video"
 									? "描述主体动作、镜头运动和场景"
-									: "有什么需要帮忙的？Enter 换行 · ⌘Enter 发送 · / 命令"
+									: `有什么需要帮忙的？Enter 换行 · ${formatShortcut("⌘Enter")} 发送 · / 命令`
 						}
 						rows={1}
 					/>
@@ -1867,7 +1868,7 @@ export function ChatSurface({
 							)}
 						</div>
 						<div className="composer-actions">
-							{composerMode === "chat" && (
+							{composerMode === "chat" && desktopCapabilities.speechRecognition && (
 								<button
 									type="button"
 									className={`speech-button ${speechState}`}
@@ -1887,7 +1888,7 @@ export function ChatSurface({
 											<button
 												type="button"
 												className="send-button steer-button"
-												title="实时干预 Agent (⌘Enter)"
+												title={`实时干预 Agent (${formatShortcut("⌘Enter")})`}
 												aria-label="实时干预"
 												disabled={sending}
 												onClick={() => void submitSteer()}
@@ -1898,7 +1899,7 @@ export function ChatSurface({
 											<button
 												type="button"
 												className="send-button queue-button"
-												title="排队至下一轮 (⇧⌘Enter)"
+												title={`排队至下一轮 (${formatShortcut("⇧⌘Enter")})`}
 												aria-label="排队"
 												disabled={sending}
 												onClick={() => void submitFollowUp()}
@@ -1926,7 +1927,7 @@ export function ChatSurface({
 											? "生成图片"
 											: composerMode === "video"
 												? "生成视频"
-												: "发送 (⌘Enter)"
+												: `发送 (${formatShortcut("⌘Enter")})`
 									}
 									aria-label={
 										composerMode === "chat" ? "发送" : composerMode === "image" ? "生成图片" : "生成视频"

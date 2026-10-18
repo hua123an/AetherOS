@@ -1,6 +1,6 @@
+use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::Path;
-use regex::Regex;
 use walkdir::WalkDir;
 
 const IGNORED_DIRS: &[&str] = &[
@@ -46,7 +46,19 @@ impl RepoMapGenerator {
         if !home.is_empty() && (root == Path::new(&home) || root == Path::new("/")) {
             return String::new();
         }
-        let forbidden_roots = ["/Users", "/System", "/Library", "/Applications", "/Volumes", "/private", "/var", "/etc", "/bin", "/usr", "/sbin"];
+        let forbidden_roots = [
+            "/Users",
+            "/System",
+            "/Library",
+            "/Applications",
+            "/Volumes",
+            "/private",
+            "/var",
+            "/etc",
+            "/bin",
+            "/usr",
+            "/sbin",
+        ];
         if forbidden_roots.iter().any(|f| root == Path::new(f)) {
             return String::new();
         }
@@ -79,14 +91,24 @@ impl RepoMapGenerator {
                 Err(_) => continue,
             };
 
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
             if !["rs", "ts", "tsx", "js", "jsx", "py", "go"].contains(&ext.as_str()) {
                 continue;
             }
 
             total_files += 1;
-            let dir_name = rel_path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-            let file_name = rel_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let dir_name = rel_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let file_name = rel_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
 
             let mut symbols = Vec::new();
             if let Ok(content) = std::fs::read_to_string(path) {
@@ -115,7 +137,10 @@ impl RepoMapGenerator {
         }
 
         let mut output = String::new();
-        let root_name = root.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| "workspace".into());
+        let root_name = root
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| "workspace".into());
         output.push_str(&format!("{}/\n", root_name));
 
         let mut current_chars = output.len();
@@ -164,7 +189,10 @@ impl RepoMapGenerator {
         }
 
         if truncated {
-            output.push_str(&format!("\n... [Repo Map truncated to fit budget. Total code files: {}]\n", total_files));
+            output.push_str(&format!(
+                "\n... [Repo Map truncated to fit budget. Total code files: {}]\n",
+                total_files
+            ));
         }
 
         output
@@ -187,7 +215,13 @@ mod tests {
 
     #[test]
     fn test_repo_map_generation() {
-        let temp_dir = std::env::temp_dir().join(format!("test_repomap_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "test_repomap_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let src_dir = temp_dir.join("src");
         fs::create_dir_all(&src_dir).unwrap();
 
@@ -201,7 +235,11 @@ mod tests {
 
         let file2 = src_dir.join("app.ts");
         let mut f2 = fs::File::create(&file2).unwrap();
-        writeln!(f2, "export class DesktopApp {{}}\nexport function launch() {{}}").unwrap();
+        writeln!(
+            f2,
+            "export class DesktopApp {{}}\nexport function launch() {{}}"
+        )
+        .unwrap();
 
         let repomap = RepoMapGenerator::generate(&temp_dir, 4, 2000);
         assert!(repomap.contains("src/"));

@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::EngineConfig;
-use crate::llm_client::{LlmClient, StreamEventHandler};
+use crate::llm_client::{tool_calls_may_execute, LlmClient, StreamEventHandler};
 use crate::protocol::ChatMessage;
 use crate::session_journal::SessionJournal;
 use crate::tool_registry::ToolRegistry;
@@ -31,14 +31,23 @@ pub struct ReviewResult {
 
 pub(crate) fn parse_review_output(text: &str) -> (bool, String) {
     let lower = text.to_lowercase();
-    if lower.contains("status: rejected") || lower.contains("status: reject") || lower.starts_with("rejected") {
+    if lower.contains("status: rejected")
+        || lower.contains("status: reject")
+        || lower.starts_with("rejected")
+    {
         (false, text.to_string())
-    } else if lower.contains("status: approved") || lower.contains("status: approve") || lower.starts_with("approved") {
+    } else if lower.contains("status: approved")
+        || lower.contains("status: approve")
+        || lower.starts_with("approved")
+    {
         (true, text.to_string())
     } else if lower.contains("defects:") || lower.contains("defect:") || lower.contains("flaws:") {
         (false, text.to_string())
     } else {
-        (true, text.to_string())
+        (
+            false,
+            format!("Reviewer did not explicitly approve: {}", text),
+        )
     }
 }
 
@@ -172,7 +181,10 @@ impl AgentLoop {
 
     pub fn reload_config(&self) -> Result<()> {
         let new_cfg = EngineConfig::load()?;
-        let mut w = self.config.write().map_err(|e| anyhow::anyhow!("Poisoned lock: {}", e))?;
+        let mut w = self
+            .config
+            .write()
+            .map_err(|e| anyhow::anyhow!("Poisoned lock: {}", e))?;
         *w = new_cfg;
         info!("Native engine config hot-reloaded successfully from disk");
         Ok(())
@@ -229,57 +241,52 @@ impl AgentLoop {
         cwd: &str,
         cancel_token: CancellationToken,
     ) -> Result<ReviewResult> {
-        let git_dir = std::path::Path::new(cwd).join(".git");
-        let git_diff = if git_dir.exists() {
-            // 1. Fast check: check if any tracked/staged files actually changed
-            let status_out = tokio::process::Command::new("git")
-                .args(["diff", "--name-only", "HEAD"])
-                .current_dir(cwd)
-                .output()
-                .await
-                .ok();
-
-            let has_changes = status_out
-                .as_ref()
-                .and_then(|o| String::from_utf8(o.stdout.clone()).ok())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-
-            if !has_changes {
-                // Zero file modifications: immediately pass in < 5ms without burning LLM time!
-                return Ok(ReviewResult {
-                    approved: true,
-                    critique: "无实际代码变更，质检秒级自动放行。".into(),
-                    reviewer_id: rev_cfg.id.clone(),
-                    provider_id: rev_cfg.provider.clone(),
-                });
-            }
-
-            // 2. Focused diff excluding lockfiles, build caches, and node_modules
-            tokio::process::Command::new("git")
+        let status = tokio::process::Command::new("git")
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+            .current_dir(cwd)
+            .output()
+            .await?;
+        let mut git_diff = String::new();
+        if status.status.success() {
+            let tracked = tokio::process::Command::new("git")
                 .args([
                     "diff",
                     "HEAD",
                     "--",
                     ".",
                     ":!*.lock",
-                    ":!yarn.lock",
-                    ":!Cargo.lock",
-                    ":!package-lock.json",
                     ":!dist",
                     ":!target",
                     ":!node_modules",
-                    ":!.next",
                 ])
                 .current_dir(cwd)
                 .output()
-                .await
-                .ok()
-                .and_then(|out| String::from_utf8(out.stdout).ok())
-                .unwrap_or_default()
+                .await?;
+            git_diff.push_str(&String::from_utf8_lossy(&tracked.stdout));
+            for record in status.stdout.split(|b| *b == 0) {
+                if !record.starts_with(b"?? ") {
+                    continue;
+                }
+                let relative = std::str::from_utf8(&record[3..])?;
+                let path = std::path::Path::new(cwd).join(relative);
+                if path.is_file() {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(&path)?
+                        .take(8192)
+                        .read_to_end(&mut bytes)?;
+                    git_diff.push_str(&format!(
+                        "\n--- New file: {} ---\n{}",
+                        relative,
+                        String::from_utf8_lossy(&bytes)
+                    ));
+                }
+            }
         } else {
-            String::new()
-        };
+            git_diff.push_str(
+                "Not a git repository: review tool actions and the answer; no automatic bypass.",
+            );
+        }
 
         let capped_diff = if git_diff.chars().count() > 8_000 {
             let prefix: String = git_diff.chars().take(8_000).collect();
@@ -318,13 +325,8 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         let mut fast_rev_cfg = rev_cfg.clone();
         fast_rev_cfg.max_tokens = 256;
 
-        let fut = llm.stream_chat_completion(
-            &fast_rev_cfg,
-            messages,
-            None,
-            cancel_token,
-            &NullHandler,
-        );
+        let fut =
+            llm.stream_chat_completion(&fast_rev_cfg, messages, None, cancel_token, &NullHandler);
 
         // Fast 12s timeout (down from 35s)
         let res = tokio::time::timeout(std::time::Duration::from_secs(12), fut).await??;
@@ -347,19 +349,23 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         model_override: Option<&str>,
         cancel_token: CancellationToken,
     ) -> Result<()> {
-        let _ = self.reload_config();
         let model_cfg = {
-            let r = self.config.read().map_err(|e| anyhow::anyhow!("Poisoned lock: {}", e))?;
+            let r = self
+                .config
+                .read()
+                .map_err(|e| anyhow::anyhow!("Poisoned lock: {}", e))?;
             match r.resolve_model(model_override) {
                 Ok(cfg) => cfg,
                 Err(err) => {
                     drop(r);
                     info!("Model not found in cached engine config, reloading models.json from disk...");
                     let _ = self.reload_config();
-                    let r2 = self.config.read().map_err(|e| anyhow::anyhow!("Poisoned lock: {}", e))?;
-                    r2.resolve_model(model_override).map_err(|e| {
-                        anyhow::anyhow!("无法定位或合成模型配置 ({}): {}", e, err)
-                    })?
+                    let r2 = self
+                        .config
+                        .read()
+                        .map_err(|e| anyhow::anyhow!("Poisoned lock: {}", e))?;
+                    r2.resolve_model(model_override)
+                        .map_err(|e| anyhow::anyhow!("无法定位或合成模型配置 ({}): {}", e, err))?
                 }
             }
         };
@@ -392,9 +398,17 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
 
         // Contextual Beta from Jev
         let prompt_lower = user_prompt.to_lowercase();
-        let (ctx_key, ctx_label) = if prompt_lower.contains("fix") || prompt_lower.contains("bug") || prompt_lower.contains("报错") || prompt_lower.contains("修复") {
+        let (ctx_key, ctx_label) = if prompt_lower.contains("fix")
+            || prompt_lower.contains("bug")
+            || prompt_lower.contains("报错")
+            || prompt_lower.contains("修复")
+        {
             ("quick_fix", "缺陷自愈（QuickFix）")
-        } else if prompt_lower.contains("refactor") || prompt_lower.contains("重构") || prompt_lower.contains("迁移") || prompt_lower.contains("rewrite") {
+        } else if prompt_lower.contains("refactor")
+            || prompt_lower.contains("重构")
+            || prompt_lower.contains("迁移")
+            || prompt_lower.contains("rewrite")
+        {
             ("refactor", "架构重构（Refactor）")
         } else {
             ("general", "综合稳健（General）")
@@ -404,7 +418,8 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         let persona = crate::config::PersonaConfig::load();
         let persona_directive = persona.to_prompt_directive();
         let all_skills = crate::skill_synthesizer::scan_all_skills();
-        let skills_directive = crate::skill_synthesizer::format_skills_prompt_directive(&all_skills);
+        let skills_directive =
+            crate::skill_synthesizer::format_skills_prompt_directive(&all_skills);
         let personal_directive = crate::build_personal_context_directive(cwd, user_prompt);
 
         let system_prompt = format!(
@@ -426,8 +441,12 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         let tool_defs = self.tool_registry.stable_definitions();
 
         // 4. Emit rpc_ready & agent_start
-        let _ = self.event_tx.send((session_id.to_string(), json!({ "type": "rpc_ready" })));
-        let _ = self.event_tx.send((session_id.to_string(), json!({ "type": "agent_start" })));
+        let _ = self
+            .event_tx
+            .send((session_id.to_string(), json!({ "type": "rpc_ready" })));
+        let _ = self
+            .event_tx
+            .send((session_id.to_string(), json!({ "type": "agent_start" })));
 
         let bridge = Arc::new(DesktopStreamBridge {
             session_id: session_id.to_string(),
@@ -436,9 +455,16 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
 
         let mut step = 0;
         let (is_unlimited, max_steps) = {
-            let cfg_guard = self.config.read().map_err(|e| anyhow::anyhow!("Poisoned lock: {}", e))?;
+            let cfg_guard = self
+                .config
+                .read()
+                .map_err(|e| anyhow::anyhow!("Poisoned lock: {}", e))?;
             let is_unlim = cfg_guard.max_steps == 0;
-            let ms = if is_unlim { usize::MAX } else { cfg_guard.max_steps.max(25) };
+            let ms = if is_unlim {
+                usize::MAX
+            } else {
+                cfg_guard.max_steps.max(25)
+            };
             (is_unlim, ms)
         };
         let mut last_assistant_text = String::new();
@@ -466,6 +492,19 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                 break;
             }
 
+            if cancel_token.is_cancelled() {
+                break;
+            }
+            let configured_limit = self
+                .config
+                .read()
+                .ok()
+                .map(|c| c.tool_call_limit)
+                .unwrap_or(0);
+            if configured_limit > 0 && turn_guard.tool_calls() >= configured_limit {
+                tool_budget_exhausted = true;
+                break;
+            }
             if turn_guard.budget_exhausted() {
                 warn!(
                     "Session {}: tool budget exhausted ({} calls, budget {}), requesting final synthesis",
@@ -479,9 +518,15 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
 
             step += 1;
             if is_unlimited {
-                info!("Cognitive turn step {}/unlimited for session {}", step, session_id);
+                info!(
+                    "Cognitive turn step {}/unlimited for session {}",
+                    step, session_id
+                );
             } else {
-                info!("Cognitive turn step {}/{} for session {}", step, max_steps, session_id);
+                info!(
+                    "Cognitive turn step {}/{} for session {}",
+                    step, max_steps, session_id
+                );
             }
 
             // Announce turn start and assistant message start
@@ -507,13 +552,17 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
             // 严禁颠倒或随机修改前缀，保持消息链头部与工具列表绝对前缀一致，仅尾部递增
             Self::compact_inflight_messages(&mut active_messages);
 
-            let llm_res = match self.llm_client.stream_chat_completion(
-                &model_cfg,
-                active_messages.clone(),
-                Some(tool_defs.clone()),
-                cancel_token.clone(),
-                bridge.as_ref(),
-            ).await {
+            let llm_res = match self
+                .llm_client
+                .stream_chat_completion(
+                    &model_cfg,
+                    active_messages.clone(),
+                    Some(tool_defs.clone()),
+                    cancel_token.clone(),
+                    bridge.as_ref(),
+                )
+                .await
+            {
                 Ok(res) => res,
                 Err(e) => {
                     warn!("LLM execution error at step {}: {}", step, e);
@@ -537,18 +586,53 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                             "error": e.to_string()
                         }),
                     ));
-                    let _ = self.event_tx.send((session_id.to_string(), json!({ "type": "turn_end" })));
-                    let _ = self.event_tx.send((session_id.to_string(), json!({ "type": "agent_settled" })));
+                    let _ = self
+                        .event_tx
+                        .send((session_id.to_string(), json!({ "type": "turn_end" })));
+                    let _ = self
+                        .event_tx
+                        .send((session_id.to_string(), json!({ "type": "agent_settled" })));
                     return Err(e);
                 }
             };
 
             last_assistant_text = llm_res.text.clone();
 
+            // Never dispatch a tool call from a truncated or safety-filtered
+            // completion. A complete-looking JSON prefix can still be the
+            // result of `length`, while `stop`/`content_filter` are not
+            // authorization to perform side effects. Missing finish_reason is accepted for
+            // gateways that only send [DONE].
+            if !llm_res.tool_calls.is_empty()
+                && !tool_calls_may_execute(llm_res.finish_reason.as_deref())
+            {
+                let reason = llm_res
+                    .finish_reason
+                    .as_deref()
+                    .unwrap_or("unknown")
+                    .to_string();
+                anyhow::bail!(
+                    "refusing to execute tool calls after unsafe LLM finish_reason: {}",
+                    reason
+                );
+            }
+
             let in_tok = llm_res.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
-            let out_tok = llm_res.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
-            let cache_read_tok = llm_res.usage.as_ref().map(|u| u.cache_read_tokens()).unwrap_or(0);
-            let cache_write_tok = llm_res.usage.as_ref().map(|u| u.cache_creation_tokens()).unwrap_or(0);
+            let out_tok = llm_res
+                .usage
+                .as_ref()
+                .map(|u| u.completion_tokens)
+                .unwrap_or(0);
+            let cache_read_tok = llm_res
+                .usage
+                .as_ref()
+                .map(|u| u.cache_read_tokens())
+                .unwrap_or(0);
+            let cache_write_tok = llm_res
+                .usage
+                .as_ref()
+                .map(|u| u.cache_creation_tokens())
+                .unwrap_or(0);
 
             if !llm_res.tool_calls.is_empty() {
                 empty_streak = 0;
@@ -585,6 +669,11 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                         break;
                     }
 
+                    let configured_limit =
+                        self.config.read().map(|c| c.tool_call_limit).unwrap_or(1);
+                    if configured_limit > 0 && turn_guard.tool_calls() >= configured_limit {
+                        anyhow::bail!("configured tool call limit reached ({})", configured_limit);
+                    }
                     let parsed_args: Value = serde_json::from_str(&tc.function.arguments)
                         .unwrap_or_else(|_| json!({ "raw": tc.function.arguments }));
 
@@ -606,11 +695,16 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                     ));
 
                     // Execute tool natively in Rust
-                    let exec_result = match self.tool_registry.execute(
-                        &tc.function.name,
-                        &parsed_args,
-                        cwd,
-                    ).await {
+                    let exec_result = match self
+                        .tool_registry
+                        .execute_with_token(
+                            &tc.function.name,
+                            &parsed_args,
+                            cwd,
+                            cancel_token.clone(),
+                        )
+                        .await
+                    {
                         Ok(res) => res,
                         Err(e) => {
                             warn!("Tool execution error for {}: {}", tc.function.name, e);
@@ -634,7 +728,10 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                     ));
 
                     let tool_name = tc.function.name.as_str();
-                    if matches!(tool_name, "edit" | "write" | "search_replace" | "bash" | "managed_bash") {
+                    if matches!(
+                        tool_name,
+                        "edit" | "write" | "search_replace" | "bash" | "managed_bash"
+                    ) {
                         modified_code = true;
                     }
                     let summary_str = format!("{}: {}", tool_name, parsed_args);
@@ -752,7 +849,9 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                 let reviewer_model_opt = {
                     let r = self.config.read().ok();
                     r.and_then(|c| {
-                        if c.reviewer.enabled && (c.reviewer.mode == "always" || modified_code || review_attempts > 0) {
+                        if c.reviewer.enabled
+                            && (c.reviewer.mode == "always" || modified_code || review_attempts > 0)
+                        {
                             c.resolve_reviewer_model()
                         } else {
                             None
@@ -762,7 +861,8 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
 
                 let execution_mode = {
                     let r = self.config.read().ok();
-                    r.map(|c| c.reviewer.execution_mode.clone()).unwrap_or_else(|| "async".into())
+                    r.map(|c| c.reviewer.execution_mode.clone())
+                        .unwrap_or_else(|| "async".into())
                 };
 
                 if execution_mode != "blocking" {
@@ -824,7 +924,9 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                                 &tool_actions,
                                 &cwd_str,
                                 cancel_token,
-                            ).await {
+                            )
+                            .await
+                            {
                                 Ok(rev_res) => {
                                     let _ = event_tx.send((
                                         session_id_str.clone(),
@@ -855,7 +957,10 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                                             &[],
                                             &rev_cfg.provider,
                                             &rev_cfg.id,
-                                            0, 0, 0, 0,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
                                             "critique_rejected",
                                         );
                                     } else {
@@ -934,6 +1039,13 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
 
                                 if !rev_res.approved {
                                     review_attempts += 1;
+                                    if review_attempts >= MAX_REVIEW_RETRIES {
+                                        return Err(anyhow::anyhow!(
+                                            "blocking reviewer rejected after {} attempts: {}",
+                                            MAX_REVIEW_RETRIES,
+                                            rev_res.critique
+                                        ));
+                                    }
                                     warn!(
                                         "Session {} review rejected by {}: {}",
                                         session_id, rev_cfg.id, rev_res.critique
@@ -955,7 +1067,8 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
 
                                     let mut asst_msg = ChatMessage::assistant(&llm_res.text);
                                     if !llm_res.reasoning.trim().is_empty() {
-                                        asst_msg.reasoning_content = Some(llm_res.reasoning.clone());
+                                        asst_msg.reasoning_content =
+                                            Some(llm_res.reasoning.clone());
                                     }
                                     active_messages.push(asst_msg);
 
@@ -975,19 +1088,20 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                                 }
                             }
                             Err(e) => {
-                                warn!("Session {} review call failed: {}. Continuing without blocking turn.", session_id, e);
+                                warn!("Session {} blocking review failed: {}", session_id, e);
                                 let _ = self.event_tx.send((
                                     session_id.to_string(),
                                     json!({
                                         "type": "review_result",
                                         "reviewer": rev_cfg.id,
                                         "provider": rev_cfg.provider,
-                                        "status": "bypassed",
-                                        "critique": format!("评审调用异常 (已自动放行): {}", e),
+                                        "status": "error",
+                                        "critique": format!("评审调用失败，严格模式拒绝放行: {}", e),
                                         "mode": "blocking",
                                         "attempt": review_attempts + 1
                                     }),
                                 ));
+                                return Err(anyhow::anyhow!("blocking reviewer failed: {}", e));
                             }
                         }
                     }
@@ -1028,7 +1142,10 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         // returning a final textual response, request a final synthesis step from the
         // LLM with tools disabled so the user receives a complete summary instead of an
         // abrupt silent stop.
-        if !finished_normally && !cancel_token.is_cancelled() && (step >= max_steps || tool_budget_exhausted) {
+        if !finished_normally
+            && !cancel_token.is_cancelled()
+            && (step >= max_steps || tool_budget_exhausted)
+        {
             let (why, used) = if tool_budget_exhausted {
                 ("工具调用预算", turn_guard.tool_calls())
             } else {
@@ -1064,29 +1181,40 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
 
             Self::compact_inflight_messages(&mut active_messages);
 
-            let synthesis_res = self.llm_client.stream_chat_completion(
-                &model_cfg,
-                active_messages.clone(),
-                None, // Tools disabled to force a textual summary
-                cancel_token.clone(),
-                bridge.as_ref(),
-            ).await;
+            let synthesis_res = self
+                .llm_client
+                .stream_chat_completion(
+                    &model_cfg,
+                    active_messages.clone(),
+                    None, // Tools disabled to force a textual summary
+                    cancel_token.clone(),
+                    bridge.as_ref(),
+                )
+                .await;
 
             match synthesis_res {
                 Ok(res) => {
-                    let synth_text = if res.text.trim().is_empty() {
-                        format!(
-                            "⚠️ 本轮已达{}（{}），且模型未返回总结内容。你可以发送“继续”指令让助手接着处理。",
-                            why, used
-                        )
-                    } else {
-                        res.text.clone()
-                    };
+                    if res.text.trim().is_empty() {
+                        return Err(anyhow::anyhow!(
+                            "final synthesis returned empty summary after {} ({})",
+                            why,
+                            used
+                        ));
+                    }
+                    let synth_text = res.text.clone();
                     last_assistant_text = synth_text.clone();
                     let in_tok = res.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
                     let out_tok = res.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
-                    let cache_read_tok = res.usage.as_ref().map(|u| u.cache_read_tokens()).unwrap_or(0);
-                    let cache_write_tok = res.usage.as_ref().map(|u| u.cache_creation_tokens()).unwrap_or(0);
+                    let cache_read_tok = res
+                        .usage
+                        .as_ref()
+                        .map(|u| u.cache_read_tokens())
+                        .unwrap_or(0);
+                    let cache_write_tok = res
+                        .usage
+                        .as_ref()
+                        .map(|u| u.cache_creation_tokens())
+                        .unwrap_or(0);
 
                     let _ = journal.append_assistant_message(
                         &synth_text,
@@ -1115,43 +1243,32 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                     ));
                 }
                 Err(e) => {
-                    warn!("Failed to stream final synthesis at max steps: {}", e);
-                    let fallback_text = format!(
-                        "⚠️ 本轮已达{}（{}）。以上为已完成的阶段性探索，你可以发送“继续”指令让助手接着处理。",
-                        why, used
-                    );
-                    last_assistant_text = fallback_text.clone();
-                    let _ = journal.append_assistant_message(
-                        &fallback_text,
-                        "",
-                        &[],
-                        &model_cfg.provider,
-                        &model_cfg.id,
-                        0,
-                        0,
-                        0,
-                        0,
-                        "stop",
-                    );
-                    let asst_now = chrono::Utc::now().timestamp_millis();
-                    let _ = self.event_tx.send((
-                        session_id.to_string(),
-                        json!({
-                            "type": "message_end",
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": fallback_text }],
-                                "timestamp": asst_now
-                            }
-                        }),
-                    ));
+                    return Err(anyhow::anyhow!("final synthesis failed: {}", e));
                 }
             }
         }
 
+        if cancel_token.is_cancelled() {
+            let _ = self.event_tx.send((
+                session_id.to_string(),
+                json!({ "type": "stream_error", "error": "turn cancelled" }),
+            ));
+            let _ = self
+                .event_tx
+                .send((session_id.to_string(), json!({ "type": "turn_end" })));
+            let _ = self
+                .event_tx
+                .send((session_id.to_string(), json!({ "type": "agent_settled" })));
+            return Err(anyhow::anyhow!("turn cancelled"));
+        }
+
         // 5. Emit turn_end and agent_settled
-        let _ = self.event_tx.send((session_id.to_string(), json!({ "type": "turn_end" })));
-        let _ = self.event_tx.send((session_id.to_string(), json!({ "type": "agent_settled" })));
+        let _ = self
+            .event_tx
+            .send((session_id.to_string(), json!({ "type": "turn_end" })));
+        let _ = self
+            .event_tx
+            .send((session_id.to_string(), json!({ "type": "agent_settled" })));
 
         // 6. Trigger offline Jev dreaming in background
         let jev_bg = self.tool_registry.jev.clone();
@@ -1164,7 +1281,8 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         // 7. Trigger Autonomous Memory Stage 1 thread extraction. Sampled rather
         // than per-turn, and skipped for casual chatter: it re-summarizes the whole
         // session with an LLM call, so firing it every turn was pure overhead.
-        if (turn_number == 1 || turn_number.is_multiple_of(BACKGROUND_TURN_INTERVAL))
+        if !self.tool_registry.read_only
+            && (turn_number == 1 || turn_number.is_multiple_of(BACKGROUND_TURN_INTERVAL))
             && !crate::memory_worker::is_casual_noise(user_prompt)
         {
             let sid = session_id.to_string();
@@ -1180,7 +1298,8 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                     &prompt_str,
                     &answer_for_mem,
                     Some((&llm_client_mem, &model_cfg_mem)),
-                ).await;
+                )
+                .await;
             });
         }
 
@@ -1195,13 +1314,23 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
             let llm_client = self.llm_client.clone();
             let model_for_title = model_cfg.clone();
             tokio::spawn(async move {
-                if let Ok(refined_title) = crate::title_summarizer::summarize_title_llm(&llm_client, &model_for_title, &prompt_title, &answer_title).await {
+                if let Ok(refined_title) = crate::title_summarizer::summarize_title_llm(
+                    &llm_client,
+                    &model_for_title,
+                    &prompt_title,
+                    &answer_title,
+                )
+                .await
+                {
                     if !refined_title.is_empty() && refined_title != "新对话" {
-                        let _ = event_tx_title.send((sid_title.clone(), serde_json::json!({
-                            "type": "session_renamed",
-                            "sessionId": sid_title,
-                            "name": refined_title,
-                        })));
+                        let _ = event_tx_title.send((
+                            sid_title.clone(),
+                            serde_json::json!({
+                                "type": "session_renamed",
+                                "sessionId": sid_title,
+                                "name": refined_title,
+                            }),
+                        ));
                     }
                 }
             });
@@ -1253,9 +1382,20 @@ mod tests {
             Some(crate::protocol::ChatContent::Text(t)) => t.clone(),
             _ => String::new(),
         };
-        assert!(text_of(&messages[2]).contains("已折叠"), "oldest result should be folded");
-        assert_eq!(text_of(&messages[4]).chars().count(), 2000, "recent result must be intact");
-        assert_eq!(text_of(&messages[6]).chars().count(), 2000, "newest result must be intact");
+        assert!(
+            text_of(&messages[2]).contains("已折叠"),
+            "oldest result should be folded"
+        );
+        assert_eq!(
+            text_of(&messages[4]).chars().count(),
+            2000,
+            "recent result must be intact"
+        );
+        assert_eq!(
+            text_of(&messages[6]).chars().count(),
+            2000,
+            "newest result must be intact"
+        );
     }
 
     #[test]
@@ -1269,19 +1409,27 @@ mod tests {
 
         let mut messages = vec![
             ChatMessage::user("go"),
-            older,               // before the last two results -> folded
+            older, // before the last two results -> folded
             tool_result_of(500),
             assistant_with_tool_call(),
             tool_result_of(500),
-            recent,              // after the cutoff -> kept
+            recent, // after the cutoff -> kept
             tool_result_of(500),
         ];
         AgentLoop::compact_inflight_messages(&mut messages);
 
         let older_r = messages[1].reasoning_content.as_ref().unwrap();
-        assert!(older_r.contains("已省略"), "older reasoning should be folded");
+        assert!(
+            older_r.contains("已省略"),
+            "older reasoning should be folded"
+        );
         assert_eq!(
-            messages[5].reasoning_content.as_ref().unwrap().chars().count(),
+            messages[5]
+                .reasoning_content
+                .as_ref()
+                .unwrap()
+                .chars()
+                .count(),
             9_000,
             "recent reasoning must stay intact"
         );
@@ -1310,7 +1458,8 @@ mod tests {
         assert!(ok);
         assert_eq!(out, text_approved);
 
-        let text_rejected = "STATUS: REJECTED\nDEFECTS:\n- [Null pointer]: Line 42 does not check None.";
+        let text_rejected =
+            "STATUS: REJECTED\nDEFECTS:\n- [Null pointer]: Line 42 does not check None.";
         let (ok2, out2) = parse_review_output(text_rejected);
         assert!(!ok2);
         assert_eq!(out2, text_rejected);
@@ -1329,6 +1478,6 @@ mod tests {
 
         let text_normal = "Looks completely fine, all requirements met.";
         let (ok6, _) = parse_review_output(text_normal);
-        assert!(ok6);
+        assert!(!ok6);
     }
 }

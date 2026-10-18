@@ -1,15 +1,15 @@
 pub mod dag;
 
+use chrono::{DateTime, Utc};
+use cron::Schedule;
+use openpi_storage::{Storage, TaskRunRecord};
 use std::collections::HashMap;
 use std::fs::{create_dir_all, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use chrono::{DateTime, Utc};
-use cron::Schedule;
-use openpi_storage::{Storage, TaskRunRecord};
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use uuid::Uuid;
@@ -136,65 +136,118 @@ impl Scheduler {
     }
 
     pub fn trigger_task(&self, task_id: &str, trigger: &str) -> anyhow::Result<TaskRunRecord> {
-        let task = self.storage.get_task(task_id)?
-            .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
+        Ok(self.trigger_task_claimed(task_id, trigger)?.0)
+    }
 
+    pub fn trigger_task_claimed(
+        &self,
+        task_id: &str,
+        trigger: &str,
+    ) -> anyhow::Result<(TaskRunRecord, bool)> {
+        let task = self
+            .storage
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
         let run_id = format!("run-{}", Uuid::new_v4());
         let now = Utc::now().to_rfc3339();
-
         let run = TaskRunRecord {
             id: run_id.clone(),
             task_id: task.id.clone(),
             status: "running".into(),
             trigger: trigger.into(),
             created_at: now.clone(),
-            started_at: Some(now.clone()),
+            started_at: Some(now),
             finished_at: None,
             exit_code: None,
             result: None,
             error: None,
             attempt: Some(1),
         };
+        let claimed = self
+            .storage
+            .claim_task_run(&run, None, None, None)?
+            .ok_or_else(|| anyhow::anyhow!("Task is paused or unavailable"))?;
+        let is_new = claimed.id == run.id;
+        self.active_runs
+            .lock()
+            .unwrap()
+            .entry(claimed.id.clone())
+            .or_default();
+        info!(
+            "Triggered run {} for task '{}' ({})",
+            claimed.id, task.title, trigger
+        );
+        Ok((claimed, is_new))
+    }
 
-        self.storage.insert_run(&run)?;
-
-        // Register cancellation token
-        let token = CancellationToken::new();
-        let runs_map = self.active_runs.clone();
-        let rid = run_id.clone();
-        tokio::spawn(async move {
-            let mut map = runs_map.lock().await;
-            map.insert(rid, token);
-        });
-
-        info!("Triggered run {} for task '{}' ({})", run_id, task.title, trigger);
-        Ok(run)
+    pub fn trigger_due_task(
+        &self,
+        task_id: &str,
+        trigger: &str,
+    ) -> anyhow::Result<Option<TaskRunRecord>> {
+        let task = self
+            .storage
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let next = Self::compute_next_run(&task.schedule, now);
+        let kind = serde_json::from_str::<serde_json::Value>(&task.schedule)
+            .ok()
+            .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned));
+        let run = TaskRunRecord {
+            id: format!("run-{}", Uuid::new_v4()),
+            task_id: task.id,
+            status: "running".into(),
+            trigger: trigger.into(),
+            created_at: now_s.clone(),
+            started_at: Some(now_s.clone()),
+            finished_at: None,
+            exit_code: None,
+            result: None,
+            error: None,
+            attempt: Some(1),
+        };
+        let claimed = self.storage.claim_task_run(
+            &run,
+            Some(&now_s),
+            next.as_ref().map(DateTime::to_rfc3339).as_deref(),
+            (kind.as_deref() == Some("once")).then_some("completed"),
+        )?;
+        if let Some(ref r) = claimed {
+            self.active_runs
+                .lock()
+                .unwrap()
+                .entry(r.id.clone())
+                .or_default();
+        }
+        Ok(claimed)
     }
 
     pub async fn register_active_run(&self, run_id: &str, token: CancellationToken) {
-        let mut map = self.active_runs.lock().await;
+        let mut map = self.active_runs.lock().unwrap();
         map.insert(run_id.to_string(), token);
     }
 
     pub async fn unregister_active_run(&self, run_id: &str) {
-        let mut map = self.active_runs.lock().await;
+        let mut map = self.active_runs.lock().unwrap();
         map.remove(run_id);
     }
 
     pub async fn get_cancel_token(&self, run_id: &str) -> Option<CancellationToken> {
-        let map = self.active_runs.lock().await;
+        let map = self.active_runs.lock().unwrap();
         map.get(run_id).cloned()
     }
 
     pub async fn cancel_run(&self, run_id: &str) -> anyhow::Result<Option<TaskRunRecord>> {
-        {
-            let mut map = self.active_runs.lock().await;
-            if let Some(token) = map.remove(run_id) {
-                token.cancel();
-            }
-        }
-
+        // Persist cancellation before removing the token while holding the
+        // same lock, so a starting worker cannot recreate an uncancelled one.
+        let mut map = self.active_runs.lock().unwrap();
         let updated = self.storage.cancel_run(run_id)?;
+        if let Some(token) = map.remove(run_id) {
+            token.cancel();
+        }
+        drop(map);
 
         // Append cancellation notice to log if exists
         let mut writer = TaskLogWriter::new(run_id);
@@ -213,7 +266,8 @@ impl Scheduler {
     ) -> anyhow::Result<()> {
         self.unregister_active_run(run_id).await;
         let finished_at = Utc::now().to_rfc3339();
-        self.storage.update_run_finish(run_id, status, exit_code, result, error, &finished_at)?;
+        self.storage
+            .update_run_finish(run_id, status, exit_code, result, error, &finished_at)?;
         Ok(())
     }
 
@@ -236,7 +290,8 @@ impl Scheduler {
                     return Ok(next);
                 }
                 Some("once") => {
-                    self.storage.update_task_next_run(task_id, None, Some("completed"))?;
+                    self.storage
+                        .update_task_next_run(task_id, None, Some("completed"))?;
                     return Ok(None);
                 }
                 _ => {}
@@ -326,7 +381,10 @@ mod tests {
         assert_eq!(run.status, "running");
 
         // 3. Complete run
-        scheduler.complete_run(&run.id, "succeeded", 0, Some("Finished successfully"), None).await.unwrap();
+        scheduler
+            .complete_run(&run.id, "succeeded", 0, Some("Finished successfully"), None)
+            .await
+            .unwrap();
         let fetched_run = storage.get_run(&run.id).unwrap().unwrap();
         assert_eq!(fetched_run.status, "succeeded");
         assert_eq!(fetched_run.exit_code, Some(0));
@@ -336,5 +394,15 @@ mod tests {
         let run2 = scheduler.trigger_task("t-sched", "cron").unwrap();
         let cancelled = scheduler.cancel_run(&run2.id).await.unwrap().unwrap();
         assert_eq!(cancelled.status, "cancelled");
+
+        // A worker can return after cancel_run() has persisted the terminal
+        // state; completion must not resurrect it as succeeded.
+        scheduler
+            .complete_run(&run2.id, "succeeded", 0, Some("late"), None)
+            .await
+            .unwrap();
+        let still_cancelled = storage.get_run(&run2.id).unwrap().unwrap();
+        assert_eq!(still_cancelled.status, "cancelled");
+        assert_eq!(still_cancelled.exit_code, None);
     }
 }

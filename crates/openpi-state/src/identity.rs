@@ -34,7 +34,10 @@ impl Permission {
 
     /// 是否属于必须获得用户确认的高危操作
     pub fn requires_confirmation(&self) -> bool {
-        matches!(self, Self::DestructiveOperations | Self::CommunicateExternal)
+        matches!(
+            self,
+            Self::DestructiveOperations | Self::CommunicateExternal
+        )
     }
 }
 
@@ -92,7 +95,10 @@ impl AgentIdentity {
     /// 转换为 System Message 注入片段
     pub fn to_prompt_directive(&self) -> String {
         let mut out = String::with_capacity(512);
-        out.push_str(&format!("[Agent Identity: {} ({})]\n", self.name, self.role));
+        out.push_str(&format!(
+            "[Agent Identity: {} ({})]\n",
+            self.name, self.role
+        ));
         if !self.principles.is_empty() {
             out.push_str("Core Principles:\n");
             for p in &self.principles {

@@ -15,9 +15,23 @@ import type { AgentInstance } from "../../../types.ts";
 import { shortWorkspacePath } from "../../../lib/helpers.ts";
 import "../today/styles/today-os-dashboard.css";
 
+export function normalizeProjectSearch(value: string): string {
+return value.trim().toLocaleLowerCase().replace(/\s+/g, " ");
+}
+
+export function projectMatchesSearch(project: AgentInstance, query: string, title?: string): boolean {
+const normalizedQuery = normalizeProjectSearch(query);
+if (!normalizedQuery) return true;
+return [project.cwd, project.label, project.id, project.sessionId, title]
+.filter((value): value is string => Boolean(value))
+.some((value) => normalizeProjectSearch(value).includes(normalizedQuery));
+}
+
 interface ProjectsSurfaceProps {
 	projects?: AgentInstance[];
-	activeWorkspace?: string;
+		activeWorkspace?: string;
+		goalTitlesByWorkspace?: Record<string, string | undefined>;
+		conversationTitles?: Record<string, string | undefined>;
 	onOpenProject: (instanceId: string) => void;
 	onNewProjectSession: (workspace: string) => void;
 	onSelectProjectFolder: () => void;
@@ -25,7 +39,9 @@ interface ProjectsSurfaceProps {
 
 export function ProjectsSurface({
 	projects = [],
-	activeWorkspace,
+		activeWorkspace,
+		goalTitlesByWorkspace = {},
+		conversationTitles = {},
 	onOpenProject,
 	onNewProjectSession,
 	onSelectProjectFolder,
@@ -41,12 +57,15 @@ export function ProjectsSurface({
 		workspaceGroups.set(cwd, list);
 	}
 
-	const groups = Array.from(workspaceGroups.entries()).filter(([cwd]) => {
-		if (!search) return true;
-		return cwd.toLowerCase().includes(search.toLowerCase());
-	});
-
-	return (
+	const normalizedSearch = normalizeProjectSearch(search);
+const groups = Array.from(workspaceGroups.entries()).flatMap(([cwd, instances]) => {
+const workspaceMatches = normalizeProjectSearch(cwd).includes(normalizedSearch);
+const matchingInstances = normalizedSearch && !workspaceMatches
+	? instances.filter((instance) => projectMatchesSearch(instance, normalizedSearch, conversationTitles[instance.id]))
+: instances;
+return matchingInstances.length > 0 ? [[cwd, matchingInstances] as const] : [];
+});
+return (
 		<div style={{ flex: 1, height: "100%", overflowY: "auto", padding: "24px 32px", background: "var(--bg)", color: "var(--text)" }}>
 			{/* Top Hero Bar */}
 			<div
@@ -212,11 +231,15 @@ export function ProjectsSurface({
 							<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, fontSize: 11.5, background: "var(--bg-muted)", border: "1px solid var(--border-subtle)", padding: "10px", borderRadius: 8 }}>
 								<div>
 									<span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>GOALS (主线目标):</span>
-									<div style={{ color: "var(--text)", marginTop: 2 }}>Personal Agent OS · Reliability Layer</div>
+									<div style={{ color: "var(--text)", marginTop: 2 }}>
+										{goalTitlesByWorkspace[cwd] || "未关联目标"}
+									</div>
 								</div>
 								<div>
 									<span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>CONTEXT (环境与依赖):</span>
-									<div style={{ color: "var(--accent)", marginTop: 2 }}>Git Repository · Worktree · {instances.length} Sessions</div>
+									<div style={{ color: "var(--accent)", marginTop: 2 }}>
+										{shortWorkspacePath(cwd)} · {instances.length} 个会话
+									</div>
 								</div>
 							</div>
 
@@ -234,9 +257,10 @@ export function ProjectsSurface({
 							>
 								<span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>关联会话:</span>
 								{instances.slice(0, 3).map((inst) => (
-									<div
+									<button
 										key={inst.id}
-										onClick={() => onOpenProject(inst.id)}
+										type="button"
+onClick={() => onOpenProject(inst.id)}
 										style={{
 											display: "flex",
 											alignItems: "center",
@@ -255,7 +279,7 @@ export function ProjectsSurface({
 											{inst.label || inst.id}
 										</span>
 										<ChevronRight size={12} color="var(--text-tertiary)" />
-									</div>
+									</button>
 								))}
 							</div>
 
@@ -311,7 +335,7 @@ export function ProjectsSurface({
 				{groups.length === 0 && (
 					<div style={{ textAlign: "center", padding: "40px 20px", color: "var(--text-secondary)", gridColumn: "1 / -1" }}>
 						<Folder size={36} style={{ opacity: 0.4, marginBottom: 10 }} />
-						<p style={{ margin: 0, fontSize: 14 }}>暂无项目，点击右上角“打开新工程目录”开始！</p>
+<p style={{ margin: 0, fontSize: 14 }}>{normalizedSearch ? `没有匹配“${search.trim()}”的项目或会话` : "暂无项目，点击右上角“打开新工程目录”开始！"}</p>
 					</div>
 				)}
 			</div>

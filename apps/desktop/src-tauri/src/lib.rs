@@ -1,3 +1,4 @@
+pub mod composer_predictions;
 pub mod daemon_client;
 pub mod git_ops;
 pub mod ipc_handlers;
@@ -19,6 +20,9 @@ async fn openpi_invoke(
     channel: String,
     args: Value,
 ) -> Result<Value, String> {
+    if channel == "predict_next_message" {
+        return composer_predictions::predict(args).await;
+    }
     ipc_handlers::handle_invoke(app, (*client).clone(), channel, args).await
 }
 
@@ -56,7 +60,7 @@ pub fn run() {
 
                     // Smart Dynamic Island: Auto-show island on user turn start
                     let is_subagent = session_id.starts_with("subagent-");
-                    if !is_subagent {
+                    if island_native::is_supported() && !is_subagent {
                         if let Some(event_obj) = event.as_object() {
                             if let Some(ev_type) = event_obj.get("type").and_then(|v| v.as_str()) {
                                 if ev_type == "agent_start" || ev_type == "turn_start" {
@@ -84,9 +88,11 @@ pub fn run() {
             }
 
             // Configure OpenPI Island window at top-center of screen (starts hidden)
-            if let Some(island) = handle.get_webview_window("island") {
-                island_native::position_island_top_center(&island, 360.0, 44.0);
-                let _ = island.hide();
+            if island_native::is_supported() {
+                if let Some(island) = handle.get_webview_window("island") {
+                    island_native::position_island_top_center(&island, 360.0, 44.0);
+                    let _ = island.hide();
+                }
             }
 
             // Local control channel via ~/.openpi/desktop.cmd
@@ -146,6 +152,9 @@ pub fn run() {
                                     }
                                 }
                                 "island" => {
+                                    if !island_native::is_supported() {
+                                        continue;
+                                    }
                                     let arg = parts.get(1).copied().unwrap_or("");
                                     if arg == "expand" || arg == "open" {
                                         let _ = handle_cmd.emit("openpi:island-state", serde_json::json!({ "expanded": true }));
@@ -202,10 +211,12 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building openpi desktop tauri application")
-        .run(|app_handle, event| {
-            if let tauri::RunEvent::Reopen { .. } = event {
+        .run(|_app_handle, _event| {
+            // Reopen is a macOS-only event (Dock icon); other platforms use the tray.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
                 // Clicking Dock icon re-opens and focuses main window
-                if let Some(main) = app_handle.get_webview_window("main") {
+                if let Some(main) = _app_handle.get_webview_window("main") {
                     let _ = main.unminimize();
                     let _ = main.show();
                     let _ = main.set_focus();

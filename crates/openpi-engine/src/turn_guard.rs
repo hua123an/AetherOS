@@ -275,8 +275,14 @@ mod tests {
 
     #[test]
     fn fingerprint_distinguishes_commands_and_tools() {
-        assert_ne!(fingerprint("bash", &args("ls")), fingerprint("bash", &args("ls -la")));
-        assert_ne!(fingerprint("bash", &args("ls")), fingerprint("read", &args("ls")));
+        assert_ne!(
+            fingerprint("bash", &args("ls")),
+            fingerprint("bash", &args("ls -la"))
+        );
+        assert_ne!(
+            fingerprint("bash", &args("ls")),
+            fingerprint("read", &args("ls"))
+        );
     }
 
     #[test]

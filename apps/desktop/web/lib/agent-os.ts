@@ -51,13 +51,26 @@ export function buildAgentActivity(
 ): AgentActivityItem[] {
 	const raw: Array<{ ts: number; item: AgentActivityItem }> = [];
 	for (const card of actionCards) {
+		const execution = card.execution;
+		const when = execution?.finishedAt || execution?.startedAt || card.createdAt;
+		const detail = execution?.status === "failed"
+			? `失败：${execution.error || execution.result || "执行失败"}`
+			: execution?.status === "running"
+				? `执行中：${execution.result || card.actionType}`
+				: execution?.status === "succeeded"
+					? execution.result || "执行成功"
+					: card.status === "dismissed"
+						? "已忽略，无执行结果"
+						: card.status === "acted"
+							? "已提交执行（网关回执未单独回写到卡片）"
+							: card.summary;
 		raw.push({
-			ts: new Date(card.createdAt).getTime() || 0,
+			ts: new Date(when).getTime() || 0,
 			item: {
 				id: `card-${card.id}`,
-				time: formatClock(card.createdAt),
+				time: formatClock(when),
 				label: card.title,
-				detail: card.summary,
+				detail,
 				kind: "card",
 			},
 		});
@@ -123,18 +136,26 @@ function clockOf(iso?: string | null): number {
 }
 
 function cardDecision(card: ActionCardRecord): string {
+	if (card.status === "running") return "正在执行该建议（不会自动重试）";
+	if (card.status === "failed") return "该建议执行失败（不会自动重试）";
 	if (card.status === "acted") return "已通过统一网关执行该建议";
 	if (card.status === "dismissed") return "用户已忽略，归档不再提醒";
 	return "等待用户裁决（尚未执行）";
 }
 
 function cardAction(card: ActionCardRecord): string {
+	if (card.status === "running") return `正在执行动作：${card.actionType}`;
+	if (card.status === "failed") return `执行动作：${card.actionType}（失败）`;
 	if (card.status === "acted") return `执行动作：${card.actionType}`;
 	if (card.status === "dismissed") return "未执行任何动作";
 	return `建议动作：${card.actionType}（未执行）`;
 }
 
 function cardResult(card: ActionCardRecord): string {
+	if (card.execution?.status === "running") return card.execution.result || "执行中，尚无最终结果";
+	if (card.execution?.status === "failed") return `失败：${card.execution.error || card.execution.result || "执行失败"}`;
+	if (card.execution?.status === "succeeded") return card.execution.result || "执行成功";
+	if (card.status === "failed") return "失败：执行失败（未记录具体错误）";
 	if (card.status === "acted") return "已提交执行（网关回执未单独回写到卡片）";
 	if (card.status === "dismissed") return "已忽略，无执行结果";
 	return "尚无结果";
@@ -151,19 +172,21 @@ export function buildCausalChain(
 ): CausalChainEntry[] {
 	const rows: Array<{ ts: number; item: CausalChainEntry }> = [];
 
-	for (const card of actionCards) {
-		rows.push({
-			ts: clockOf(card.createdAt),
-			item: {
-				id: `card-${card.id}`,
-				time: formatClock(card.createdAt),
+		for (const card of actionCards) {
+			const execution = card.execution;
+			const when = execution?.finishedAt || execution?.startedAt || card.createdAt;
+			rows.push({
+				ts: clockOf(when),
+				item: {
+					id: `card-${card.id}`,
+					time: formatClock(when),
 				observed: card.title,
 				understood: card.summary || "（后端未附说明）",
 				decision: cardDecision(card),
 				action: cardAction(card),
 				result: cardResult(card),
 				source: "card",
-				pending: card.status === "open",
+					pending: card.status === "open",
 			},
 		});
 	}
@@ -239,14 +262,7 @@ export function useAgentOS(options: { taskRuns?: TaskRun[]; enabled?: boolean } 
 	const executeCard = useCallback(
 		async (card: ActionCardRecord): Promise<{ success: boolean; message: string }> => {
 			try {
-				const res = await desktopApi.executeThroughGateway(
-					actionCardPrompt(card),
-					`proactive:${card.actionType}`,
-				);
-				// 执行成功后归档卡片：否则同一条建议会一直挂在主屏上反复催。
-				if (res?.success) {
-					await desktopApi.dismissActionCard(card.id).catch(() => {});
-				}
+				const res = await desktopApi.executeActionCard(card.id);
 				await reload();
 				return { success: Boolean(res?.success), message: res?.message ?? "" };
 			} catch (error) {
@@ -259,7 +275,8 @@ export function useAgentOS(options: { taskRuns?: TaskRun[]; enabled?: boolean } 
 	const dismissCard = useCallback(
 		async (card: ActionCardRecord): Promise<boolean> => {
 			try {
-				await desktopApi.dismissActionCard(card.id);
+				const res = await desktopApi.dismissActionCard(card.id);
+				if (!res?.success) return false;
 			} catch {
 				return false;
 			}

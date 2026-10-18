@@ -2954,6 +2954,7 @@ dependencies = [
  "openpi-state",
  "openpi-storage",
  "openpi-tools",
+ "openpi-transport",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
@@ -2984,6 +2985,8 @@ dependencies = [
  "openpi-scheduler",
  "openpi-storage",
  "openpi-tools",
+ "openpi-transport",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sysinfo",
@@ -3153,13 +3156,27 @@ name = "openpi-tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "uuid",
  "walkdir",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "openpi-transport"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "socket2",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

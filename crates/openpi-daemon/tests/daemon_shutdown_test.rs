@@ -11,7 +11,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
+mod common;
 
 #[tokio::test]
 async fn shutdown_survives_the_client_hanging_up_immediately() {
@@ -20,9 +20,22 @@ async fn shutdown_survives_the_client_hanging_up_immediately() {
     // blows past.
     let tmp = std::env::temp_dir().join(format!("opi{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
-    let sock = tmp.join("s.sock");
+    let sock = common::endpoint("shutdown");
 
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_openpi-daemon"))
+    // Some workspace check/clippy invocations do not provide Cargo's binary
+    // environment variable. The validation pipeline builds the daemon first;
+    // its executable is beside the integration-test `deps` directory.
+    let daemon = option_env!("CARGO_BIN_EXE_openpi-daemon")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .expect("integration test executable")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("Cargo target profile directory")
+                .join(format!("openpi-daemon{}", std::env::consts::EXE_SUFFIX))
+        });
+    let mut child = tokio::process::Command::new(daemon)
         .env("OPENPI_DIR", &tmp)
         .env("OPENPI_SOCKET_PATH", &sock)
         .env("OPENPI_DB_PATH", tmp.join("openpi.db"))
@@ -36,30 +49,17 @@ async fn shutdown_survives_the_client_hanging_up_immediately() {
         .spawn()
         .expect("spawn openpi-daemon");
 
-    for _ in 0..100 {
-        if sock.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    if !sock.exists() {
-        match child.try_wait() {
-            Ok(Some(status)) => panic!("daemon exited early with {status} before listening"),
-            Ok(None) => panic!("daemon is running but never created its socket"),
-            Err(e) => panic!("could not check the daemon: {e}"),
-        }
-    }
-
+    let mut stream = common::connect(&sock).await;
     // Exactly what scripts/install-daemon.sh does: send, then hang up without
     // reading the reply.
     {
-        let mut stream = UnixStream::connect(&sock).await.expect("connect to socket");
         stream
             .write_all(b"{\"type\":\"shutdown\",\"id\":\"deploy\"}\n")
             .await
             .unwrap();
         stream.flush().await.unwrap();
     }
+    drop(stream);
 
     match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
         Ok(status) => {

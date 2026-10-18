@@ -104,7 +104,10 @@ impl SemanticRouter {
                 recommended_tier: tier,
                 confidence: (0.80 + (code_matches as f32) * 0.05).min(0.98),
                 requires_workspace: true,
-                reason: format!("Detected technical engineering keywords (score={})", code_matches),
+                reason: format!(
+                    "Detected technical engineering keywords (score={})",
+                    code_matches
+                ),
             };
         }
 

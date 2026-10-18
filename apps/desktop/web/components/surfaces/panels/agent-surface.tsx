@@ -34,14 +34,21 @@ export function AgentSurface({
 	onNavigate,
 }: AgentSurfaceProps) {
 	const [safety, setSafety] = useState<SafetyStatus | null>(initialSafety ?? null);
-	const [loading, setLoading] = useState(false);
+	const [loading, setLoading] = useState(!initialSafety);
+	const [loadError, setLoadError] = useState<string>();
 
 	const refreshSafety = async () => {
 		setLoading(true);
+		setLoadError(undefined);
 		try {
 			const s = await desktopApi.getSafetyStatus();
-			if (s) setSafety(s);
+			if (!s?.circuitState?.state) throw new Error("安全状态响应为空或不完整");
+			setSafety(s);
 		} catch (err) {
+			// A failed refresh invalidates the old reading: stale healthy data must
+			// never look like a current successful health check.
+			setSafety(null);
+			setLoadError(err instanceof Error ? err.message : String(err));
 			console.error("Failed to load safety status:", err);
 		} finally {
 			setLoading(false);
@@ -52,13 +59,18 @@ export function AgentSurface({
 		void refreshSafety();
 	}, []);
 
-	const circuitState = safety?.circuitState?.state || "healthy";
-	const isHealthy = circuitState.toLowerCase() === "healthy";
-	const consecutiveFailures = safety?.circuitState && "consecutive_failures" in safety.circuitState ? safety.circuitState.consecutive_failures : 0;
-	const personalUsed = safety?.budgetReport?.personal_used ?? 0;
-	const personalLimit = safety?.budgetReport?.personal_limit ?? 30000;
-	const executionUsed = safety?.budgetReport?.execution_used ?? 0;
-	const executionLimit = safety?.budgetReport?.execution_limit ?? 70000;
+	const circuitState = loading ? "正在读取" : safety?.circuitState?.state ?? "未知";
+	const isHealthy = !loading && safety?.circuitState?.state === "healthy";
+	const consecutiveFailures = !loading && safety?.circuitState
+		? "consecutive_failures" in safety.circuitState ? safety.circuitState.consecutive_failures
+			: safety.circuitState.state === "healthy" ? 0 : "未提供"
+		: "未知";
+	const budget = loading ? undefined : safety?.budgetReport;
+	const personalUsed = budget?.personal_used;
+	const personalLimit = budget?.personal_limit;
+	const executionUsed = budget?.execution_used;
+	const executionLimit = budget?.execution_limit;
+	const constraints = loading ? undefined : safety?.constraints;
 
 	return (
 		<div className="agent-surface-container" style={{
@@ -114,12 +126,18 @@ export function AgentSurface({
 				>
 					<RefreshCw size={13} className={loading ? "spin" : ""} />
 					<span>刷新状态</span>
-				</button>
-			</div>
+					</button>
+				</div>
 
-			{/* Grid Sections */}
-			<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: "16px" }}>
-				{/* 1. 当前焦点 & 承诺 */}
+				{loadError && (
+					<div role="alert" style={{ color: "var(--warn, #f97316)", fontSize: 12.5 }}>
+						安全状态获取失败，当前状态未知：{loadError}。请点击“刷新状态”重试。
+					</div>
+				)}
+
+				{/* Grid Sections */}
+				<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: "16px" }}>
+					{/* 1. 当前焦点 & 承诺 */}
 				<div style={{
 					background: "var(--bg-elevated)",
 					border: "1px solid var(--border)",
@@ -186,20 +204,26 @@ export function AgentSurface({
 							<div style={{ fontSize: "14px", fontWeight: 600, color: "var(--text)", marginTop: "2px" }}>
 								{consecutiveFailures}
 							</div>
+							</div>
+							<div style={{ background: "var(--bg-muted)", border: "1px solid var(--border-subtle)", padding: "10px 12px", borderRadius: "8px" }}>
+								<span style={{ fontSize: "11px", color: "var(--text-tertiary)" }}>事件总线队列</span>
+								<div style={{ fontSize: "14px", fontWeight: 600, color: "var(--text-secondary)", marginTop: "2px" }}>未知（未提供队列遥测）</div>
+							</div>
+							<div style={{ background: "var(--bg-muted)", border: "1px solid var(--border-subtle)", padding: "10px 12px", borderRadius: "8px" }}>
+								<span style={{ fontSize: "11px", color: "var(--text-tertiary)" }}>探针恢复</span>
+								<div style={{ fontSize: "14px", fontWeight: 600, color: "var(--text-secondary)", marginTop: "2px" }}>
+									{loading || !safety ? "未知" : safety.circuitState.state === "recovery"
+										? `${safety.circuitState.probe_successes} / ${safety.circuitState.required_successes} 次成功`
+										: "未处于恢复阶段"}
+								</div>
+							</div>
 						</div>
-						<div style={{ background: "var(--bg-muted)", border: "1px solid var(--border-subtle)", padding: "10px 12px", borderRadius: "8px" }}>
-							<span style={{ fontSize: "11px", color: "var(--text-tertiary)" }}>事件总线队列</span>
-							<div style={{ fontSize: "14px", fontWeight: 600, color: "var(--ok, #10b981)", marginTop: "2px" }}>正常 (0 积压)</div>
-						</div>
-						<div style={{ background: "var(--bg-muted)", border: "1px solid var(--border-subtle)", padding: "10px 12px", borderRadius: "8px" }}>
-							<span style={{ fontSize: "11px", color: "var(--text-tertiary)" }}>探针恢复</span>
-							<div style={{ fontSize: "14px", fontWeight: 600, color: "var(--text-secondary)", marginTop: "2px" }}>Canary Probing</div>
+						<div style={{ fontSize: "11px", color: "var(--text-tertiary)" }}>
+							{constraints
+								? `硬约束门禁：超时 ${constraints.timeoutMs}ms · 内存 ${constraints.memoryLimitMb}MB · 重试上限 ${constraints.retryBudget} · 工具轮次 ${constraints.toolCallLimit}`
+								: "硬约束门禁：未获取状态"}
 						</div>
 					</div>
-					<div style={{ fontSize: "11px", color: "var(--text-tertiary)" }}>
-						硬约束门禁：超时 ≤ 60s · 内存 ≤ 512MB · 重试上限 ≤ 2 · 工具轮次 ≤ 15
-					</div>
-				</div>
 
 				{/* 3. 分层资源预算 (Resource Budget) */}
 				<div style={{
@@ -221,33 +245,33 @@ export function AgentSurface({
 					{/* 30% 个人智能配额 */}
 					<div>
 						<div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", marginBottom: "4px" }}>
-							<span style={{ color: "var(--text)" }}>个人智能层 (30% 配额)</span>
-							<span style={{ color: "var(--text-secondary)", fontFamily: "monospace" }}>
-								{personalUsed.toLocaleString()} / {personalLimit.toLocaleString()} tok
-							</span>
-						</div>
-						<div style={{ height: "6px", background: "var(--border-subtle)", borderRadius: "3px", overflow: "hidden" }}>
-							<div style={{
-								width: `${Math.min(100, Math.round((personalUsed / (personalLimit || 1)) * 100))}%`,
-								height: "100%",
-								background: "var(--warn, #f97316)",
-							}} />
+								<span style={{ color: "var(--text)" }}>个人智能层 (30% 配额)</span>
+								<span style={{ color: "var(--text-secondary)", fontFamily: "monospace" }}>
+									{personalUsed?.toLocaleString() ?? "—"} / {personalLimit?.toLocaleString() ?? "—"} tok
+								</span>
+							</div>
+							<div style={{ height: "6px", background: "var(--border-subtle)", borderRadius: "3px", overflow: "hidden" }}>
+								<div style={{
+									width: `${Math.min(100, Math.round(((personalUsed ?? 0) / (personalLimit || 1)) * 100))}%`,
+									height: "100%",
+									background: "var(--warn, #f97316)",
+								}} />
 						</div>
 					</div>
 					{/* 70% 执行核心配额 */}
 					<div>
 						<div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", marginBottom: "4px" }}>
-							<span style={{ color: "var(--text)" }}>核心执行层 (70% 配额)</span>
-							<span style={{ color: "var(--text-secondary)", fontFamily: "monospace" }}>
-								{executionUsed.toLocaleString()} / {executionLimit.toLocaleString()} tok
-							</span>
-						</div>
-						<div style={{ height: "6px", background: "var(--border-subtle)", borderRadius: "3px", overflow: "hidden" }}>
-							<div style={{
-								width: `${Math.min(100, Math.round((executionUsed / (executionLimit || 1)) * 100))}%`,
-								height: "100%",
-								background: "var(--accent)",
-							}} />
+								<span style={{ color: "var(--text)" }}>核心执行层 (70% 配额)</span>
+								<span style={{ color: "var(--text-secondary)", fontFamily: "monospace" }}>
+									{executionUsed?.toLocaleString() ?? "—"} / {executionLimit?.toLocaleString() ?? "—"} tok
+								</span>
+							</div>
+							<div style={{ height: "6px", background: "var(--border-subtle)", borderRadius: "3px", overflow: "hidden" }}>
+								<div style={{
+									width: `${Math.min(100, Math.round(((executionUsed ?? 0) / (executionLimit || 1)) * 100))}%`,
+									height: "100%",
+									background: "var(--accent)",
+								}} />
 						</div>
 					</div>
 					<div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", color: "var(--text-tertiary)", marginTop: "2px" }}>

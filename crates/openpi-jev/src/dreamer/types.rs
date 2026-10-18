@@ -12,13 +12,9 @@ pub enum FailureClass {
         error_sample: String,
     },
     /// 致命的算法/逻辑级失败（如根本性数学矛盾、死锁、无法自洽的算法设计）
-    HardAlgorithmic {
-        reason: String,
-    },
+    HardAlgorithmic { reason: String },
     /// 运行环境或依赖设施问题（如 sandbox 崩溃、网络不可达）
-    EnvironmentFailure {
-        reason: String,
-    },
+    EnvironmentFailure { reason: String },
 }
 
 impl FailureClass {
@@ -47,8 +43,7 @@ pub enum ScheduleRole {
 }
 
 /// 任务情境分类（情境化分层做梦）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum TaskContext {
     /// 定位与修复 Bug（偏深度收敛利用）
     QuickFix,
@@ -60,7 +55,6 @@ pub enum TaskContext {
     #[default]
     General,
 }
-
 
 impl TaskContext {
     pub fn as_str(&self) -> &'static str {

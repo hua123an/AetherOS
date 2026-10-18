@@ -1,5 +1,8 @@
 use anyhow::{anyhow, Result};
 use openpi_proto::{ClientRequest, ServerMessage, ServerResponse};
+use openpi_transport::{
+    LocalReadHalf as OwnedReadHalf, LocalStream, LocalWriteHalf as OwnedWriteHalf,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7,25 +10,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{error, info, warn};
 
 pub fn openpi_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("OPENPI_DIR") {
-        PathBuf::from(p)
-    } else {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join(".openpi")
-    }
+    openpi_engine::config::openpi_dir()
 }
 
-pub fn socket_path() -> PathBuf {
-    if let Ok(p) = std::env::var("OPENPI_SOCKET_PATH") {
-        PathBuf::from(p)
-    } else {
-        openpi_dir().join("openpi.sock")
+pub fn socket_path() -> Result<String> {
+    match std::env::var("OPENPI_SOCKET_PATH") {
+        Ok(endpoint) => Ok(openpi_transport::endpoint_for_path(&endpoint)?),
+        Err(_) => Ok(openpi_transport::default_endpoint(&openpi_dir())?),
     }
 }
 
@@ -69,8 +64,25 @@ static DEFAULT_WS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 pub fn default_workspace() -> &'static str {
     DEFAULT_WS.get_or_init(|| {
-        openpi_engine::config::default_project_workspace().to_string_lossy().to_string()
+        openpi_engine::config::default_project_workspace()
+            .to_string_lossy()
+            .to_string()
     })
+}
+
+/// Only installed/bundled locations, never the current project or a developer's
+/// machine-specific path. The OS executable suffix is required on Windows.
+fn daemon_candidates(executable: &std::path::Path) -> Vec<PathBuf> {
+    let binary = format!("openpi-daemon{}", std::env::consts::EXE_SUFFIX);
+    let mut candidates = Vec::new();
+    if let Some(parent) = executable.parent() {
+        candidates.push(parent.join(binary));
+        #[cfg(target_os = "macos")]
+        candidates.push(parent.join("../Resources/openpi/bin/openpi-daemon"));
+    }
+    #[cfg(unix)]
+    candidates.push(PathBuf::from("/usr/local/bin/openpi-daemon"));
+    candidates
 }
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
@@ -150,34 +162,32 @@ impl DaemonClient {
             return Ok(());
         }
 
-        let sock = socket_path();
+        let sock = socket_path()?;
 
-        // 1. Try connecting if socket exists
-        let mut stream_opt = None;
-        if sock.exists() {
-            if let Ok(stream) = UnixStream::connect(&sock).await {
-                stream_opt = Some(stream);
+        // Named-pipe readiness is not observable with Path::exists(). Never
+        // unlink a failed endpoint here: only the server can validate staleness.
+        let mut stream_opt = match LocalStream::connect(&sock).await {
+            Ok(stream) => Some(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(error.into());
             }
-        }
-
-        // 2. If not connected, clean up stale socket and spawn daemon
+            Err(_) => None,
+        };
         if stream_opt.is_none() {
-            if sock.exists() {
-                let _ = std::fs::remove_file(&sock);
-            }
-            Self::try_spawn_daemon().await;
+            Self::try_spawn_daemon().await?;
 
             for _ in 0..25 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                if let Ok(stream) = UnixStream::connect(&sock).await {
+                if let Ok(stream) = LocalStream::connect(&sock).await {
                     stream_opt = Some(stream);
                     break;
                 }
             }
         }
 
-        let stream = stream_opt.ok_or_else(|| anyhow!("Failed to connect to openpi-daemon at {:?}", sock))?;
-        info!("Connected to OpenPI Daemon Unix Socket: {:?}", sock);
+        let stream = stream_opt
+            .ok_or_else(|| anyhow!("Failed to connect to openpi-daemon at {:?}", sock))?;
+        info!("Connected to OpenPI Daemon local IPC transport: {:?}", sock);
 
         let (read_half, write) = stream.into_split();
         *lock = Some(write);
@@ -193,22 +203,10 @@ impl DaemonClient {
         Ok(())
     }
 
-    async fn try_spawn_daemon() {
+    async fn try_spawn_daemon() -> Result<()> {
         info!("Attempting to spawn openpi-daemon...");
-        let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                candidates.push(parent.join("openpi-daemon"));
-                candidates.push(parent.join("../Resources/openpi/bin/openpi-daemon"));
-            }
-        }
-        candidates.push(PathBuf::from("/Applications/OpenPI.app/Contents/Resources/openpi/bin/openpi-daemon"));
-        candidates.push(PathBuf::from("/Users/huaan/openpi-next/target/release/openpi-daemon"));
-        candidates.push(PathBuf::from("/Users/huaan/openpi-next/dist/OpenPI-Tauri.app/Contents/MacOS/openpi-daemon"));
-        candidates.push(PathBuf::from("openpi-daemon"));
-        candidates.push(PathBuf::from("../../../target/release/openpi-daemon"));
-        candidates.push(PathBuf::from("../../../target/debug/openpi-daemon"));
-        candidates.push(PathBuf::from("/usr/local/bin/openpi-daemon"));
+        std::fs::create_dir_all(openpi_dir())?;
+        let candidates = daemon_candidates(&std::env::current_exe()?);
 
         for c in &candidates {
             if c.is_file() && c.exists() {
@@ -227,6 +225,8 @@ impl DaemonClient {
                     .unwrap_or_else(|_| std::process::Stdio::null());
 
                 if let Ok(_child) = tokio::process::Command::new(c)
+                    .env("OPENPI_DIR", openpi_dir())
+                    .env("OPENPI_SOCKET_PATH", socket_path()?)
                     .stdin(std::process::Stdio::null())
                     .stdout(log_file)
                     .stderr(err_file)
@@ -234,10 +234,13 @@ impl DaemonClient {
                 {
                     info!("Spawned daemon process from {:?}", c);
                     let _ = tokio::time::sleep(Duration::from_millis(500)).await;
-                    return;
+                    return Ok(());
                 }
             }
         }
+        Err(anyhow!(
+            "No bundled openpi-daemon executable was found or could be started"
+        ))
     }
 
     async fn reader_loop(
@@ -301,13 +304,15 @@ impl DaemonClient {
         for (_, tx) in p.drain() {
             let _ = tx.send(Err("Daemon disconnected".to_string()));
         }
-        let _ = event_tx.send((
-            "*".to_string(),
-            serde_json::json!({
-                "type": "stream_closed",
-                "reason": "daemon_disconnected"
-            })
-        )).await;
+        let _ = event_tx
+            .send((
+                "*".to_string(),
+                serde_json::json!({
+                    "type": "stream_closed",
+                    "reason": "daemon_disconnected"
+                }),
+            ))
+            .await;
     }
 
     pub async fn request(&self, req: ClientRequest) -> Result<Value, String> {
@@ -358,12 +363,9 @@ impl DaemonClient {
             return Ok(());
         }
 
-        let sock = socket_path();
-        if !sock.exists() {
-            return Err(anyhow!("Daemon socket does not exist (daemon sleeping)"));
-        }
+        let sock = socket_path()?;
 
-        if let Ok(stream) = UnixStream::connect(&sock).await {
+        if let Ok(stream) = LocalStream::connect(&sock).await {
             let (read_half, write) = stream.into_split();
             *lock = Some(write);
 
@@ -429,9 +431,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn daemon_lookup_uses_installed_sibling_not_project_directory() {
+        let install = std::env::temp_dir().join("openpi-install");
+        let candidates = daemon_candidates(
+            &install.join(format!("openpi-desktop{}", std::env::consts::EXE_SUFFIX)),
+        );
+        assert_eq!(
+            candidates[0],
+            install.join(format!("openpi-daemon{}", std::env::consts::EXE_SUFFIX))
+        );
+        assert!(candidates.iter().all(|path| path.is_absolute()));
+        assert!(candidates
+            .iter()
+            .all(|path| !path.to_string_lossy().contains("/Users/huaan/")));
+        assert!(candidates
+            .iter()
+            .all(|path| !path.to_string_lossy().contains("target/release")));
+    }
+
+    #[test]
     fn supervisor_restarts_a_missing_daemon_but_respects_a_deliberate_stop() {
-        assert!(should_restart(true, false), "a missing daemon must be brought back");
-        assert!(!should_restart(true, true), "a healthy daemon needs no action");
+        assert!(
+            should_restart(true, false),
+            "a missing daemon must be brought back"
+        );
+        assert!(
+            !should_restart(true, true),
+            "a healthy daemon needs no action"
+        );
         assert!(
             !should_restart(false, false),
             "an explicit stop_daemon must not be undone by the supervisor"

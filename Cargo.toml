@@ -8,6 +8,7 @@ members = [
     "crates/openpi-tools",
     "crates/openpi-security",
     "crates/openpi-daemon",
+    "crates/openpi-transport",
     "crates/openpi-jev",
     "crates/openpi-engine",
     "crates/openpi-gateway",

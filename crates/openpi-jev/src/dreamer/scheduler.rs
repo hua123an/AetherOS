@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
 use super::simulator::ReplaySimulator;
 use super::types::{DiscoveryNode, FailureClass};
+use std::collections::{HashMap, HashSet};
 
 /// 动态资产组合调度器（Dynamic Portfolio Scheduler）
 ///
@@ -40,7 +40,13 @@ impl DynamicPortfolioScheduler {
         }
 
         // 低 beta 下更严格止损；高 beta 下允许更多耐心
-        let required_patience = if self.beta > 0.7 { 5 } else if self.beta < 0.3 { 2 } else { 3 };
+        let required_patience = if self.beta > 0.7 {
+            5
+        } else if self.beta < 0.3 {
+            2
+        } else {
+            3
+        };
         if self.recent_best_scores.len() >= required_patience {
             let first = self.recent_best_scores[0];
             let last = *self.recent_best_scores.last().unwrap();
@@ -81,7 +87,8 @@ impl DynamicPortfolioScheduler {
         }
 
         // 按照得分降序排序深入利用候选
-        exploitation_candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        exploitation_candidates
+            .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
         // 3. 构建动态批次（动态分配 W 个 Worker）
         let mut selected_batch: Vec<String> = Vec::with_capacity(self.max_parallelism);

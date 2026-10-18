@@ -4,16 +4,32 @@
 //! touch the Tauri `AppHandle` and `island_native`, so they stay self-contained.
 
 use serde_json::{json, Value};
+#[cfg(target_os = "macos")]
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::process::Command;
 use sysinfo::System;
 use tauri::{AppHandle, Emitter, Manager};
+#[cfg(target_os = "macos")]
 use uuid::Uuid;
 
 /// Channels handled by this module.
 pub fn is_system_channel(channel: &str) -> bool {
-    matches!(channel, "system_get_telemetry" | "system_list_ports" | "system_kill_port" | "system_capture_screen" | "focus_main_window" | "set_island_expanded" | "open_main_from_island" | "toggle_island_window" | "show_island_window" | "hide_island_window" | "set_island_mouse_ignore")
+    matches!(
+        channel,
+        "system_get_telemetry"
+            | "system_list_ports"
+            | "system_kill_port"
+            | "system_capture_screen"
+            | "focus_main_window"
+            | "set_island_expanded"
+            | "open_main_from_island"
+            | "toggle_island_window"
+            | "show_island_window"
+            | "hide_island_window"
+            | "set_island_mouse_ignore"
+    )
 }
 
 pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> {
@@ -47,7 +63,7 @@ pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> 
                     let pid = parts[1];
                     let name = parts[8];
                     if let Some(idx) = name.rfind(':') {
-                        let port_str = &name[idx+1..];
+                        let port_str = &name[idx + 1..];
                         if let Ok(port) = port_str.parse::<u16>() {
                             ports.push(json!({
                                 "command": cmd,
@@ -64,27 +80,40 @@ pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> 
         "system_kill_port" => {
             let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
             if port > 0 {
-                let script = format!("kill -9 $(lsof -t -i:{} 2>/dev/null) 2>/dev/null || true", port);
+                let script = format!(
+                    "kill -9 $(lsof -t -i:{} 2>/dev/null) 2>/dev/null || true",
+                    port
+                );
                 let _ = Command::new("sh").args(["-c", &script]).output();
             }
             Ok(json!(true))
         }
 
         "system_capture_screen" => {
-            let tmp = format!("/tmp/openpi_cap_{}.png", Uuid::new_v4());
-            let _ = Command::new("screencapture").args(["-i", "-r", &tmp]).output();
-            if Path::new(&tmp).exists() {
-                let bytes = fs::read(&tmp).unwrap_or_default();
-                let _ = fs::remove_file(&tmp);
-                let b64 = format!("data:image/png;base64,{}", tauri::image::Image::from_bytes(&bytes).map(|_| "captured").unwrap_or(""));
-                Ok(json!({ "image": b64 }))
-            } else {
-                Ok(json!({ "image": null }))
+            #[cfg(not(target_os = "macos"))]
+            return Err("system_capture_screen is only supported on macOS".to_string());
+
+            #[cfg(target_os = "macos")]
+            {
+                let tmp = format!("/tmp/openpi_cap_{}.png", Uuid::new_v4());
+                let _ = Command::new("screencapture")
+                    .args(["-i", "-r", &tmp])
+                    .output();
+                if Path::new(&tmp).exists() {
+                    let bytes = fs::read(&tmp).unwrap_or_default();
+                    let _ = fs::remove_file(&tmp);
+                    let b64 = format!("data:image/png;base64,{}", {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    });
+                    Ok(json!({ "image": b64 }))
+                } else {
+                    Ok(json!({ "image": null }))
+                }
             }
         }
 
         // ── Window Controls ────────────────────────────────────────────────
-
         "focus_main_window" => {
             if let Some(main) = app.get_webview_window("main") {
                 let _ = main.show();
@@ -94,16 +123,29 @@ pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> 
         }
 
         "set_island_expanded" => {
-            let expanded = args.get("expanded").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mode = args.get("mode").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let _ = app.emit("openpi:island-state", serde_json::json!({ "expanded": expanded, "mode": mode }));
+            if !crate::island_native::is_supported() {
+                return Err(crate::island_native::unsupported_message());
+            }
+            let expanded = args
+                .get("expanded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let _ = app.emit(
+                "openpi:island-state",
+                serde_json::json!({ "expanded": expanded, "mode": mode }),
+            );
             // AppKit NSWindow mutations must happen on the main thread; async IPC
             // handlers run on a tokio worker, so marshal the layout call over.
             let app_island = app.clone();
             let _ = app.run_on_main_thread(move || {
                 if let Some(island) = app_island.get_webview_window("island") {
                     let mode_str = mode.as_deref();
-                    let is_expanded_state = expanded || mode_str == Some("expanded") || mode_str == Some("attention");
+                    let is_expanded_state =
+                        expanded || mode_str == Some("expanded") || mode_str == Some("attention");
                     let (w, h) = if is_expanded_state {
                         (560.0, 530.0)
                     } else {
@@ -120,6 +162,9 @@ pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> 
         }
 
         "open_main_from_island" => {
+            if !crate::island_native::is_supported() {
+                return Err(crate::island_native::unsupported_message());
+            }
             if let Some(main) = app.get_webview_window("main") {
                 let _ = main.unminimize();
                 let _ = main.show();
@@ -129,6 +174,9 @@ pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> 
         }
 
         "toggle_island_window" => {
+            if !crate::island_native::is_supported() {
+                return Err(crate::island_native::unsupported_message());
+            }
             let app_island = app.clone();
             let _ = app.run_on_main_thread(move || {
                 if let Some(island) = app_island.get_webview_window("island") {
@@ -146,6 +194,9 @@ pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> 
         }
 
         "show_island_window" => {
+            if !crate::island_native::is_supported() {
+                return Err(crate::island_native::unsupported_message());
+            }
             let app_island = app.clone();
             let _ = app.run_on_main_thread(move || {
                 if let Some(island) = app_island.get_webview_window("island") {
@@ -153,7 +204,10 @@ pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> 
                         let _ = island.show();
                         return;
                     }
-                    let _ = app_island.emit("openpi:island-state", serde_json::json!({ "expanded": false, "mode": "idle" }));
+                    let _ = app_island.emit(
+                        "openpi:island-state",
+                        serde_json::json!({ "expanded": false, "mode": "idle" }),
+                    );
                     crate::island_native::position_island_top_center(&island, 360.0, 44.0);
                     let _ = island.show();
                 }
@@ -162,6 +216,9 @@ pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> 
         }
 
         "hide_island_window" => {
+            if !crate::island_native::is_supported() {
+                return Err(crate::island_native::unsupported_message());
+            }
             if let Some(island) = app.get_webview_window("island") {
                 let _ = island.hide();
             }
@@ -169,7 +226,13 @@ pub fn handle(app: &AppHandle, op: &str, args: &Value) -> Result<Value, String> 
         }
 
         "set_island_mouse_ignore" => {
-            let ignore = args.get("ignore").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !crate::island_native::is_supported() {
+                return Err(crate::island_native::unsupported_message());
+            }
+            let ignore = args
+                .get("ignore")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let app_island = app.clone();
             let _ = app.run_on_main_thread(move || {
                 if let Some(island) = app_island.get_webview_window("island") {

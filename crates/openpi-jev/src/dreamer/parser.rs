@@ -1,6 +1,6 @@
-use regex::Regex;
 use super::tree::DiscoveryTree;
 use super::types::{DiscoveryNode, FailureClass, TaskContext};
+use regex::Regex;
 
 /// 会话日志与转录解析器：将历史执行序列解析为结构化的 DiscoveryTree
 pub struct SessionTreeParser {
@@ -122,8 +122,14 @@ impl SessionTreeParser {
     pub fn estimate_churn(&self, cmd: &str, output: &str) -> usize {
         // 1. 如果输出包含类似 "3 files changed, 25 insertions(+), 10 deletions(-)"
         if let Some(caps) = self.git_diff_stat_regex.captures(output) {
-            let ins: usize = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-            let del: usize = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            let ins: usize = caps
+                .get(1)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            let del: usize = caps
+                .get(2)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
             return ins + del;
         }
 
@@ -165,7 +171,11 @@ impl SessionTreeParser {
     }
 
     /// 从简单的执行历史记录构建发现树（多世界分支架构）
-    pub fn build_from_records(&self, root_id: &str, records: &[(String, String, bool)]) -> DiscoveryTree {
+    pub fn build_from_records(
+        &self,
+        root_id: &str,
+        records: &[(String, String, bool)],
+    ) -> DiscoveryTree {
         let mut tree = DiscoveryTree::new(root_id);
         let mut last_stable_parent = root_id.to_string();
         let mut current_branch = 0;
@@ -174,7 +184,14 @@ impl SessionTreeParser {
             let node_id = format!("{}_step_{}", root_id, idx + 1);
             let bounded = if output.len() > 65536 {
                 let head: String = output.chars().take(32768).collect();
-                let tail: String = output.chars().rev().take(32768).collect::<Vec<_>>().into_iter().rev().collect();
+                let tail: String = output
+                    .chars()
+                    .rev()
+                    .take(32768)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
                 format!("{}\n... [Output truncated] ...\n{}", head, tail)
             } else {
                 output.clone()
@@ -193,7 +210,8 @@ impl SessionTreeParser {
                 score,
                 fail_class.clone(),
                 100,
-            ).with_churn(churn);
+            )
+            .with_churn(churn);
 
             let _ = tree.add_node(node);
 
@@ -210,7 +228,10 @@ impl SessionTreeParser {
     }
 
     /// 直接从本地真实的 OpenPI 会话文件 (.openpi/sessions/*.jsonl) 构建发现树（多世界分支 DAG）
-    pub fn parse_openpi_session_file(&self, path: &std::path::Path) -> anyhow::Result<DiscoveryTree> {
+    pub fn parse_openpi_session_file(
+        &self,
+        path: &std::path::Path,
+    ) -> anyhow::Result<DiscoveryTree> {
         use std::io::BufRead;
 
         let file = std::fs::File::open(path)?;
@@ -242,7 +263,9 @@ impl SessionTreeParser {
                     if role == "user" {
                         if let Some(content_str) = msg.get("content").and_then(|c| c.as_str()) {
                             user_prompts.push(content_str.to_string());
-                        } else if let Some(content_arr) = msg.get("content").and_then(|c| c.as_array()) {
+                        } else if let Some(content_arr) =
+                            msg.get("content").and_then(|c| c.as_array())
+                        {
                             for item in content_arr {
                                 if let Some(txt) = item.get("text").and_then(|t| t.as_str()) {
                                     user_prompts.push(txt.to_string());
@@ -256,8 +279,14 @@ impl SessionTreeParser {
 
                     if role == "toolResult" {
                         step += 1;
-                        let tool_name = msg.get("toolName").and_then(|n| n.as_str()).unwrap_or("tool");
-                        let is_error = msg.get("isError").and_then(|e| e.as_bool()).unwrap_or(false);
+                        let tool_name = msg
+                            .get("toolName")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("tool");
+                        let is_error = msg
+                            .get("isError")
+                            .and_then(|e| e.as_bool())
+                            .unwrap_or(false);
 
                         // 提取文本内容
                         let mut output_text = String::new();
@@ -268,22 +297,35 @@ impl SessionTreeParser {
                                     output_text.push('\n');
                                 }
                             }
-                        } else if let Some(content_str) = msg.get("content").and_then(|c| c.as_str()) {
+                        } else if let Some(content_str) =
+                            msg.get("content").and_then(|c| c.as_str())
+                        {
                             output_text.push_str(content_str);
                         }
 
                         // 保护机制：将文本限制在 64KB 内，防止超大日志（如二进制/Base64）引发正则回溯与卡顿
                         let bounded_text = if output_text.len() > 65536 {
                             let head: String = output_text.chars().take(32768).collect();
-                            let tail: String = output_text.chars().rev().take(32768).collect::<Vec<_>>().into_iter().rev().collect();
-                            format!("{}\n... [Output truncated for replay analysis] ...\n{}", head, tail)
+                            let tail: String = output_text
+                                .chars()
+                                .rev()
+                                .take(32768)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect();
+                            format!(
+                                "{}\n... [Output truncated for replay analysis] ...\n{}",
+                                head, tail
+                            )
                         } else {
                             output_text
                         };
 
                         let fail_class = self.classify_failure(&bounded_text, is_error);
                         let score = self.estimate_score(&bounded_text, is_error);
-                        let churn = self.estimate_churn(&format!("tool:{}", tool_name), &bounded_text);
+                        let churn =
+                            self.estimate_churn(&format!("tool:{}", tool_name), &bounded_text);
                         let node_id = format!("{}_step_{}", root_id, step);
 
                         let node = DiscoveryNode::new(
@@ -296,7 +338,8 @@ impl SessionTreeParser {
                             score,
                             fail_class.clone(),
                             50,
-                        ).with_churn(churn);
+                        )
+                        .with_churn(churn);
 
                         let _ = tree.add_node(node);
 

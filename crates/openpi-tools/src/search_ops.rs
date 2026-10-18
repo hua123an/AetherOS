@@ -1,5 +1,4 @@
 use anyhow::Result;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -69,7 +68,8 @@ impl SearchOps {
         limit: usize,
     ) -> Vec<String> {
         let root_path = root.as_ref();
-        let q = query.trim().to_lowercase();
+        let q = query.trim();
+
         let mut results = Vec::new();
         let max_results = limit.clamp(1, 100);
         let depth = max_depth.clamp(1, 10);
@@ -82,15 +82,24 @@ impl SearchOps {
             .filter_map(|e| e.ok())
         {
             if entry.file_type().is_file() {
-                let file_name = entry.file_name().to_string_lossy().to_lowercase();
+                let file_name = entry.file_name().to_string_lossy().to_string();
                 let rel_path = entry
                     .path()
                     .strip_prefix(root_path)
                     .unwrap_or_else(|_| entry.path())
                     .to_string_lossy()
                     .to_string();
-
-                if q.is_empty() || file_name.contains(&q) || rel_path.to_lowercase().contains(&q) {
+                let file_name_lower = file_name.to_lowercase();
+                let rel_path_lower = rel_path.to_lowercase();
+                let pattern = q.to_lowercase();
+                let plain = !pattern.contains('*') && !pattern.contains('?');
+                let matches = pattern.is_empty()
+                    || Self::glob_match(&file_name_lower, &pattern)
+                    || Self::glob_match(&rel_path_lower, &pattern)
+                    || (plain
+                        && (file_name_lower == pattern
+                            || file_name_lower.starts_with(&(pattern.clone() + "."))));
+                if matches {
                     results.push(rel_path);
                     if results.len() >= max_results {
                         break;
@@ -109,11 +118,28 @@ impl SearchOps {
         file_extension: Option<&str>,
         max_results: usize,
     ) -> Result<SearchResult> {
+        Self::grep_search_mode(root, pattern, file_extension, max_results, false)
+    }
+
+    pub fn grep_search_mode<P: AsRef<Path>>(
+        root: P,
+        pattern: &str,
+        file_extension: Option<&str>,
+        max_results: usize,
+        is_regex: bool,
+    ) -> Result<SearchResult> {
         let root_path = root.as_ref();
         let limit = max_results.clamp(1, 80);
 
-        let regex = Regex::new(&format!("(?i){}", pattern))
-            .or_else(|_| Regex::new(&regex::escape(pattern)))?;
+        let regex = if is_regex {
+            regex::RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .build()?
+        } else {
+            regex::RegexBuilder::new(&regex::escape(pattern))
+                .case_insensitive(true)
+                .build()?
+        };
 
         let mut matches = Vec::new();
         let mut is_truncated = false;
@@ -144,7 +170,7 @@ impl SearchOps {
 
             // Skip files larger than 1.5MB
             if let Ok(meta) = entry.metadata() {
-                if meta.len() > 1_500_000 || meta.len() == 0 {
+                if meta.len() > 1_500_000 {
                     continue;
                 }
             }
@@ -165,16 +191,15 @@ impl SearchOps {
                 for (line_idx, line_res) in reader.lines().enumerate() {
                     if let Ok(line) = line_res {
                         if regex.is_match(&line) {
+                            if matches.len() >= limit {
+                                is_truncated = true;
+                                break;
+                            }
                             matches.push(GrepMatch {
                                 file_path: rel_path.clone(),
                                 line_number: line_idx + 1,
                                 line_content: line.trim().to_string(),
                             });
-
-                            if matches.len() >= limit {
-                                is_truncated = true;
-                                break;
-                            }
                         }
                     }
                 }
@@ -194,6 +219,21 @@ impl SearchOps {
         })
     }
 
+    fn glob_match(text: &str, pattern: &str) -> bool {
+        fn rec(t: &[u8], p: &[u8]) -> bool {
+            if p.is_empty() {
+                return t.is_empty();
+            }
+            if p[0] == b'*' {
+                return rec(t, &p[1..]) || (!t.is_empty() && rec(&t[1..], p));
+            }
+            !t.is_empty()
+                && (p[0] == b'?' || p[0].eq_ignore_ascii_case(&t[0]))
+                && rec(&t[1..], &p[1..])
+        }
+        rec(text.as_bytes(), pattern.as_bytes())
+    }
+
     fn is_binary_file(path: &Path) -> bool {
         let mut buf = [0u8; 512];
         if let Ok(mut file) = File::open(path) {
@@ -211,13 +251,65 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn glob_patterns_match_relative_paths_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("Src/Nested")).unwrap();
+        fs::write(dir.path().join("Src/Nested/README.RS"), "").unwrap();
+        assert_eq!(
+            SearchOps::find_files(dir.path(), "src/*.rs", 5, 10),
+            vec!["Src/Nested/README.RS"]
+        );
+        assert_eq!(
+            SearchOps::find_files(dir.path(), "*.RS", 5, 10),
+            vec!["Src/Nested/README.RS"]
+        );
+    }
+
+    #[test]
+    fn regex_search_preserves_regex_and_reports_exact_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("data.txt"),
+            "zero
+one
+two
+",
+        )
+        .unwrap();
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let result =
+            SearchOps::grep_search_mode(dir.path(), r"^(one|two)$", Some("txt"), 2, true).unwrap();
+        assert_eq!(result.total_matches, 2);
+        assert!(!result.is_truncated);
+        assert_eq!(result.matches[0].line_number, 2);
+        let result =
+            SearchOps::grep_search_mode(dir.path(), r"^.+$", Some("txt"), 1, true).unwrap();
+        assert_eq!(result.total_matches, 1);
+        assert!(result.is_truncated);
+    }
+
+    #[test]
     fn test_search_ops() {
-        let tmp = std::env::temp_dir().join(format!("test_search_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let tmp = std::env::temp_dir().join(format!(
+            "test_search_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let src_dir = tmp.join("src");
         fs::create_dir_all(&src_dir).unwrap();
 
-        fs::write(src_dir.join("main.rs"), "fn main() {\n    println!(\"Hello World\");\n}\n").unwrap();
-        fs::write(src_dir.join("lib.rs"), "pub fn compute_sum() -> i32 {\n    42\n}\n").unwrap();
+        fs::write(
+            src_dir.join("main.rs"),
+            "fn main() {\n    println!(\"Hello World\");\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            "pub fn compute_sum() -> i32 {\n    42\n}\n",
+        )
+        .unwrap();
 
         // Test find_files
         let files = SearchOps::find_files(&tmp, "main", 3, 10);
@@ -228,7 +320,9 @@ mod tests {
         let grep_res = SearchOps::grep_search(&tmp, "compute_sum", None, 10).unwrap();
         assert_eq!(grep_res.total_matches, 1);
         assert_eq!(grep_res.matches[0].line_number, 1);
-        assert!(grep_res.matches[0].line_content.contains("pub fn compute_sum"));
+        assert!(grep_res.matches[0]
+            .line_content
+            .contains("pub fn compute_sum"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

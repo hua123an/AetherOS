@@ -1,7 +1,7 @@
 use petgraph::algo::toposort;
 use petgraph::graph::{DiGraph, NodeIndex};
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,7 +37,10 @@ impl DagEngine {
 
         for step in steps {
             for dep in &step.depends_on {
-                if let (Some(&parent), Some(&child)) = (engine.node_indices.get(dep), engine.node_indices.get(&step.id)) {
+                if let (Some(&parent), Some(&child)) = (
+                    engine.node_indices.get(dep),
+                    engine.node_indices.get(&step.id),
+                ) {
                     engine.graph.add_edge(parent, child, ());
                 } else {
                     anyhow::bail!("Step {} depends on unknown step {}", step.id, dep);
@@ -51,7 +54,10 @@ impl DagEngine {
     /// Topologically sorts the steps into executable sequence
     pub fn plan_execution(&self) -> Result<Vec<TaskStep>, String> {
         match toposort(&self.graph, None) {
-            Ok(nodes) => Ok(nodes.into_iter().map(|idx| self.graph[idx].clone()).collect()),
+            Ok(nodes) => Ok(nodes
+                .into_iter()
+                .map(|idx| self.graph[idx].clone())
+                .collect()),
             Err(_) => Err("Cycle detected in DAG task steps".to_string()),
         }
     }

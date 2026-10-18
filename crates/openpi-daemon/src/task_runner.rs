@@ -8,6 +8,76 @@ use tracing::{error, info, warn};
 
 use crate::supervisor::Supervisor;
 
+async fn complete_initialization_failure(
+    scheduler: &Scheduler,
+    run_id: &str,
+    task_id: &str,
+    error: &str,
+) {
+    if let Err(e) = scheduler
+        .complete_run(run_id, "failed", 1, None, Some(error))
+        .await
+    {
+        warn!(
+            "Failed to record initialization failure for run {}: {}",
+            run_id, e
+        );
+    }
+    if let Err(e) = scheduler.advance_task_schedule(task_id) {
+        warn!(
+            "Failed to advance schedule for task {} after initialization failure: {}",
+            task_id, e
+        );
+    }
+}
+
+fn broadcast_persisted_completion(
+    storage: &Storage,
+    event_tx: &tokio::sync::broadcast::Sender<(String, serde_json::Value)>,
+    run_id: &str,
+    task_id: &str,
+    task_title: &str,
+    summary: Option<&str>,
+    error: Option<&str>,
+) {
+    let run = match storage.get_run(run_id) {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            warn!("Cannot broadcast completion for missing run {}", run_id);
+            return;
+        }
+        Err(e) => {
+            warn!("Cannot read persisted status for run {}: {}", run_id, e);
+            return;
+        }
+    };
+    let status = run.status.as_str();
+    if status.is_empty() {
+        warn!(
+            "Cannot broadcast completion for run {} with empty persisted status",
+            run_id
+        );
+        return;
+    }
+    let mut event = json!({
+        "type": "task_run_completed",
+        "runId": run_id,
+        "taskId": task_id,
+        "taskTitle": task_title,
+        "status": status
+    });
+    if status == "succeeded" {
+        if let Some(summary) = summary {
+            event["summary"] = json!(summary);
+        }
+    } else if status == "failed" {
+        if let Some(error) = error {
+            event["error"] = json!(error);
+        }
+    }
+    let _ = event_tx.send(("task-scheduler".to_string(), event));
+}
+
 /// 异步执行具体的任务运行实例
 pub async fn execute_task_run(
     task: TaskRecord,
@@ -19,19 +89,47 @@ pub async fn execute_task_run(
 ) {
     let run_id = run.id.clone();
     let task_id = task.id.clone();
+    // 获取并绑定取消令牌；缺失令牌绝不创建替代令牌继续执行。
+    let cancel_token = match scheduler.get_cancel_token(&run_id).await {
+        Some(token) => token,
+        None => {
+            match storage.get_run(&run_id) {
+                Ok(Some(persisted)) if persisted.status == "cancelled" => {
+                    broadcast_persisted_completion(
+                        &storage,
+                        &supervisor.event_tx,
+                        &run_id,
+                        &task_id,
+                        &task.title,
+                        None,
+                        None,
+                    );
+                    return;
+                }
+                Ok(Some(persisted)) => {
+                    let err_msg = format!(
+                        "Cannot start task run {}: active cancellation token missing (persisted status: {})",
+                        run_id, persisted.status
+                    );
+                    error!("{}", err_msg);
+                    complete_initialization_failure(&scheduler, &run_id, &task_id, &err_msg).await;
+                    broadcast_persisted_completion(
+                        &storage,
+                        &supervisor.event_tx,
+                        &run_id,
+                        &task_id,
+                        &task.title,
+                        None,
+                        Some(&err_msg),
+                    );
+                }
+                Ok(None) => warn!("Cannot start missing task run {}", run_id),
+                Err(e) => warn!("Cannot read persisted task run {}: {}", run_id, e),
+            }
+            return;
+        }
+    };
     let mut log_writer = TaskLogWriter::new(&run_id);
-
-    // 获取并绑定取消令牌
-    let cancel_token = scheduler.get_cancel_token(&run_id).await.unwrap_or_else(|| {
-        let t = CancellationToken::new();
-        let s = scheduler.clone();
-        let rid = run_id.clone();
-        let t_clone = t.clone();
-        tokio::spawn(async move {
-            s.register_active_run(&rid, t_clone).await;
-        });
-        t
-    });
 
     log_writer.write_stdout(&format!(
         "=== [Task Run Started] ===\nTask: {} ({})\nRun ID: {}\nTrigger: {}\nStarted At: {}\n\n",
@@ -53,62 +151,66 @@ pub async fn execute_task_run(
         }),
     ));
 
-    let cwd = task.cwd.clone().unwrap_or_else(|| {
-        std::env::var("HOME").unwrap_or_else(|_| ".".to_string())
-    });
+    let cwd = task
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| ".".to_string()));
     let task_session_id = format!("task-session-{}", run_id);
 
     // 创建专属临时会话（in_memory: true，避免干扰常规桌面历史）
-    let session_res = supervisor.create_session(
-        task_session_id.clone(),
-        cwd.clone(),
-        SessionMode::Code,
-        task.model.clone(),
-        Some(format!("Scheduled Task: {}", task.title)),
-        Some(true),
-    ).await;
+    let session_res = supervisor
+        .create_session(
+            task_session_id.clone(),
+            cwd.clone(),
+            SessionMode::Code,
+            task.model.clone(),
+            Some(format!("Scheduled Task: {}", task.title)),
+            Some(true),
+        )
+        .await;
 
     if let Err(e) = session_res {
         let err_msg = format!("Failed to create task session: {}", e);
         error!("{}", err_msg);
         log_writer.write_stderr(&format!("[Error] {}\n", err_msg));
-        let _ = scheduler.complete_run(&run_id, "failed", 1, None, Some(&err_msg)).await;
-        let _ = supervisor.event_tx.send((
-            "task-scheduler".to_string(),
-            json!({
-                "type": "task_run_completed",
-                "runId": run_id,
-                "taskId": task_id,
-                "taskTitle": task.title,
-                "status": "failed",
-                "error": err_msg
-            }),
-        ));
+        complete_initialization_failure(&scheduler, &run_id, &task_id, &err_msg).await;
+        broadcast_persisted_completion(
+            &storage,
+            &supervisor.event_tx,
+            &run_id,
+            &task_id,
+            &task.title,
+            None,
+            Some(&err_msg),
+        );
         return;
     }
 
-    if let Err(e) = supervisor.ensure_process(&task_session_id, &pi_cli_path).await {
+    if let Err(e) = supervisor
+        .ensure_process(&task_session_id, &pi_cli_path)
+        .await
+    {
         let err_msg = format!("Failed to ensure session process: {}", e);
         error!("{}", err_msg);
         log_writer.write_stderr(&format!("[Error] {}\n", err_msg));
         let _ = supervisor.delete_session(&task_session_id).await;
-        let _ = scheduler.complete_run(&run_id, "failed", 1, None, Some(&err_msg)).await;
-        let _ = supervisor.event_tx.send((
-            "task-scheduler".to_string(),
-            json!({
-                "type": "task_run_completed",
-                "runId": run_id,
-                "taskId": task_id,
-                "taskTitle": task.title,
-                "status": "failed",
-                "error": err_msg
-            }),
-        ));
+        complete_initialization_failure(&scheduler, &run_id, &task_id, &err_msg).await;
+        broadcast_persisted_completion(
+            &storage,
+            &supervisor.event_tx,
+            &run_id,
+            &task_id,
+            &task.title,
+            None,
+            Some(&err_msg),
+        );
         return;
     }
 
     // 检查是否有 DAG Steps
-    let steps: Vec<TaskStep> = task.steps.as_ref()
+    let steps: Vec<TaskStep> = task
+        .steps
+        .as_ref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
@@ -120,7 +222,8 @@ pub async fn execute_task_run(
             &supervisor,
             &mut log_writer,
             cancel_token.clone(),
-        ).await
+        )
+        .await
     } else {
         // 多步骤 DAG 拓扑排序执行
         execute_dag_steps(
@@ -131,7 +234,8 @@ pub async fn execute_task_run(
             &storage,
             &mut log_writer,
             cancel_token.clone(),
-        ).await
+        )
+        .await
     };
 
     // 清理临时会话
@@ -141,48 +245,52 @@ pub async fn execute_task_run(
     // 回写最终结果并广播给前端与灵动岛
     if cancel_token.is_cancelled() {
         log_writer.write_stderr("\n=== [Task Run Cancelled] ===\n");
-        let _ = scheduler.complete_run(&run_id, "cancelled", 130, None, Some("Cancelled by user")).await;
-        let _ = supervisor.event_tx.send((
-            "task-scheduler".to_string(),
-            json!({
-                "type": "task_run_completed",
-                "runId": run_id,
-                "taskId": task_id,
-                "taskTitle": task.title,
-                "status": "cancelled"
-            }),
-        ));
+        let _ = scheduler
+            .complete_run(&run_id, "cancelled", 130, None, Some("Cancelled by user"))
+            .await;
+        broadcast_persisted_completion(
+            &storage,
+            &supervisor.event_tx,
+            &run_id,
+            &task_id,
+            &task.title,
+            None,
+            None,
+        );
     } else {
         match exec_result {
             Ok(summary) => {
-                log_writer.write_stdout(&format!("\n=== [Task Run Succeeded] ===\nSummary:\n{}\n", summary));
-                let _ = scheduler.complete_run(&run_id, "succeeded", 0, Some(&summary), None).await;
-                let _ = supervisor.event_tx.send((
-                    "task-scheduler".to_string(),
-                    json!({
-                        "type": "task_run_completed",
-                        "runId": run_id,
-                        "taskId": task_id,
-                        "taskTitle": task.title,
-                        "status": "succeeded",
-                        "summary": summary
-                    }),
+                log_writer.write_stdout(&format!(
+                    "\n=== [Task Run Succeeded] ===\nSummary:\n{}\n",
+                    summary
                 ));
+                let _ = scheduler
+                    .complete_run(&run_id, "succeeded", 0, Some(&summary), None)
+                    .await;
+                broadcast_persisted_completion(
+                    &storage,
+                    &supervisor.event_tx,
+                    &run_id,
+                    &task_id,
+                    &task.title,
+                    Some(&summary),
+                    None,
+                );
             }
             Err(err) => {
                 log_writer.write_stderr(&format!("\n=== [Task Run Failed] ===\nError: {}\n", err));
-                let _ = scheduler.complete_run(&run_id, "failed", 1, None, Some(&err)).await;
-                let _ = supervisor.event_tx.send((
-                    "task-scheduler".to_string(),
-                    json!({
-                        "type": "task_run_completed",
-                        "runId": run_id,
-                        "taskId": task_id,
-                        "taskTitle": task.title,
-                        "status": "failed",
-                        "error": err
-                    }),
-                ));
+                let _ = scheduler
+                    .complete_run(&run_id, "failed", 1, None, Some(&err))
+                    .await;
+                broadcast_persisted_completion(
+                    &storage,
+                    &supervisor.event_tx,
+                    &run_id,
+                    &task_id,
+                    &task.title,
+                    None,
+                    Some(&err),
+                );
             }
         }
     }
@@ -211,17 +319,23 @@ async fn execute_turn(
     }
 
     let mut final_text = String::new();
+    let mut settled = false;
+    let mut stream_error: Option<String> = None;
     let start = std::time::Instant::now();
     let max_duration = std::time::Duration::from_secs(600); // 10 minutes timeout per step
 
     loop {
         if cancel_token.is_cancelled() {
-            let _ = supervisor.send_rpc(session_id, &json!({ "type": "abort" })).await;
+            let _ = supervisor
+                .send_rpc(session_id, &json!({ "type": "abort" }))
+                .await;
             return Err("Execution cancelled".to_string());
         }
 
         if start.elapsed() > max_duration {
-            let _ = supervisor.send_rpc(session_id, &json!({ "type": "abort" })).await;
+            let _ = supervisor
+                .send_rpc(session_id, &json!({ "type": "abort" }))
+                .await;
             return Err("Task execution timed out (exceeded 10 minutes)".to_string());
         }
 
@@ -308,8 +422,13 @@ async fn execute_turn(
                                     let err = ev.get("error").and_then(|v| v.as_str()).unwrap_or("Stream error");
                                     let line = format!("[Stream Error] {}\n", err);
                                     log_writer.write_stderr(&line);
+                                    stream_error = Some(err.to_string());
                                 }
-                                "turn_end" | "agent_end" | "agent_settled" => {
+                                "agent_settled" => {
+                                    settled = true;
+                                    break;
+                                }
+                                "turn_end" | "agent_end" => {
                                     break;
                                 }
                                 _ => {}
@@ -332,8 +451,14 @@ async fn execute_turn(
         }
     }
 
+    if let Some(err) = stream_error {
+        return Err(err);
+    }
+    if !settled {
+        return Err("Agent turn ended without explicit settled success".to_string());
+    }
     if final_text.trim().is_empty() {
-        final_text = "Task completed successfully.".to_string();
+        return Err("Agent settled without a response".to_string());
     }
 
     Ok(final_text)
@@ -380,7 +505,11 @@ async fn execute_dag_steps(
 
         log_writer.write_stdout(&format!(
             "\n>>> [Step {}/{}: {} ({})] <<<\nPrompt: {}\n\n",
-            idx + 1, plan.len(), step.title, step.id, step.prompt
+            idx + 1,
+            plan.len(),
+            step.title,
+            step.id,
+            step.prompt
         ));
 
         let res = execute_turn(
@@ -389,17 +518,25 @@ async fn execute_dag_steps(
             supervisor,
             log_writer,
             cancel_token.clone(),
-        ).await;
+        )
+        .await;
 
         let finish_now = Utc::now().to_rfc3339();
 
         match res {
             Ok(output) => {
-                let _ = storage.update_step_run_finish(&step_run_id, "succeeded", 0, None, &finish_now);
+                let _ =
+                    storage.update_step_run_finish(&step_run_id, "succeeded", 0, None, &finish_now);
                 step_summaries.push(format!("Step '{}': {}", step.title, output));
             }
             Err(err) => {
-                let _ = storage.update_step_run_finish(&step_run_id, "failed", 1, Some(&err), &finish_now);
+                let _ = storage.update_step_run_finish(
+                    &step_run_id,
+                    "failed",
+                    1,
+                    Some(&err),
+                    &finish_now,
+                );
                 log_writer.write_stderr(&format!("\n[Step Failed] {}: {}\n", step.title, err));
                 return Err(format!("Step '{}' failed: {}", step.title, err));
             }
@@ -432,15 +569,23 @@ pub async fn run_scheduler_loop(
         };
 
         for task in due_tasks {
-            info!("Scheduler found due task: '{}' (id: {})", task.title, task.id);
+            info!(
+                "Scheduler found due task: '{}' (id: {})",
+                task.title, task.id
+            );
 
-            let trigger_type = if task.schedule.contains("cron") { "cron" } else { "once" };
+            let trigger_type = if task.schedule.contains("cron") {
+                "cron"
+            } else {
+                "once"
+            };
 
             // 1. 触发创建 run 记录
-            let run = match scheduler.trigger_task(&task.id, trigger_type) {
-                Ok(r) => r,
+            let run = match scheduler.trigger_due_task(&task.id, trigger_type) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue, // another process claimed it
                 Err(e) => {
-                    warn!("Failed to trigger run for task {}: {}", task.id, e);
+                    warn!("Failed to claim run for task {}: {}", task.id, e);
                     continue;
                 }
             };
@@ -453,15 +598,193 @@ pub async fn run_scheduler_loop(
             let cli_clone = pi_cli_path.clone();
 
             tokio::spawn(async move {
-                execute_task_run(
-                    t_clone,
-                    run,
-                    sched_clone,
-                    sup_clone,
-                    stor_clone,
-                    cli_clone,
-                ).await;
+                execute_task_run(t_clone, run, sched_clone, sup_clone, stor_clone, cli_clone).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    async fn run_failed_scheduled_task(
+        schedule: &str,
+        id: &str,
+    ) -> (Storage, TaskRecord, TaskRunRecord) {
+        let storage = Storage::in_memory().expect("in-memory storage");
+        let scheduler = Scheduler::new(storage.clone());
+        let now = Utc::now();
+        let task = TaskRecord {
+            id: id.to_string(),
+            title: "early failure regression".into(),
+            prompt: "this must fail before a model request".into(),
+            cwd: None,
+            schedule: schedule.to_string(),
+            status: "active".into(),
+            next_run_at: Some((now - Duration::minutes(1)).to_rfc3339()),
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+            model: None,
+            steps: None,
+        };
+        storage.insert_task(&task).expect("insert task");
+        let run = scheduler
+            .trigger_task(&task.id, "once")
+            .expect("claim task run");
+
+        // Inject into the exact settlement path used by both early returns;
+        // never depend on or contact a developer's configured model.
+        complete_initialization_failure(
+            &scheduler,
+            &run.id,
+            &task.id,
+            "injected initialization failure",
+        )
+        .await;
+
+        (storage, task, run)
+    }
+
+    #[tokio::test]
+    async fn execute_task_run_early_failure_completes_once_schedule() {
+        let (storage, task, run) = run_failed_scheduled_task(
+            r#"{"kind":"once","runAt":"2000-01-01T00:00:00Z"}"#,
+            "task-runner-regression-once",
+        )
+        .await;
+
+        let failed_run = storage
+            .get_run(&run.id)
+            .expect("read run")
+            .expect("run exists");
+        assert_eq!(failed_run.status, "failed");
+        assert_eq!(failed_run.exit_code, Some(1));
+        assert_eq!(
+            storage.get_task(&task.id).unwrap().unwrap().status,
+            "completed"
+        );
+        assert!(storage
+            .get_due_tasks(&Utc::now().to_rfc3339())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_task_run_early_failure_advances_cron_schedule() {
+        let (storage, task, run) = run_failed_scheduled_task(
+            r#"{"kind":"cron","expression":"* * * * *"}"#,
+            "task-runner-regression-cron",
+        )
+        .await;
+
+        let failed_run = storage
+            .get_run(&run.id)
+            .expect("read run")
+            .expect("run exists");
+        let updated_task = storage.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(failed_run.status, "failed");
+        assert_eq!(failed_run.exit_code, Some(1));
+        assert!(updated_task.next_run_at.is_some());
+        assert!(updated_task.next_run_at.unwrap() > Utc::now().to_rfc3339());
+        assert!(storage
+            .get_due_tasks(&Utc::now().to_rfc3339())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn completion_event_uses_cancelled_persisted_status_after_late_success() {
+        let storage = Storage::in_memory().expect("in-memory storage");
+        let scheduler = Scheduler::new(storage.clone());
+        let now = Utc::now().to_rfc3339();
+        let task = TaskRecord {
+            id: "late-completion-task".into(),
+            title: "late completion".into(),
+            prompt: "unused".into(),
+            cwd: None,
+            schedule: r#"{"kind":"once","runAt":"2099-01-01T00:00:00Z"}"#.into(),
+            status: "active".into(),
+            next_run_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+            model: None,
+            steps: None,
+        };
+        storage.insert_task(&task).expect("insert task");
+        let run = scheduler
+            .trigger_task(&task.id, "manual")
+            .expect("create run");
+        scheduler
+            .cancel_run(&run.id)
+            .await
+            .expect("cancel succeeds")
+            .expect("run exists");
+
+        let (event_tx, mut events) = tokio::sync::broadcast::channel(1);
+        broadcast_persisted_completion(
+            &storage,
+            &event_tx,
+            &run.id,
+            &task.id,
+            &task.title,
+            Some("late success"),
+            None,
+        );
+        let (_, event) = events.try_recv().expect("completion event");
+        assert_eq!(event["status"], "cancelled");
+        assert!(event.get("summary").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_before_worker_start_never_starts_or_recreates_token() {
+        let storage = Storage::in_memory().unwrap();
+        let scheduler = Scheduler::new(storage.clone());
+        let now = Utc::now().to_rfc3339();
+        let task = TaskRecord {
+            id: format!("cancel-before-worker-{}", uuid::Uuid::new_v4()),
+            title: "cancel before worker".into(),
+            prompt: "This prompt must never execute".into(),
+            cwd: None,
+            schedule: r#"{"kind":"once","runAt":"2099-01-01T00:00:00Z"}"#.into(),
+            status: "active".into(),
+            next_run_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+            model: Some("must-not-contact/missing-model".into()),
+            steps: None,
+        };
+        storage.insert_task(&task).unwrap();
+        let run = scheduler.trigger_task(&task.id, "manual").unwrap();
+        scheduler.cancel_run(&run.id).await.unwrap();
+        let supervisor = Supervisor::new();
+        let mut events = supervisor.event_tx.subscribe();
+        execute_task_run(
+            task,
+            run.clone(),
+            scheduler.clone(),
+            supervisor.clone(),
+            storage.clone(),
+            String::new(),
+        )
+        .await;
+        assert!(scheduler.get_cancel_token(&run.id).await.is_none());
+        assert_eq!(
+            storage.get_run(&run.id).unwrap().unwrap().status,
+            "cancelled"
+        );
+        let (_, event) = events.try_recv().expect("cancelled completion event");
+        assert_eq!(event["type"], "task_run_completed");
+        assert_eq!(event["status"], "cancelled");
+        assert!(
+            events.try_recv().is_err(),
+            "must not emit task/session start events"
+        );
+        assert!(!supervisor
+            .list_sessions()
+            .await
+            .iter()
+            .any(|session| session.session_id == format!("task-session-{}", run.id)));
     }
 }
