@@ -18,11 +18,19 @@ pub struct ToolExecutionResult {
     pub is_error: bool,
 }
 
+#[cfg(feature = "test-support")]
+struct TestReadGate {
+    ready: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Clone)]
 pub struct ToolRegistry {
     pub jev: Arc<JevCoordinator>,
     pub memory: Arc<openpi_memory::CodebaseMemoryManager>,
     pub read_only: bool,
+    #[cfg(feature = "test-support")]
+    read_gates: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, TestReadGate>>>,
 }
 
 impl ToolRegistry {
@@ -34,7 +42,36 @@ impl ToolRegistry {
             jev,
             memory,
             read_only: false,
+            #[cfg(feature = "test-support")]
+            read_gates: Arc::default(),
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn hold_read_for_test(
+        &self,
+        path: PathBuf,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (ready, wait_ready) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = tokio::sync::oneshot::channel();
+        assert!(
+            self.read_gates
+                .lock()
+                .unwrap()
+                .insert(
+                    path,
+                    TestReadGate {
+                        ready,
+                        release: wait_release,
+                    }
+                )
+                .is_none(),
+            "duplicate test read gate"
+        );
+        (wait_ready, release)
     }
 
     pub fn tool_names(&self) -> Vec<&'static str> {
@@ -54,9 +91,8 @@ impl ToolRegistry {
         ]
     }
 
-    /// 优化 4 (上游 1.0.1 Prompt Cache Preservation 原生实现):
-    /// 保持工具定义的顺序绝对稳定。如果会话中途有新增扩展工具，将其追加到末尾，
-    /// 严禁重新排序或在头部插入，以确保 LLM 服务商（Anthropic/OpenAI/DeepSeek）的 Prompt Cache 前缀不被刷新击穿。
+    /// 保持既有的工具名字典序，确保同一工具集的 Prompt Cache 前缀稳定。
+    /// 工具集发生变化时允许前缀变化；不要仅为调整展示顺序改变此契约。
     pub fn stable_definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = self.definitions();
         if self.read_only {
@@ -67,7 +103,7 @@ impl ToolRegistry {
                 )
             });
         }
-        // 保证按内置工具的固有基准顺序稳定排列，避免哈希表迭代无序
+        // 保留已发布的字典序，避免哈希表迭代无序或注册顺序变化。
         defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
         defs
     }
@@ -327,6 +363,17 @@ impl ToolRegistry {
             "read" => {
                 let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let full_path = Self::resolve_path(cwd, path_str);
+                #[cfg(feature = "test-support")]
+                {
+                    let gate = self.read_gates.lock().unwrap().remove(&full_path);
+                    if let Some(gate) = gate {
+                        // Deliberately model an uncooperative tool future. The
+                        // real abort/join barrier must wait, without depending
+                        // on a production vulnerability such as FIFO reads.
+                        let _ = gate.ready.send(());
+                        let _ = gate.release.await;
+                    }
+                }
                 let offset = args
                     .get("offset")
                     .and_then(|v| v.as_u64())

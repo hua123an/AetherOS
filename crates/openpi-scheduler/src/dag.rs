@@ -31,6 +31,12 @@ impl DagEngine {
     pub fn from_steps(steps: &[TaskStep]) -> anyhow::Result<Self> {
         let mut engine = Self::new();
         for step in steps {
+            anyhow::ensure!(!step.id.trim().is_empty(), "Task step id must not be empty");
+            anyhow::ensure!(
+                !engine.node_indices.contains_key(&step.id),
+                "Duplicate task step id: {}",
+                step.id
+            );
             let idx = engine.graph.add_node(step.clone());
             engine.node_indices.insert(step.id.clone(), idx);
         }
@@ -66,5 +72,39 @@ impl DagEngine {
 impl Default for DagEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(id: &str, depends_on: &[&str]) -> TaskStep {
+        TaskStep {
+            id: id.into(),
+            title: id.into(),
+            prompt: "work".into(),
+            depends_on: depends_on.iter().map(|s| (*s).into()).collect(),
+            tools: vec![],
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_cannot_silently_rebind_dependencies() {
+        let steps = [step("a", &[]), step("b", &["a"]), step("a", &[])];
+        assert!(DagEngine::from_steps(&steps).is_err());
+    }
+
+    #[test]
+    fn blank_step_ids_are_rejected() {
+        assert!(DagEngine::from_steps(&[step(" ", &[])]).is_err());
+        assert!(DagEngine::from_steps(&[step("", &[])]).is_err());
+    }
+
+    #[test]
+    fn invalid_dependencies_and_cycles_remain_errors() {
+        assert!(DagEngine::from_steps(&[step("a", &["missing"])]).is_err());
+        let engine = DagEngine::from_steps(&[step("a", &["b"]), step("b", &["a"])]).unwrap();
+        assert!(engine.plan_execution().is_err());
     }
 }

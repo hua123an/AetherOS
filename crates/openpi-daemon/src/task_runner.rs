@@ -8,6 +8,73 @@ use tracing::{error, info, warn};
 
 use crate::supervisor::Supervisor;
 
+/// Persist the dropped-worker receipt even during runtime teardown. Session
+/// cleanup is best-effort and requires a runtime that is still being driven;
+/// this guard does not claim to join cleanup during process/runtime shutdown.
+struct TaskRunDropGuard {
+    scheduler: Scheduler,
+    supervisor: Supervisor,
+    run_id: String,
+    session_id: Option<String>,
+    armed: bool,
+}
+
+impl TaskRunDropGuard {
+    fn new(scheduler: Scheduler, supervisor: Supervisor, run_id: String) -> Self {
+        Self {
+            scheduler,
+            supervisor,
+            run_id,
+            session_id: None,
+            armed: true,
+        }
+    }
+
+    fn set_session(&mut self, session_id: String) {
+        self.session_id = Some(session_id);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TaskRunDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(error) = self.scheduler.abandon_run(&self.run_id) {
+            warn!(
+                "Failed to settle dropped task run {}: {}",
+                self.run_id, error
+            );
+        }
+        let Some(session_id) = self.session_id.take() else {
+            return;
+        };
+        let supervisor = self.supervisor.clone();
+        let run_id = self.run_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                // delete_session already aborts and joins. Never delete metadata
+                // after a failed stop or implicitly retry the stop barrier.
+                if let Err(error) = supervisor.delete_session(&session_id).await {
+                    warn!(
+                        "Failed to clean dropped task run {} session {}: {}",
+                        run_id, session_id, error
+                    );
+                }
+            });
+        } else {
+            warn!(
+                "Dropped task run {} without a Tokio runtime; session {} cleanup not scheduled",
+                self.run_id, session_id
+            );
+        }
+    }
+}
+
 async fn complete_initialization_failure(
     scheduler: &Scheduler,
     run_id: &str,
@@ -37,8 +104,8 @@ fn broadcast_persisted_completion(
     run_id: &str,
     task_id: &str,
     task_title: &str,
-    summary: Option<&str>,
-    error: Option<&str>,
+    _summary: Option<&str>,
+    _error: Option<&str>,
 ) {
     let run = match storage.get_run(run_id) {
         Ok(Some(run)) => run,
@@ -52,10 +119,10 @@ fn broadcast_persisted_completion(
         }
     };
     let status = run.status.as_str();
-    if status.is_empty() {
+    if !matches!(status, "succeeded" | "failed" | "cancelled") {
         warn!(
-            "Cannot broadcast completion for run {} with empty persisted status",
-            run_id
+            "Cannot broadcast completion for nonterminal run {} with status {}",
+            run_id, status
         );
         return;
     }
@@ -66,12 +133,14 @@ fn broadcast_persisted_completion(
         "taskTitle": task_title,
         "status": status
     });
+    // A concurrent writer may have won with a different payload. The caller's
+    // result hints are not receipts: use the same persisted row as the status.
     if status == "succeeded" {
-        if let Some(summary) = summary {
+        if let Some(summary) = run.result.as_deref() {
             event["summary"] = json!(summary);
         }
     } else if status == "failed" {
-        if let Some(error) = error {
+        if let Some(error) = run.error.as_deref() {
             event["error"] = json!(error);
         }
     }
@@ -129,6 +198,8 @@ pub async fn execute_task_run(
             return;
         }
     };
+    let mut drop_guard =
+        TaskRunDropGuard::new(scheduler.clone(), supervisor.clone(), run_id.clone());
     let mut log_writer = TaskLogWriter::new(&run_id);
 
     log_writer.write_stdout(&format!(
@@ -158,6 +229,9 @@ pub async fn execute_task_run(
     let task_session_id = format!("task-session-{}", run_id);
 
     // 创建专属临时会话（in_memory: true，避免干扰常规桌面历史）
+    // Arm before create_session: it may be dropped after insertion but while
+    // awaiting record persistence.
+    drop_guard.set_session(task_session_id.clone());
     let session_res = supervisor
         .create_session(
             task_session_id.clone(),
@@ -193,7 +267,13 @@ pub async fn execute_task_run(
         let err_msg = format!("Failed to ensure session process: {}", e);
         error!("{}", err_msg);
         log_writer.write_stderr(&format!("[Error] {}\n", err_msg));
-        let _ = supervisor.delete_session(&task_session_id).await;
+        if let Err(error) = supervisor.delete_session(&task_session_id).await {
+            warn!(
+                "Failed to clean initialization session {}: {}",
+                task_session_id, error
+            );
+        }
+        drop_guard.session_id = None;
         complete_initialization_failure(&scheduler, &run_id, &task_id, &err_msg).await;
         broadcast_persisted_completion(
             &storage,
@@ -239,24 +319,28 @@ pub async fn execute_task_run(
     };
 
     // 清理临时会话
-    let _ = supervisor.stop_session(&task_session_id).await;
-    let _ = supervisor.delete_session(&task_session_id).await;
+    let cleanup_result = supervisor.delete_session(&task_session_id).await;
+    drop_guard.session_id = None;
+    let exec_result = match cleanup_result {
+        Ok(()) => exec_result,
+        Err(error) => {
+            warn!(
+                "Failed to clean task session {}: {}",
+                task_session_id, error
+            );
+            Err(match exec_result {
+                Ok(_) => format!("Task session cleanup failed: {}", error),
+                Err(original) => format!("{}; task session cleanup failed: {}", original, error),
+            })
+        }
+    };
 
-    // 回写最终结果并广播给前端与灵动岛
-    if cancel_token.is_cancelled() {
+    // 回写成功后才广播；广播的 payload 也必须来自获胜的持久化回执。
+    let completion = if cancel_token.is_cancelled() {
         log_writer.write_stderr("\n=== [Task Run Cancelled] ===\n");
-        let _ = scheduler
+        scheduler
             .complete_run(&run_id, "cancelled", 130, None, Some("Cancelled by user"))
-            .await;
-        broadcast_persisted_completion(
-            &storage,
-            &supervisor.event_tx,
-            &run_id,
-            &task_id,
-            &task.title,
-            None,
-            None,
-        );
+            .await
     } else {
         match exec_result {
             Ok(summary) => {
@@ -264,41 +348,37 @@ pub async fn execute_task_run(
                     "\n=== [Task Run Succeeded] ===\nSummary:\n{}\n",
                     summary
                 ));
-                let _ = scheduler
+                scheduler
                     .complete_run(&run_id, "succeeded", 0, Some(&summary), None)
-                    .await;
-                broadcast_persisted_completion(
-                    &storage,
-                    &supervisor.event_tx,
-                    &run_id,
-                    &task_id,
-                    &task.title,
-                    Some(&summary),
-                    None,
-                );
+                    .await
             }
             Err(err) => {
                 log_writer.write_stderr(&format!("\n=== [Task Run Failed] ===\nError: {}\n", err));
-                let _ = scheduler
+                scheduler
                     .complete_run(&run_id, "failed", 1, None, Some(&err))
-                    .await;
-                broadcast_persisted_completion(
-                    &storage,
-                    &supervisor.event_tx,
-                    &run_id,
-                    &task_id,
-                    &task.title,
-                    None,
-                    Some(&err),
-                );
+                    .await
             }
         }
+    };
+    if let Err(error) = completion {
+        warn!("Failed to persist completion for run {}: {}", run_id, error);
+        return; // guard remains armed; no fabricated completion or schedule advance
     }
+    broadcast_persisted_completion(
+        &storage,
+        &supervisor.event_tx,
+        &run_id,
+        &task_id,
+        &task.title,
+        None,
+        None,
+    );
 
     // 推进任务下次执行时间
     if let Err(e) = scheduler.advance_task_schedule(&task_id) {
         warn!("Failed to advance schedule for task {}: {}", task_id, e);
     }
+    drop_guard.disarm();
 }
 
 async fn execute_turn(
@@ -425,12 +505,21 @@ async fn execute_turn(
                                     stream_error = Some(err.to_string());
                                 }
                                 "agent_settled" => {
-                                    settled = true;
-                                    break;
+                                    match agent_settled_result(&ev) {
+                                        Ok(()) => {
+                                            settled = true;
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            stream_error = Some(err);
+                                            break;
+                                        }
+                                    }
                                 }
-                                "turn_end" | "agent_end" => {
-                                    break;
-                                }
+                                // These are informational/legacy boundary events. The
+                                // session manager publishes turn_end before agent_settled,
+                                // so neither may terminate a task turn early.
+                                "turn_end" | "agent_end" => {}
                                 _ => {}
                             }
                         }
@@ -462,6 +551,17 @@ async fn execute_turn(
     }
 
     Ok(final_text)
+}
+
+/// The session manager's settled event is the sole authoritative terminal event
+/// for task turns. In particular, `turn_end`/`agent_end` can precede it, while a
+/// settled event with a non-success status must never be treated as success.
+fn agent_settled_result(ev: &serde_json::Value) -> Result<(), String> {
+    match ev.get("status").and_then(|status| status.as_str()) {
+        Some("succeeded") => Ok(()),
+        Some(status) => Err(format!("Agent turn settled with status {}", status)),
+        None => Err("Agent settled without a status".to_string()),
+    }
 }
 
 async fn execute_dag_steps(
@@ -608,6 +708,220 @@ pub async fn run_scheduler_loop(
 mod tests {
     use super::*;
     use chrono::Duration;
+
+    fn dropped_run_fixture() -> (Storage, Scheduler, TaskRunRecord) {
+        let storage = Storage::in_memory().unwrap();
+        let scheduler = Scheduler::new(storage.clone());
+        let now = Utc::now().to_rfc3339();
+        let task = TaskRecord {
+            id: format!("drop-test-{}", uuid::Uuid::new_v4()),
+            title: "drop regression".into(),
+            prompt: "never contact a model".into(),
+            cwd: None,
+            schedule: r#"{"kind":"once","runAt":"2099-01-01T00:00:00Z"}"#.into(),
+            status: "active".into(),
+            next_run_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+            model: None,
+            steps: None,
+        };
+        storage.insert_task(&task).unwrap();
+        let run = scheduler.trigger_task(&task.id, "manual").unwrap();
+        (storage, scheduler, run)
+    }
+
+    #[test]
+    fn agent_settled_requires_succeeded_status() {
+        assert_eq!(
+            agent_settled_result(&json!({
+                "type": "agent_settled",
+                "status": "succeeded"
+            })),
+            Ok(())
+        );
+        assert_eq!(
+            agent_settled_result(&json!({
+                "type": "agent_settled",
+                "status": "failed"
+            })),
+            Err("Agent turn settled with status failed".to_string())
+        );
+        assert_eq!(
+            agent_settled_result(&json!({
+                "type": "agent_settled",
+                "status": "cancelled"
+            })),
+            Err("Agent turn settled with status cancelled".to_string())
+        );
+    }
+
+    #[test]
+    fn turn_end_and_agent_end_do_not_precede_settled_success() {
+        let events = [
+            json!({"type": "turn_end", "status": "succeeded"}),
+            json!({"type": "agent_end", "status": "succeeded"}),
+            json!({"type": "agent_settled", "status": "succeeded"}),
+        ];
+        let mut settled = false;
+        for event in events {
+            match event.get("type").and_then(|value| value.as_str()) {
+                Some("agent_settled") => {
+                    agent_settled_result(&event).unwrap();
+                    settled = true;
+                }
+                Some("turn_end" | "agent_end") => {}
+                _ => {}
+            }
+            assert!(!settled || event["type"] == "agent_settled");
+        }
+        assert!(settled);
+    }
+
+    #[test]
+    fn dropped_worker_settles_receipt_without_a_live_runtime() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (storage, scheduler, run, token, guard) = runtime.block_on(async {
+            let (storage, scheduler, run) = dropped_run_fixture();
+            let token = scheduler.get_cancel_token(&run.id).await.unwrap();
+            let guard = TaskRunDropGuard::new(scheduler.clone(), Supervisor::new(), run.id.clone());
+            (storage, scheduler, run, token, guard)
+        });
+        drop(runtime);
+        drop(guard);
+        assert!(token.is_cancelled());
+        let receipt = storage.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(receipt.status, "cancelled");
+        assert_eq!(receipt.exit_code, Some(130));
+        assert_eq!(receipt.error.as_deref(), Some("Task worker future dropped"));
+        assert!(
+            futures_util::FutureExt::now_or_never(scheduler.get_cancel_token(&run.id))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn aborted_worker_cleans_session_and_releases_token() {
+        let (storage, scheduler, run) = dropped_run_fixture();
+        let supervisor = Supervisor::new();
+        let session_id = format!("task-session-{}", run.id);
+        let (ready, wait_ready) = tokio::sync::oneshot::channel();
+        let worker_scheduler = scheduler.clone();
+        let worker_supervisor = supervisor.clone();
+        let worker_run_id = run.id.clone();
+        let worker_session_id = session_id.clone();
+        let token = scheduler.get_cancel_token(&run.id).await.unwrap();
+        let worker = tokio::spawn(async move {
+            let mut guard =
+                TaskRunDropGuard::new(worker_scheduler, worker_supervisor.clone(), worker_run_id);
+            guard.set_session(worker_session_id.clone());
+            worker_supervisor
+                .create_session(
+                    worker_session_id,
+                    std::env::temp_dir().to_string_lossy().into_owned(),
+                    SessionMode::Code,
+                    None,
+                    None,
+                    Some(true),
+                )
+                .await
+                .unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(guard);
+        });
+        wait_ready.await.unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert!(token.is_cancelled());
+        assert!(scheduler.get_cancel_token(&run.id).await.is_none());
+        assert_eq!(
+            storage.get_run(&run.id).unwrap().unwrap().status,
+            "cancelled"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while supervisor
+                .list_sessions()
+                .await
+                .iter()
+                .any(|s| s.session_id == session_id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drop cleanup must delete the ephemeral session on a live runtime");
+    }
+
+    #[tokio::test]
+    async fn drop_guard_cannot_overwrite_a_finished_receipt() {
+        let (storage, scheduler, run) = dropped_run_fixture();
+        let guard = TaskRunDropGuard::new(scheduler.clone(), Supervisor::new(), run.id.clone());
+        scheduler
+            .complete_run(&run.id, "succeeded", 0, Some("original"), None)
+            .await
+            .unwrap();
+        let original = serde_json::to_value(storage.get_run(&run.id).unwrap().unwrap()).unwrap();
+        drop(guard);
+        assert_eq!(
+            serde_json::to_value(storage.get_run(&run.id).unwrap().unwrap()).unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_events_require_a_terminal_receipt_and_use_its_payload() {
+        for status in ["succeeded", "failed"] {
+            let (storage, scheduler, run) = dropped_run_fixture();
+            let (events, mut receiver) = tokio::sync::broadcast::channel(4);
+            broadcast_persisted_completion(
+                &storage,
+                &events,
+                &run.id,
+                &run.task_id,
+                "fixture",
+                Some("unpersisted"),
+                Some("unpersisted"),
+            );
+            assert!(
+                receiver.try_recv().is_err(),
+                "running is not a completion receipt"
+            );
+            scheduler
+                .complete_run(
+                    &run.id,
+                    status,
+                    7,
+                    Some("original result"),
+                    Some("original error"),
+                )
+                .await
+                .unwrap();
+            scheduler
+                .complete_run(&run.id, "failed", 9, Some("late"), Some("late"))
+                .await
+                .unwrap();
+            broadcast_persisted_completion(
+                &storage,
+                &events,
+                &run.id,
+                &run.task_id,
+                "fixture",
+                Some("late result"),
+                Some("late error"),
+            );
+            let (_, event) = receiver.try_recv().unwrap();
+            assert_eq!(event["status"], status);
+            if status == "succeeded" {
+                assert_eq!(event["summary"], "original result");
+                assert!(event.get("error").is_none());
+            } else {
+                assert_eq!(event["error"], "original error");
+                assert!(event.get("summary").is_none());
+            }
+        }
+    }
 
     async fn run_failed_scheduled_task(
         schedule: &str,

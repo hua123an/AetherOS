@@ -1,21 +1,13 @@
-//! Real Supervisor + AgentLoop cancellation regression tests (Linux FIFO gate).
-//! The provider requests a read from a FIFO. Once its writer has connected, the
-//! old tool is certainly executing and cannot finish until the test closes it.
-//! No sleeps establish correctness and no production test hooks are required.
+//! Real Supervisor + AgentLoop cancellation regression tests.
+//! The provider requests a regular-file read held by a test-support-only gate.
+//! Ready/release channels prove the old tool cannot finish before release;
+//! production must reject FIFO reads, not preserve that vulnerability for tests.
 #![cfg(target_os = "linux")]
 
 use openpi_daemon::supervisor::Supervisor;
 use openpi_proto::SessionMode;
 use serde_json::{json, Value};
-use std::{
-    future::Future,
-    os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
-    pin::Pin,
-    sync::{mpsc, OnceLock},
-    task::Poll,
-    time::{Duration, Instant},
-};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::OnceLock, task::Poll, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -97,7 +89,7 @@ impl Fixture {
                     let tool_done = messages[latest + 1..].iter().any(|m| m["role"] == "tool");
                     let (delta, finish) = if old && !tool_done {
                         (
-                            json!({"tool_calls":[{"index":0,"id":"read-gate","type":"function","function":{"name":"read","arguments":"{\"path\":\"cleanup.fifo\"}"}}]}),
+                            json!({"tool_calls":[{"index":0,"id":"read-gate","type":"function","function":{"name":"read","arguments":"{\"path\":\"cleanup.txt\"}"}}]}),
                             "tool_calls",
                         )
                     } else {
@@ -139,37 +131,11 @@ impl Fixture {
     }
 
     async fn gate(&self) -> CleanupGate {
-        let fifo = self.work.join("cleanup.fifo");
-        assert!(std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success());
-        let (release, wait_release) = mpsc::channel();
-        let (ready, wait_ready) = tokio::sync::oneshot::channel();
-        let writer = tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + LIMIT;
-            let file = loop {
-                // O_NONBLOCK avoids an unjoinable writer if the old turn fails.
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(0x800)
-                    .open(&fifo)
-                {
-                    Ok(file) => break file,
-                    Err(error) if error.raw_os_error() == Some(6) && Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(1))
-                    }
-                    Err(error) => panic!("FIFO reader never connected: {error}"),
-                }
-            };
-            let _ = ready.send(());
-            let _ = wait_release.recv_timeout(LIMIT);
-            drop(file); // EOF lets the real read tool and old run_turn unwind.
-        });
+        let path = self.work.join("cleanup.txt");
+        std::fs::write(&path, "cleanup fixture").unwrap();
+        let (wait_ready, release) = self.supervisor.engine.hold_read_for_test(path);
         CleanupGate {
             release: Some(release),
-            writer: Some(writer),
             ready: Some(wait_ready),
         }
     }
@@ -197,25 +163,26 @@ impl Fixture {
 }
 
 struct CleanupGate {
-    release: Option<mpsc::Sender<()>>,
-    writer: Option<tokio::task::JoinHandle<()>>,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
     ready: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 impl CleanupGate {
     async fn wait_ready(&mut self) {
-        self.ready.take().unwrap().await.unwrap();
+        tokio::time::timeout(LIMIT, self.ready.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
     }
     async fn release(mut self) {
         if let Some(ready) = self.ready.take() {
             let _ = tokio::time::timeout(LIMIT, ready).await;
         }
         self.release.take().unwrap().send(()).unwrap();
-        self.writer.take().unwrap().await.unwrap();
     }
 }
 impl Drop for CleanupGate {
     fn drop(&mut self) {
-        // Failure paths must also release the blocked Tokio worker.
+        // Failure paths must also release the held tool future.
         self.release.take();
     }
 }
@@ -622,7 +589,7 @@ async fn dropped_ephemeral_future_cancels_waits_and_deletes_session() {
         60,
     ));
     tokio::select! {
-        result = &mut future => panic!("subagent finished before FIFO gate: {result:?}"),
+        result = &mut future => panic!("subagent finished before cleanup gate: {result:?}"),
         _ = gate.wait_ready() => {},
     }
     let sid = wait_for_ephemeral_sid(&fixture).await;

@@ -1,8 +1,40 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
+
+const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+fn read_regular_file(path: &Path) -> Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        bail!("Refusing non-regular file or symlink: {}", path.display());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reject leaf swaps to a symlink and avoid blocking on a FIFO swapped
+        // in after validation. Validate the opened descriptor as well.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("Refusing non-regular file: {}", path.display());
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        bail!("File too large to inspect directly: {}", path.display());
+    }
+    let mut content = String::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_FILE_BYTES {
+        bail!("File grew beyond the read limit: {}", path.display());
+    }
+    Ok(content)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadFileResult {
@@ -39,32 +71,8 @@ impl FileOps {
         max_bytes: Option<usize>,
     ) -> Result<ReadFileResult> {
         let p = path.as_ref();
-        if fs::symlink_metadata(p)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            bail!("Refusing symlink path: {}", p.display());
-        }
-        if !p.exists() {
-            bail!("File not found: {}", p.display());
-        }
-        if p.is_dir() {
-            bail!("Path is a directory, not a file: {}", p.display());
-        }
-
-        let metadata = fs::metadata(p)
-            .with_context(|| format!("Failed to read metadata for {}", p.display()))?;
         let byte_limit = max_bytes.unwrap_or(64 * 1024); // default 64KB cap
-
-        // Check file size
-        if metadata.len() > 10 * 1024 * 1024 {
-            bail!(
-                "File too large to inspect directly ({} MB). Please use grep_search or read specific line slices.",
-                metadata.len() / (1024 * 1024)
-            );
-        }
-
-        let raw_content = fs::read_to_string(p)
+        let raw_content = read_regular_file(p)
             .with_context(|| format!("Failed to read file as UTF-8 string: {}", p.display()))?;
 
         let lines: Vec<&str> = raw_content.lines().collect();
@@ -144,7 +152,7 @@ impl FileOps {
             }
         }
 
-        atomic_write(p, content.as_bytes())?;
+        atomic_write_mode(p, content.as_bytes(), overwrite)?;
 
         Ok(WriteFileResult {
             path: p.to_string_lossy().to_string(),
@@ -158,13 +166,7 @@ impl FileOps {
         edits: &[(String, String)],
     ) -> Result<usize> {
         let p = path.as_ref();
-        if fs::symlink_metadata(p)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            bail!("Refusing symlink path: {}", p.display());
-        }
-        let mut content = fs::read_to_string(p)?;
+        let mut content = read_regular_file(p)?;
         for (idx, (old, new)) in edits.iter().enumerate() {
             let count = content.matches(old).count();
             if old.is_empty() || count != 1 {
@@ -195,7 +197,7 @@ impl FileOps {
             bail!("Target file does not exist: {}", p.display());
         }
 
-        let content = fs::read_to_string(p)
+        let content = read_regular_file(p)
             .with_context(|| format!("Failed to read target file: {}", p.display()))?;
 
         let occurrences = content.matches(old_content).count();
@@ -232,11 +234,18 @@ impl FileOps {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    if fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        bail!("Refusing to write through symlink: {}", path.display());
+    atomic_write_mode(path, bytes, true)
+}
+
+fn atomic_write_mode(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            bail!("Refusing non-regular file or symlink: {}", path.display());
+        }
+        Ok(_) if !overwrite => bail!("File already exists: {}", path.display()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     let parent = path
         .parent()
@@ -250,9 +259,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|e| anyhow::anyhow!("atomic replace failed: {}", e.error))?;
+    if overwrite {
+        temporary.persist(path)
+    } else {
+        // This must be enforced at publication, not only by an exists() check:
+        // a concurrent writer may have created the destination in the meantime.
+        temporary.persist_noclobber(path)
+    }
+    .map_err(|e| anyhow::anyhow!("atomic write failed: {}", e.error))?;
     Ok(())
 }
 
@@ -322,6 +336,86 @@ mod tests {
 #[cfg(test)]
 mod safety_regressions {
     use super::*;
+    #[test]
+    fn atomic_no_clobber_preserves_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        atomic_write_mode(&file, b"first", false).unwrap();
+        assert!(atomic_write_mode(&file, b"second", false).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"first");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn oversized_files_are_rejected_by_all_reading_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert!(FileOps::read_file(&file, None, None, None).is_err());
+        assert!(FileOps::search_replace(&file, "x", "y", false).is_err());
+        assert!(FileOps::search_replace_many(&file, &[]).is_err());
+        assert_eq!(fs::metadata(file).unwrap().len(), MAX_FILE_BYTES + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_rejected_without_opening_or_replacing_them() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // Keep the fixture alive even on a blocking-open regression.
+            let _dir = dir;
+            let rejected = [
+                FileOps::read_file(&fifo, None, None, None).is_err(),
+                FileOps::search_replace(&fifo, "x", "y", false).is_err(),
+                FileOps::search_replace_many(&fifo, &[]).is_err(),
+                FileOps::write_file(&fifo, "bad", true).is_err(),
+                !fs::symlink_metadata(&fifo).unwrap().is_file(),
+            ];
+            done.send(rejected).unwrap();
+        });
+        assert!(result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("special-file operations must not block opening a FIFO")
+            .into_iter()
+            .all(|rejected| rejected));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_no_clobber_writers_publish_exactly_one_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("raced");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [b"first".as_slice(), b"second".as_slice()]
+            .into_iter()
+            .map(|bytes| {
+                let file = file.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    atomic_write_mode(&file, bytes, false).is_ok()
+                })
+            })
+            .collect();
+        let wins = handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(wins, 1);
+        assert!([b"first".as_slice(), b"second".as_slice()]
+            .contains(&fs::read(file).unwrap().as_slice()));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn empty_offset_and_truncation_report_real_lines() {
         let dir = tempfile::tempdir().unwrap();

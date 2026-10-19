@@ -39,6 +39,20 @@ impl EngineSessionManager {
         }
     }
 
+    /// Install a one-shot gate for cleanup integration tests only. This API and
+    /// its backing state are not compiled without the test-support feature.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn hold_read_for_test(
+        &self,
+        path: std::path::PathBuf,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.agent_loop.tool_registry.hold_read_for_test(path)
+    }
+
     pub async fn is_running(&self, session_id: &str) -> bool {
         self.active_sessions.lock().await.contains_key(session_id)
     }

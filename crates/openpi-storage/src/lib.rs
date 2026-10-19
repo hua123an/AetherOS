@@ -548,10 +548,19 @@ impl Storage {
     }
 
     pub fn cancel_run(&self, run_id: &str) -> anyhow::Result<Option<TaskRunRecord>> {
+        Ok(self.cancel_run_with_outcome(run_id)?.0)
+    }
+
+    /// Return the receipt and whether this call won the terminal transition.
+    pub fn cancel_run_with_outcome(
+        &self,
+        run_id: &str,
+    ) -> anyhow::Result<(Option<TaskRunRecord>, bool)> {
         let conn = self.conn.lock().unwrap();
         let now = chrono::Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE task_runs SET status = 'cancelled', finished_at = ?1, error = 'Cancelled by user' WHERE id = ?2",
+        let changed = conn.execute(
+            "UPDATE task_runs SET status = 'cancelled', finished_at = ?1, error = 'Cancelled by user'
+             WHERE id = ?2 AND status IN ('pending', 'queued', 'running')",
             rusqlite::params![now, run_id],
         )?;
         let mut stmt = conn.prepare(
@@ -574,9 +583,9 @@ impl Storage {
             })
         })?;
         if let Some(r) = rows.next() {
-            Ok(Some(r?))
+            Ok((Some(r?), changed == 1))
         } else {
-            Ok(None)
+            Ok((None, false))
         }
     }
 
@@ -671,10 +680,13 @@ impl Storage {
         finished_at: &str,
     ) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
+        // A cancellation only wins while the run is active. Equally, a late
+        // cancellation must not erase an already-persisted success/failure.
+        // SQLite serializes the conditional UPDATE: first terminal receipt wins.
         conn.execute(
             "UPDATE task_runs
              SET status = ?1, exit_code = ?2, result = ?3, error = ?4, finished_at = ?5
-             WHERE id = ?6 AND status != 'cancelled'",
+             WHERE id = ?6 AND status IN ('pending', 'queued', 'running')",
             params![status, exit_code, result, error, finished_at, run_id],
         )?;
         Ok(())
@@ -712,7 +724,7 @@ impl Storage {
         conn.execute(
             "UPDATE task_step_runs
              SET status = ?1, exit_code = ?2, error = ?3, finished_at = ?4
-             WHERE id = ?5",
+             WHERE id = ?5 AND status IN ('pending', 'queued', 'running')",
             params![status, exit_code, error, finished_at, id],
         )?;
         Ok(())
@@ -1757,6 +1769,17 @@ mod tests {
         let step_runs = storage.list_step_runs_for_run("r1").unwrap();
         assert_eq!(step_runs.len(), 1);
         assert_eq!(step_runs[0].status, "succeeded");
+        storage
+            .update_step_run_finish("sr1", "failed", 9, Some("late"), "later")
+            .unwrap();
+        let step_runs = storage.list_step_runs_for_run("r1").unwrap();
+        assert_eq!(step_runs[0].status, "succeeded");
+        assert_eq!(step_runs[0].exit_code, Some(0));
+        assert_eq!(step_runs[0].error, None);
+        assert_eq!(
+            step_runs[0].finished_at.as_deref(),
+            Some(now.to_rfc3339().as_str())
+        );
     }
 
     fn cancellation_run_storage() -> Storage {
@@ -1798,7 +1821,9 @@ mod tests {
             attempt: Some(1),
         };
         storage.insert_run(&run).unwrap();
-        storage.cancel_run(&run.id).unwrap();
+        let (cancelled, did_cancel) = storage.cancel_run_with_outcome(&run.id).unwrap();
+        assert!(did_cancel);
+        let original = serde_json::to_value(cancelled.unwrap()).unwrap();
 
         storage
             .update_run_finish(
@@ -1815,10 +1840,15 @@ mod tests {
         assert_eq!(fetched.status, "cancelled");
         assert_eq!(fetched.exit_code, None);
         assert_eq!(fetched.result, None);
+        assert!(!storage.cancel_run_with_outcome(&run.id).unwrap().1);
+        assert_eq!(
+            serde_json::to_value(storage.get_run(&run.id).unwrap().unwrap()).unwrap(),
+            original
+        );
     }
 
     #[test]
-    fn test_concurrent_cancel_and_finish_leave_run_cancelled() {
+    fn test_concurrent_cancel_and_finish_preserve_first_terminal_receipt() {
         use std::sync::{Arc, Barrier};
         use std::thread;
 
@@ -1860,17 +1890,84 @@ mod tests {
                         0,
                         Some("late result"),
                         None,
-                        &chrono::Utc::now().to_rfc3339(),
+                        "finish-winner",
                     )
                     .unwrap();
             });
             cancel.join().unwrap();
             finish.join().unwrap();
 
+            let fetched = storage.get_run(&run.id).unwrap().unwrap();
+            if fetched.status == "cancelled" {
+                assert_eq!(fetched.result, None);
+                assert_eq!(fetched.exit_code, None);
+                assert_eq!(fetched.error.as_deref(), Some("Cancelled by user"));
+                assert!(fetched.finished_at.is_some());
+            } else {
+                assert_eq!(fetched.status, "succeeded");
+                assert_eq!(fetched.result.as_deref(), Some("late result"));
+                assert_eq!(fetched.exit_code, Some(0));
+                assert_eq!(fetched.error, None);
+                assert_eq!(fetched.finished_at.as_deref(), Some("finish-winner"));
+            }
+            let original = serde_json::to_value(&fetched).unwrap();
+            storage.cancel_run(&run.id).unwrap();
+            storage
+                .update_run_finish(&run.id, "failed", 9, None, Some("duplicate"), "later")
+                .unwrap();
             assert_eq!(
-                storage.get_run(&run.id).unwrap().unwrap().status,
-                "cancelled"
+                serde_json::to_value(storage.get_run(&run.id).unwrap().unwrap()).unwrap(),
+                original
             );
+        }
+    }
+
+    #[test]
+    fn task_terminal_receipt_cannot_be_rewritten_by_cancel_or_completion() {
+        for status in ["succeeded", "failed"] {
+            let storage = cancellation_run_storage();
+            storage
+                .insert_run(&TaskRunRecord {
+                    id: "terminal".into(),
+                    task_id: "task".into(),
+                    status: "running".into(),
+                    trigger: "manual".into(),
+                    created_at: "start".into(),
+                    started_at: Some("start".into()),
+                    finished_at: None,
+                    exit_code: None,
+                    result: None,
+                    error: None,
+                    attempt: Some(1),
+                })
+                .unwrap();
+            storage
+                .update_run_finish(
+                    "terminal",
+                    status,
+                    7,
+                    Some("original"),
+                    Some("original error"),
+                    "finish",
+                )
+                .unwrap();
+            assert!(!storage.cancel_run_with_outcome("terminal").unwrap().1);
+            storage
+                .update_run_finish(
+                    "terminal",
+                    "failed",
+                    9,
+                    Some("duplicate"),
+                    Some("late"),
+                    "later",
+                )
+                .unwrap();
+            let fetched = storage.get_run("terminal").unwrap().unwrap();
+            assert_eq!(fetched.status, status);
+            assert_eq!(fetched.result.as_deref(), Some("original"));
+            assert_eq!(fetched.error.as_deref(), Some("original error"));
+            assert_eq!(fetched.exit_code, Some(7));
+            assert_eq!(fetched.finished_at.as_deref(), Some("finish"));
         }
     }
 

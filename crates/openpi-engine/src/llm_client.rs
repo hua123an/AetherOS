@@ -27,6 +27,25 @@ pub struct LlmClient {
     proxy_error: Option<String>,
 }
 
+async fn retry_delay(delay: Duration, cancel_token: &CancellationToken) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => bail!("LLM request cancelled by user"),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+async fn error_response_text(
+    response: reqwest::Response,
+    cancel_token: &CancellationToken,
+) -> Result<String> {
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => bail!("LLM request cancelled by user"),
+        text = response.text() => Ok(text.unwrap_or_default()),
+    }
+}
+
 /// Builds the streaming chat-completion payload.
 ///
 /// Prompt caching: Anthropic-backed relays only populate
@@ -337,7 +356,7 @@ impl LlmClient {
                         // retry once so caching never becomes an outage — but
                         // only when the 400 is actually about caching, so an
                         // unrelated bad request does not burn a round trip.
-                        let err_body = resp.text().await.unwrap_or_default();
+                        let err_body = error_response_text(resp, &cancel_token).await?;
                         if !is_cache_rejection(&err_body) {
                             error!("LLM API returned error 400: {}", err_body);
                             bail!("LLM API error (400): {}", err_body);
@@ -357,7 +376,7 @@ impl LlmClient {
                         || status.as_u16() == 429)
                         && attempts < max_attempts
                     {
-                        let err_body = resp.text().await.unwrap_or_default();
+                        let err_body = error_response_text(resp, &cancel_token).await?;
                         warn!(
                             "LLM API transient error {} (attempt {}/{}): {}, retrying in {}ms...",
                             status,
@@ -366,10 +385,11 @@ impl LlmClient {
                             err_body,
                             attempts * 1500
                         );
-                        tokio::time::sleep(Duration::from_millis(1500 * attempts as u64)).await;
+                        retry_delay(Duration::from_millis(1500 * attempts as u64), &cancel_token)
+                            .await?;
                         continue;
                     } else {
-                        let error_text = resp.text().await.unwrap_or_default();
+                        let error_text = error_response_text(resp, &cancel_token).await?;
                         error!("LLM API returned error {}: {}", status, error_text);
                         bail!("LLM API error ({}): {}", status, error_text);
                     }
@@ -383,7 +403,8 @@ impl LlmClient {
                             err,
                             attempts * 1500
                         );
-                        tokio::time::sleep(Duration::from_millis(1500 * attempts as u64)).await;
+                        retry_delay(Duration::from_millis(1500 * attempts as u64), &cancel_token)
+                            .await?;
                         continue;
                     } else {
                         bail!("Failed to connect to LLM provider at {}: {}", url, err);
@@ -1016,6 +1037,35 @@ mod tool_dispatch_safety_tests {
     }
 
     #[test]
+    fn rejects_recycling_an_older_id_on_one_stream_index() {
+        let mut owners = HashMap::new();
+        owners.insert("call-1".into(), 0);
+        let recycled = ChunkToolCall {
+            index: 0,
+            id: Some("call-1".into()),
+            r#type: Some("function".into()),
+            function: None,
+        };
+        assert!(validate_tool_call_metadata(&recycled, Some("call-2"), &owners).is_err());
+    }
+
+    #[test]
+    fn allows_distinct_tool_calls_reusing_one_stream_index() {
+        let mut owners = HashMap::new();
+        owners.insert("call-1".into(), 0);
+        let next = ChunkToolCall {
+            index: 0,
+            id: Some("call-2".into()),
+            r#type: Some("function".into()),
+            function: None,
+        };
+        assert_eq!(
+            validate_tool_call_metadata(&next, Some("call-1"), &owners).unwrap(),
+            Some("call-2".into())
+        );
+    }
+
+    #[test]
     fn only_complete_or_compatibility_finish_reasons_can_dispatch_tools() {
         assert!(tool_calls_may_execute(Some("tool_calls")));
         assert!(tool_calls_may_execute(Some("function_call")));
@@ -1025,5 +1075,65 @@ mod tool_dispatch_safety_tests {
         assert!(!tool_calls_may_execute(Some("length")));
         assert!(!tool_calls_may_execute(Some("content_filter")));
         assert!(!tool_calls_may_execute(Some("other")));
+    }
+}
+
+#[cfg(test)]
+mod retry_cancellation_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn cancellation_interrupts_an_already_pending_retry_delay() {
+        let cancel = CancellationToken::new();
+        let delay = retry_delay(Duration::from_secs(60), &cancel);
+        tokio::pin!(delay);
+        // Poll once to prove this is cancellation DURING a backoff, not merely
+        // an already-cancelled token checked before starting the wait.
+        assert!(futures_util::poll!(delay.as_mut()).is_pending());
+        cancel.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(1), delay)
+            .await
+            .expect("cancellation must not wait for the 60-second backoff")
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_stalled_error_response_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, wait_release) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+                assert!(request.len() <= 4096, "fixture request headers too large");
+            }
+            socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx").await.unwrap();
+            // Keep the promised body incomplete until the test explicitly ends.
+            let _ = wait_release.await;
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}"))
+            .send()
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let text = error_response_text(response, &cancel);
+        tokio::pin!(text);
+        assert!(futures_util::poll!(text.as_mut()).is_pending());
+        cancel.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(1), text)
+            .await
+            .expect("cancellation must not wait for a stalled response body")
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        let _ = release.send(());
+        server.await.unwrap();
     }
 }

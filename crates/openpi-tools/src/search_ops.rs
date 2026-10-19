@@ -220,18 +220,26 @@ impl SearchOps {
     }
 
     fn glob_match(text: &str, pattern: &str) -> bool {
-        fn rec(t: &[u8], p: &[u8]) -> bool {
-            if p.is_empty() {
-                return t.is_empty();
+        // Each (pattern, character) pair is visited once. Recursive wildcard
+        // backtracking can otherwise monopolize an agent worker exponentially
+        // on an ordinary non-matching filename and a model-supplied pattern.
+        let text: Vec<char> = text.chars().collect();
+        let mut matched = vec![false; text.len() + 1];
+        matched[0] = true;
+        for token in pattern.chars() {
+            if token == '*' {
+                for i in 1..=text.len() {
+                    matched[i] |= matched[i - 1];
+                }
+            } else {
+                for i in (1..=text.len()).rev() {
+                    matched[i] = matched[i - 1]
+                        && (token == '?' || token.eq_ignore_ascii_case(&text[i - 1]));
+                }
+                matched[0] = false;
             }
-            if p[0] == b'*' {
-                return rec(t, &p[1..]) || (!t.is_empty() && rec(&t[1..], p));
-            }
-            !t.is_empty()
-                && (p[0] == b'?' || p[0].eq_ignore_ascii_case(&t[0]))
-                && rec(&t[1..], &p[1..])
         }
-        rec(text.as_bytes(), pattern.as_bytes())
+        matched[text.len()]
     }
 
     fn is_binary_file(path: &Path) -> bool {
@@ -249,6 +257,30 @@ impl SearchOps {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn wildcard_matching_is_bounded_and_unicode_aware() {
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done.send(SearchOps::glob_match(
+                &"a".repeat(200),
+                &format!("{}b", "*a".repeat(100)),
+            ))
+            .unwrap();
+        });
+        assert!(!result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("pathological wildcard matching must finish without exponential backtracking"));
+        worker.join().unwrap();
+        assert!(SearchOps::glob_match("文.rs", "?.rs"));
+        assert!(SearchOps::glob_match("src/文.rs", "*/*.rs"));
+        assert!(SearchOps::glob_match("", "**"));
+        assert!(!SearchOps::glob_match("", "?"));
+        assert!(SearchOps::glob_match("A.rs", "a.RS"));
+        assert!(SearchOps::glob_match("文", "*"));
+        assert!(!SearchOps::glob_match("文", "??"));
+        assert!(!SearchOps::glob_match("a", "*b*"));
+    }
 
     #[test]
     fn glob_patterns_match_relative_paths_case_insensitively() {

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Deterministic integration-test gates; absent from ordinary/release builds.
+test-support = []
+
 [dependencies]
 openpi-proto = { path = "../openpi-proto" }
 openpi-tools = { path = "../openpi-tools" }

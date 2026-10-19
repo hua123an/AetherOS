@@ -36,6 +36,16 @@ pub struct TaskLogWriter {
 
 impl TaskLogWriter {
     pub fn new(run_id: &str) -> Self {
+        // IPC callers can supply a run id to cancel_run. It must never become
+        // an arbitrary path (or create a log for ../../outside the runs dir).
+        if !Self::valid_run_id(run_id) {
+            return Self {
+                run_id: run_id.to_string(),
+                stdout_file: None,
+                stderr_file: None,
+                combined_file: None,
+            };
+        }
         let dir = openpi_runs_dir();
         let _ = create_dir_all(&dir);
 
@@ -63,6 +73,14 @@ impl TaskLogWriter {
             stderr_file,
             combined_file,
         }
+    }
+
+    fn valid_run_id(run_id: &str) -> bool {
+        !run_id.is_empty()
+            && run_id.len() <= 128
+            && run_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
     }
 
     pub fn write_stdout(&mut self, text: &str) {
@@ -243,15 +261,18 @@ impl Scheduler {
         // Persist cancellation before removing the token while holding the
         // same lock, so a starting worker cannot recreate an uncancelled one.
         let mut map = self.active_runs.lock().unwrap();
-        let updated = self.storage.cancel_run(run_id)?;
+        let (updated, did_cancel) = self.storage.cancel_run_with_outcome(run_id)?;
         if let Some(token) = map.remove(run_id) {
             token.cancel();
         }
         drop(map);
 
-        // Append cancellation notice to log if exists
-        let mut writer = TaskLogWriter::new(run_id);
-        writer.write_stderr("\n[Task run cancelled by user]\n");
+        // Unknown ids and already-completed runs were not cancelled; do not
+        // manufacture log files or a false cancellation notice for them.
+        if did_cancel {
+            let mut writer = TaskLogWriter::new(run_id);
+            writer.write_stderr("\n[Task run cancelled by user]\n");
+        }
 
         Ok(updated)
     }
@@ -264,10 +285,30 @@ impl Scheduler {
         result: Option<&str>,
         error: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.unregister_active_run(run_id).await;
+        let mut map = self.active_runs.lock().unwrap();
         let finished_at = Utc::now().to_rfc3339();
         self.storage
             .update_run_finish(run_id, status, exit_code, result, error, &finished_at)?;
+        map.remove(run_id);
+        Ok(())
+    }
+
+    /// Future destruction cannot await or rely on a live runtime. Cancel the
+    /// worker and persist its receipt synchronously; session cleanup is separate.
+    pub fn abandon_run(&self, run_id: &str) -> anyhow::Result<()> {
+        let mut map = self.active_runs.lock().unwrap();
+        if let Some(token) = map.get(run_id) {
+            token.cancel();
+        }
+        self.storage.update_run_finish(
+            run_id,
+            "cancelled",
+            130,
+            None,
+            Some("Task worker future dropped"),
+            &Utc::now().to_rfc3339(),
+        )?;
+        map.remove(run_id);
         Ok(())
     }
 
@@ -306,6 +347,27 @@ impl Scheduler {
 mod tests {
     use super::*;
     use openpi_storage::TaskRecord;
+
+    #[test]
+    fn task_log_ids_cannot_escape_runs_directory() {
+        for id in [
+            "",
+            "..",
+            "../outside",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "bad\0id",
+        ] {
+            assert!(!TaskLogWriter::valid_run_id(id));
+            let writer = TaskLogWriter::new(id);
+            assert!(writer.stdout_file.is_none());
+            assert!(writer.stderr_file.is_none());
+            assert!(writer.combined_file.is_none());
+        }
+        assert!(!TaskLogWriter::valid_run_id(&"x".repeat(129)));
+        assert!(TaskLogWriter::valid_run_id("run-abc_123"));
+    }
 
     #[test]
     fn test_dag_engine_sorting() {
@@ -389,11 +451,27 @@ mod tests {
         assert_eq!(fetched_run.status, "succeeded");
         assert_eq!(fetched_run.exit_code, Some(0));
         assert_eq!(fetched_run.result.as_deref(), Some("Finished successfully"));
+        assert_eq!(
+            scheduler.cancel_run(&run.id).await.unwrap().unwrap().status,
+            "succeeded"
+        );
+        for suffix in ["stdout.log", "stderr.log", "log"] {
+            assert!(!openpi_runs_dir()
+                .join(format!("{}.{suffix}", run.id))
+                .exists());
+        }
+        let unknown = format!("missing-{}", Uuid::new_v4());
+        assert!(scheduler.cancel_run(&unknown).await.unwrap().is_none());
+        assert!(!openpi_runs_dir().join(format!("{unknown}.log")).exists());
 
         // 4. Test cancel run
         let run2 = scheduler.trigger_task("t-sched", "cron").unwrap();
         let cancelled = scheduler.cancel_run(&run2.id).await.unwrap().unwrap();
         assert_eq!(cancelled.status, "cancelled");
+        let log = openpi_runs_dir().join(format!("{}.log", run2.id));
+        let original_log = std::fs::read(&log).unwrap();
+        scheduler.cancel_run(&run2.id).await.unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), original_log);
 
         // A worker can return after cancel_run() has persisted the terminal
         // state; completion must not resurrect it as succeeded.

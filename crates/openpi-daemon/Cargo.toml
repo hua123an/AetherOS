@@ -33,3 +33,6 @@ argon2 = "0.5"
 rand = "0.8"
 tokio-tungstenite = "0.24"
 notify = "8"
+
+[dev-dependencies]
+openpi-engine = { path = "../openpi-engine", features = ["test-support"] }
