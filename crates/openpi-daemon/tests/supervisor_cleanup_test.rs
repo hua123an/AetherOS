@@ -24,7 +24,7 @@ use tokio::{
 
 static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
-const LIMIT: Duration = Duration::from_secs(20);
+const LIMIT: Duration = Duration::from_secs(60);
 
 struct Fixture {
     supervisor: Supervisor,
@@ -85,7 +85,15 @@ impl Fixture {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let messages = request["messages"].as_array().unwrap();
                     let latest = messages.iter().rposition(|m| m["role"] == "user").unwrap();
-                    let old = messages[latest]["content"].as_str() == Some("BLOCK_OLD_TURN");
+                    // Hold the first replacement at the cancellable provider
+                    // boundary until the second steer cancels its request.
+                    if messages[latest]["content"].as_str() == Some("FIRST_REPLACEMENT") {
+                        let _ = stream.read_u8().await;
+                        return;
+                    }
+                    let old = messages[latest]["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("BLOCK_OLD_TURN"));
                     let tool_done = messages[latest + 1..].iter().any(|m| m["role"] == "tool");
                     let (delta, finish) = if old && !tool_done {
                         (
@@ -130,7 +138,7 @@ impl Fixture {
         }
     }
 
-    async fn blocked_turn(&self) -> CleanupGate {
+    async fn gate(&self) -> CleanupGate {
         let fifo = self.work.join("cleanup.fifo");
         assert!(std::process::Command::new("mkfifo")
             .arg(&fifo)
@@ -159,10 +167,15 @@ impl Fixture {
             let _ = wait_release.recv_timeout(LIMIT);
             drop(file); // EOF lets the real read tool and old run_turn unwind.
         });
-        let gate = CleanupGate {
+        CleanupGate {
             release: Some(release),
             writer: Some(writer),
-        };
+            ready: Some(wait_ready),
+        }
+    }
+
+    async fn blocked_turn(&self) -> CleanupGate {
+        let mut gate = self.gate().await;
         self.supervisor
             .send_rpc(
                 &self.sid,
@@ -170,10 +183,7 @@ impl Fixture {
             )
             .await
             .unwrap();
-        tokio::time::timeout(LIMIT, wait_ready)
-            .await
-            .unwrap()
-            .unwrap();
+        gate.wait_ready().await;
         assert!(self.supervisor.engine.is_running(&self.sid).await);
         gate
     }
@@ -189,9 +199,16 @@ impl Fixture {
 struct CleanupGate {
     release: Option<mpsc::Sender<()>>,
     writer: Option<tokio::task::JoinHandle<()>>,
+    ready: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 impl CleanupGate {
+    async fn wait_ready(&mut self) {
+        self.ready.take().unwrap().await.unwrap();
+    }
     async fn release(mut self) {
+        if let Some(ready) = self.ready.take() {
+            let _ = tokio::time::timeout(LIMIT, ready).await;
+        }
         self.release.take().unwrap().send(()).unwrap();
         self.writer.take().unwrap().await.unwrap();
     }
@@ -333,6 +350,58 @@ async fn stop_waits_for_cleanup_then_immediate_prompt_succeeds() {
         .abort_and_wait(&fixture.sid)
         .await
         .unwrap();
+}
+
+// Explicit polling controls admission: neither steer is spawned. The provider
+// holds the first replacement until cancellation, preventing a completion race.
+// Before serialization, the second abort targeted the OLD turn, then waited on
+// the uncancelled replacement (or raced its admission and was rejected).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_steers_serialize_abort_and_replacement_admission() {
+    let _lock = ENV_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let gate = fixture.blocked_turn().await;
+    let mut rx = fixture.supervisor.subscribe_events();
+    let first_command = json!({"type":"steer","message":"FIRST_REPLACEMENT"});
+    let second_command = json!({"type":"steer","message":"SECOND_REPLACEMENT"});
+    let first = fixture.supervisor.send_rpc(&fixture.sid, &first_command);
+    let second = fixture.supervisor.send_rpc(&fixture.sid, &second_command);
+    tokio::pin!(first, second);
+    assert_pending(first.as_mut()).await;
+    assert_pending(second.as_mut()).await;
+    gate.release().await;
+    tokio::time::timeout(LIMIT, async {
+        while fixture.supervisor.engine.is_running(&fixture.sid).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    first.await.unwrap();
+    let replacement = fixture
+        .supervisor
+        .engine
+        .cancellation_token(&fixture.sid)
+        .await
+        .expect("first replacement must hold the execution slot");
+    assert!(!replacement.is_cancelled());
+    assert_pending(second.as_mut()).await;
+    assert!(
+        replacement.is_cancelled(),
+        "second steer must cancel the first replacement, not just the old turn"
+    );
+    tokio::time::timeout(LIMIT, second).await.unwrap().unwrap();
+    let old = settled(&mut rx, &fixture.sid).await;
+    let first = settled(&mut rx, &fixture.sid).await;
+    let second = settled(&mut rx, &fixture.sid).await;
+    assert_eq!(old.last().unwrap()["status"], "cancelled");
+    assert_eq!(first.last().unwrap()["status"], "cancelled");
+    assert_eq!(second.last().unwrap()["status"], "succeeded");
+    let ids: std::collections::HashSet<_> = [old, first, second]
+        .iter()
+        .map(|events| events.last().unwrap()["turnId"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -480,4 +549,179 @@ async fn cleanup_timeout_preserves_active_turn_and_workspace_and_allows_retry() 
         .abort_and_wait(&fixture.sid)
         .await
         .unwrap();
+}
+
+async fn wait_for_ephemeral_sid(fixture: &Fixture) -> String {
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(session) =
+                fixture
+                    .supervisor
+                    .list_sessions()
+                    .await
+                    .into_iter()
+                    .find(|session| {
+                        session.session_id.starts_with("subagent-")
+                            && session.cwd == fixture.work.to_string_lossy()
+                    })
+            {
+                return session.session_id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_all_timeout_preserves_active_state_and_retry_succeeds() {
+    let _lock = ENV_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let gate = fixture.blocked_turn().await;
+    let shutdown = fixture.supervisor.shutdown_all();
+    tokio::pin!(shutdown);
+    assert_pending(shutdown.as_mut()).await;
+    let error = tokio::time::timeout(Duration::from_secs(12), shutdown)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    assert!(fixture.supervisor.engine.is_running(&fixture.sid).await);
+    assert!(
+        fixture
+            .supervisor
+            .get_session(&fixture.sid)
+            .await
+            .unwrap()
+            .running
+    );
+    let rejected = fixture
+        .supervisor
+        .send_rpc(&fixture.sid, &json!({"type":"prompt","message":"NEW_TURN"}))
+        .await;
+    assert!(rejected.is_err());
+    gate.release().await;
+    fixture.supervisor.shutdown_all().await.unwrap();
+    let rejected_after_retry = fixture
+        .supervisor
+        .send_rpc(&fixture.sid, &json!({"type":"prompt","message":"NEW_TURN"}))
+        .await;
+    assert!(rejected_after_retry.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_ephemeral_future_cancels_waits_and_deletes_session() {
+    let _lock = ENV_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let mut gate = fixture.gate().await;
+    let mut future = Box::pin(fixture.supervisor.run_ephemeral_subagent(
+        "BLOCK_OLD_TURN",
+        "drop-test",
+        fixture.work.to_str().unwrap(),
+        60,
+    ));
+    tokio::select! {
+        result = &mut future => panic!("subagent finished before FIFO gate: {result:?}"),
+        _ = gate.wait_ready() => {},
+    }
+    let sid = wait_for_ephemeral_sid(&fixture).await;
+    drop(future);
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if fixture
+                .supervisor
+                .engine
+                .cancellation_token(&sid)
+                .await
+                .unwrap()
+                .is_cancelled()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(fixture.supervisor.get_session(&sid).await.is_some());
+    assert!(fixture.supervisor.engine.is_running(&sid).await);
+    gate.release().await;
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if !fixture
+                .supervisor
+                .list_sessions()
+                .await
+                .iter()
+                .any(|session| session.session_id == sid)
+                && !fixture.supervisor.engine.is_running(&sid).await
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ephemeral_timeout_reports_cleanup_error_and_preserves_active_session() {
+    let _lock = ENV_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let mut gate = fixture.gate().await;
+    let supervisor = fixture.supervisor.clone();
+    let cwd = fixture.work.to_string_lossy().to_string();
+    let task = tokio::spawn(async move {
+        supervisor
+            .run_ephemeral_subagent("BLOCK_OLD_TURN", "timeout-test", &cwd, 1)
+            .await
+    });
+    let sid = wait_for_ephemeral_sid(&fixture).await;
+    gate.wait_ready().await;
+    let error = tokio::time::timeout(Duration::from_secs(13), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("subagent timed out"));
+    assert!(error.to_string().contains("cleanup failed"));
+    assert!(fixture
+        .supervisor
+        .list_sessions()
+        .await
+        .iter()
+        .any(|session| session.session_id == sid));
+    gate.release().await;
+    fixture.supervisor.delete_session(&sid).await.unwrap();
+    assert!(!fixture
+        .supervisor
+        .list_sessions()
+        .await
+        .iter()
+        .any(|session| session.session_id == sid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ephemeral_subagent_success_deletes_temporary_session() {
+    let _lock = ENV_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let result = fixture
+        .supervisor
+        .run_ephemeral_subagent(
+            "complete normally",
+            "success-test",
+            fixture.work.to_str().unwrap(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(result.contains("replacement completed"));
+    assert!(!fixture
+        .supervisor
+        .list_sessions()
+        .await
+        .iter()
+        .any(|session| session.name.as_deref() == Some("Subagent: success-test")));
 }

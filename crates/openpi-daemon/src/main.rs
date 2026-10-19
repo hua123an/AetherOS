@@ -123,8 +123,13 @@ async fn main() -> anyhow::Result<()> {
             info!(
                 "Received termination signal, cleanly reaping all managed session subprocesses..."
             );
-            supervisor_clone.shutdown_all().await;
-            std::process::exit(0);
+            match supervisor_clone.shutdown_all().await {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    tracing::error!("Daemon shutdown cleanup failed: {error}");
+                    std::process::exit(1);
+                }
+            }
         }
     });
 

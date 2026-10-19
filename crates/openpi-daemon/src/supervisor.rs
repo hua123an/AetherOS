@@ -63,6 +63,8 @@ pub struct ManagedSession {
 #[derive(Clone)]
 pub struct Supervisor {
     sessions: Arc<Mutex<HashMap<String, ManagedSession>>>,
+    // Weak entries avoid retaining a lock for every historical session ID.
+    control_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     pub event_tx: broadcast::Sender<(String, Value)>,
     pub jev: Arc<openpi_jev::JevCoordinator>,
     pub memory: Arc<openpi_memory::CodebaseMemoryManager>,
@@ -71,6 +73,39 @@ pub struct Supervisor {
     pub gateway: Arc<crate::gateway::ExecutionGateway>,
     pub event_bus: Arc<crate::event_bus::EventBus>,
     pub attribution: Arc<openpi_safety::attribution::PreferenceManager>,
+}
+
+struct EphemeralCleanupGuard {
+    supervisor: Option<Supervisor>,
+    session_id: String,
+}
+impl EphemeralCleanupGuard {
+    fn new(supervisor: Supervisor, session_id: String) -> Self {
+        Self {
+            supervisor: Some(supervisor),
+            session_id,
+        }
+    }
+    fn disarm(&mut self) {
+        self.supervisor = None;
+    }
+}
+impl Drop for EphemeralCleanupGuard {
+    fn drop(&mut self) {
+        let Some(supervisor) = self.supervisor.take() else {
+            return;
+        };
+        let session_id = self.session_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) = supervisor.cleanup_ephemeral_session(&session_id).await {
+                    tracing::error!(session_id = %session_id, "dropped ephemeral subagent future cleanup failed: {error}");
+                }
+            });
+        } else {
+            tracing::error!(session_id = %self.session_id, "dropped ephemeral subagent future without a Tokio runtime; cleanup could not be scheduled");
+        }
+    }
 }
 
 impl Supervisor {
@@ -184,6 +219,7 @@ impl Supervisor {
 
         let supervisor = Self {
             sessions: Arc::new(Mutex::new(map)),
+            control_locks: Arc::new(Mutex::new(HashMap::new())),
             event_tx,
             jev,
             memory,
@@ -400,6 +436,8 @@ impl Supervisor {
         tool_limit: Option<usize>,
     ) -> anyhow::Result<String> {
         let sid = format!("subagent-{}", uuid::Uuid::new_v4());
+        // Arm before creation: saving the newly inserted session also awaits.
+        let mut cleanup = EphemeralCleanupGuard::new(self.clone(), sid.clone());
         self.create_session(
             sid.clone(),
             cwd.to_string(),
@@ -419,18 +457,15 @@ impl Supervisor {
             .prompt_with_policy(&sid, &directive, cwd, None, read_only, tool_limit)
             .await
         {
-            let _ = self.delete_session(&sid).await;
-            return Err(e);
+            let cleanup_result = self.cleanup_ephemeral_session(&sid).await;
+            cleanup.disarm();
+            return match cleanup_result {
+                Ok(()) => Err(e),
+                Err(cleanup_error) => Err(anyhow::anyhow!(
+                    "subagent failed: {e}; cleanup failed: {cleanup_error}"
+                )),
+            };
         }
-        struct CancelOnDrop(Option<tokio_util::sync::CancellationToken>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                if let Some(token) = &self.0 {
-                    token.cancel();
-                }
-            }
-        }
-        let _cancel_guard = CancelOnDrop(self.engine.cancellation_token(&sid).await);
         let wait = async {
             let mut text = String::new();
             let mut error = None;
@@ -487,9 +522,30 @@ impl Supervisor {
         };
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(timeout_secs.max(1)), wait).await;
-        let _ = self.engine.abort_and_wait(&sid).await;
-        let _ = self.delete_session(&sid).await;
-        result.map_err(|_| anyhow::anyhow!("subagent timed out"))?
+        let cleanup_result = self.cleanup_ephemeral_session(&sid).await;
+        cleanup.disarm();
+        let result = result
+            .map_err(|_| anyhow::anyhow!("subagent timed out"))
+            .and_then(|result| result);
+        match (result, cleanup_result) {
+            (Ok(text), Ok(())) => Ok(text),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(cleanup_error)) => Err(anyhow::anyhow!(
+                "subagent completed but cleanup failed: {cleanup_error}"
+            )),
+            (Err(error), Err(cleanup_error)) => {
+                Err(anyhow::anyhow!("{error}; cleanup failed: {cleanup_error}"))
+            }
+        }
+    }
+
+    async fn cleanup_ephemeral_session(&self, sid: &str) -> anyhow::Result<()> {
+        // delete_session already cancels and waits before removing metadata.
+        // Do not retry that barrier implicitly (doubling the failure timeout),
+        // nor hide an active session when its cleanup could not complete.
+        self.delete_session(sid)
+            .await
+            .map_err(|error| anyhow::anyhow!("deleting subagent session: {error}"))
     }
 
     pub async fn create_session(
@@ -518,7 +574,6 @@ impl Supervisor {
             created_at: now.clone(),
             updated_at: now,
         };
-
         {
             let mut sessions = self.sessions.lock().await;
             sessions.insert(
@@ -529,7 +584,6 @@ impl Supervisor {
                 },
             );
         }
-
         self.save_records().await;
         Ok(info)
     }
@@ -639,6 +693,13 @@ impl Supervisor {
 
     pub async fn send_rpc(&self, session_id: &str, command: &Value) -> anyhow::Result<Value> {
         let cmd_type = command.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        // Hold across BOTH abort/wait and replacement admission. Serializing
+        // only either half lets two steers race into the same empty turn slot.
+        let _control = if matches!(cmd_type, "prompt" | "steer") {
+            Some(self.session_control_guard(session_id).await)
+        } else {
+            None
+        };
         match cmd_type {
             "prompt" => {
                 let msg = command
@@ -765,6 +826,21 @@ impl Supervisor {
         }
     }
 
+    async fn session_control_guard(&self, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.control_locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(lock) = locks.get(session_id).and_then(std::sync::Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(session_id.to_string(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
+
     pub async fn stop_session(&self, session_id: &str) -> anyhow::Result<()> {
         self.engine.abort_and_wait(session_id).await?;
         let mut sessions = self.sessions.lock().await;
@@ -778,10 +854,8 @@ impl Supervisor {
         Ok(())
     }
 
-    pub async fn shutdown_all(&self) {
-        if let Err(error) = self.engine.shutdown_and_wait().await {
-            tracing::error!("Agent shutdown cleanup failed: {}", error);
-        }
+    pub async fn shutdown_all(&self) -> anyhow::Result<()> {
+        self.engine.shutdown_and_wait().await?;
         let mut sessions = self.sessions.lock().await;
         for session in sessions.values_mut() {
             session.info.running = false;
@@ -791,6 +865,7 @@ impl Supervisor {
             }
         }
         tracing::info!("All managed sessions stopped.");
+        Ok(())
     }
 }
 
