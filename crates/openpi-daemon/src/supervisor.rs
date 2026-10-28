@@ -4,7 +4,9 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex};
+use tokio_util::sync::CancellationToken;
 
 use crate::follow_up_queue::{
     plan_follow_up, EnqueueOutcome, FollowUpAction, FollowUpQueue, QueuedTurn,
@@ -72,6 +74,88 @@ fn full_follow_up_queue_error(session_id: &str, capacity: usize) -> anyhow::Erro
     )
 }
 
+/// How often the follow-up safety net looks at the queues (gap D4, item 2).
+///
+/// Settle events are the fast path: when a turn ends normally the drain starts
+/// the next 追问 immediately, so this interval is on no latency-critical path —
+/// it only bounds how long a follow-up can sit when the settle never arrives
+/// (backend process crash, a `Lagged` broadcast, a turn that dies before
+/// `agent_settled`).
+///
+/// 30 seconds because:
+/// - it is well under the time a user needs to notice that a 追问 "never ran"
+///   (a minute or two of staring at the chat), so the safety net still feels
+///   like a correction rather than a lost message;
+/// - it is longer than a healthy turn spends between "queue non-empty" and its
+///   own settle, so a sweep practically never competes with the fast path;
+/// - two passes a minute cost one mutex acquisition and one map walk each, and
+///   nothing at all while every queue is empty — cheap enough to keep for the
+///   lifetime of the daemon.
+const FOLLOW_UP_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long the sweep waits before retrying a session whose parked follow-up it
+/// could not start (missing provider, kill switch, config being rewritten…).
+///
+/// Retrying every tick would turn one broken session into a `warn!` plus a
+/// `follow_up_failed` event twice a minute, forever. Ten minutes still lets a
+/// config fix take effect without restarting the daemon.
+const STALLED_FOLLOW_UP_RETRY: Duration = Duration::from_secs(600);
+
+/// How long a session may keep refusing to start its parked follow-ups before
+/// the sweep says something about it. Said once per stuck episode, with the
+/// pending count and the elapsed time, so a stuck session is visible without
+/// being noisy.
+const STALLED_FOLLOW_UP_WARN_AFTER: Duration = Duration::from_secs(300);
+
+/// Bookkeeping for a session the sweep has not managed to start yet.
+///
+/// `warned` makes the "this session is stuck" report one-shot: it exists so a
+/// user finds out, and so the log does not.
+#[derive(Debug)]
+struct StalledFollowUps {
+    /// When the sweep first failed to start this session's queue.
+    since: Instant,
+    /// Last start attempt, which paces [`STALLED_FOLLOW_UP_RETRY`].
+    last_attempt: Instant,
+    /// Whether the one-shot `warn!` for this episode already went out.
+    warned: bool,
+}
+
+impl StalledFollowUps {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            last_attempt: now,
+            warned: false,
+        }
+    }
+
+    fn ready_to_retry(&self) -> bool {
+        self.last_attempt.elapsed() >= STALLED_FOLLOW_UP_RETRY
+    }
+}
+
+/// What one drain attempt did.
+///
+/// The callers need to tell "started" apart from "tried and failed" for exactly
+/// one reason: a settle-driven drain must warn on every failure (a turn the
+/// user is waiting for did not run), while the sweep retries the same failure
+/// every tick and would otherwise repeat that warning — and its
+/// `follow_up_failed` event — until someone notices. Nothing about the drain
+/// itself changes: the queue, the locks and the hand-off stay in one place.
+#[derive(Debug)]
+enum DrainOutcome {
+    /// Nothing was parked any more by the time the queue lock was taken.
+    Idle,
+    /// The head of the queue was handed to the engine.
+    Started,
+    /// A turn is still running, so the queue stays parked.
+    StillRunning,
+    /// The engine refused the turn; it is back at the head of the queue (and
+    /// back on disk). Carries the reason for whichever caller logs it.
+    StartFailed(anyhow::Error),
+}
+
 pub struct ManagedSession {
     pub info: SessionInfo,
     pub pending: PendingMap,
@@ -88,6 +172,16 @@ pub struct Supervisor {
     /// Gap D4c: the disk mirror of `follow_ups`. A restart inside the parking
     /// window used to delete 追问 the RPC had already answered "queued" for.
     follow_up_store: FollowUpStore,
+    /// Cancels [`Supervisor::run_follow_up_sweep`]. `shutdown_all` fires it so
+    /// the safety net cannot outlive the daemon (or a finished test).
+    follow_up_sweep_cancel: CancellationToken,
+    /// Handle of the sweep task `new()` started, so shutdown can wait for it
+    /// instead of asserting it stopped.
+    follow_up_sweep_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Sessions the sweep has not managed to start, keyed by session. Bounded by
+    /// "sessions that currently refuse to start", and cleared the moment one
+    /// progresses again (see `StalledFollowUps`).
+    stalled_follow_ups: Arc<Mutex<HashMap<String, StalledFollowUps>>>,
     pub event_tx: broadcast::Sender<(String, Value)>,
     pub jev: Arc<openpi_jev::JevCoordinator>,
     pub memory: Arc<openpi_memory::CodebaseMemoryManager>,
@@ -214,6 +308,9 @@ impl Supervisor {
             // Resolved from OPENPI_DIR / OPENPI_DB_PATH, i.e. this instance's own
             // data dir: two daemons on different dirs never share the file.
             follow_up_store: FollowUpStore::from_env(),
+            follow_up_sweep_cancel: CancellationToken::new(),
+            follow_up_sweep_task: Arc::new(std::sync::Mutex::new(None)),
+            stalled_follow_ups: Arc::new(Mutex::new(HashMap::new())),
             event_tx,
             jev,
             memory,
@@ -264,6 +361,20 @@ impl Supervisor {
         tokio::spawn(async move {
             sup_follow_up.run_follow_up_drain_loop().await;
         });
+
+        // D4 item 2: a settle that never arrives (crashed backend, lagged
+        // broadcast) would park a 追问 until the *next* settle, i.e. possibly
+        // forever on a quiet session. This sweep is the bounded safety net; the
+        // loop above stays the fast path.
+        let sup_sweep = supervisor.clone();
+        let sweep_task = tokio::spawn(async move {
+            sup_sweep.run_follow_up_sweep(FOLLOW_UP_SWEEP_INTERVAL).await;
+        });
+        // `new()` is synchronous and often called from inside a runtime, so the
+        // slot is a `std` mutex held for one assignment (never across an await).
+        if let Ok(mut slot) = supervisor.follow_up_sweep_task.lock() {
+            *slot = Some(sweep_task);
+        }
 
         // D4c: a previous process may have died holding parked 追问. They were
         // acknowledged as "queued", so they are loaded and started here instead
@@ -809,7 +920,9 @@ impl Supervisor {
             self.follow_up_store.path().display()
         );
         for session_id in restored.sessions {
-            self.drain_follow_up(&session_id).await;
+            if let DrainOutcome::StartFailed(error) = self.drain_follow_up(&session_id).await {
+                Self::warn_follow_up_start_failed(&session_id, &error);
+            }
         }
     }
 
@@ -881,7 +994,11 @@ impl Supervisor {
                         event.get("type").and_then(Value::as_str),
                         Some("turn_end") | Some("agent_settled")
                     ) {
-                        self.drain_follow_up(&session_id).await;
+                        if let DrainOutcome::StartFailed(error) =
+                            self.drain_follow_up(&session_id).await
+                        {
+                            Self::warn_follow_up_start_failed(&session_id, &error);
+                        }
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
@@ -900,9 +1017,14 @@ impl Supervisor {
     }
 
     /// Starts the next parked follow-up for one session, if any.
-    async fn drain_follow_up(&self, session_id: &str) {
+    ///
+    /// The one and only drain implementation: the settle loop, the `Lagged`
+    /// sweep, restart recovery and `sweep_parked_follow_ups` all call it, so the
+    /// queue order, the "one turn per session" checks and the on-disk hand-off
+    /// cannot drift between triggers.
+    async fn drain_follow_up(&self, session_id: &str) -> DrainOutcome {
         if self.pending_follow_ups(session_id).await == 0 {
-            return;
+            return DrainOutcome::Idle;
         }
         // The settle event is published while the engine still holds the
         // session's slot and the slot is cleared before that lock is released,
@@ -919,18 +1041,27 @@ impl Supervisor {
                 "Session {} still has a running turn; queued follow-ups stay parked until the next settle",
                 session_id
             );
-            return;
+            return DrainOutcome::StillRunning;
         }
         let (cwd, model_override) = self.turn_context(session_id).await;
         let Some(turn) = self.take_next_follow_up(session_id).await else {
-            return;
+            return DrainOutcome::Idle;
         };
         // Last check before committing the turn: an RPC may have started one in
         // the gap. Put it back rather than dropping it — a lost frame here would
         // be exactly the bug this queue exists for.
+        //
+        // This is the *narrowest* window in the whole drain and it is not closed
+        // here: between this check and `EngineSessionManager::prompt_with`
+        // inserting the session into `active_sessions`, another trigger (a
+        // `prompt` RPC, a settle, the sweep) can start a turn. The engine owns
+        // the authoritative per-session start lock and refuses the second start
+        // ("session … already has a running turn"), so the loser ends up in the
+        // `StartFailed` arm below and re-parks instead of double-running; a real
+        // double run is impossible, only one stray failure event is.
         if self.engine.is_running(session_id).await {
             self.requeue_follow_up(session_id, turn).await;
-            return;
+            return DrainOutcome::StillRunning;
         }
         // D4c: hand-off point. The sidecar entry is deleted *here*, before the
         // engine is asked to run the turn — not when the turn settles. A crash
@@ -953,15 +1084,13 @@ impl Supervisor {
                         "message": turn.message,
                     }),
                 ));
+                DrainOutcome::Started
             }
             Err(error) => {
                 // The RPC already told the client "queued", so the failure has to
-                // be visible somewhere other than a `true`.
-                tracing::warn!(
-                    "Queued follow-up for session {} failed to start: {}",
-                    session_id,
-                    error
-                );
+                // be visible somewhere other than a `true` — through the event
+                // below, and through whichever caller logs the outcome.
+                //
                 // D4c: the sidecar entry was dropped at hand-off, and this turn
                 // never actually reached the engine. Put it back at the head (and
                 // back on disk) so neither a retry nor a restart can lose it.
@@ -976,8 +1105,21 @@ impl Supervisor {
                         "error": error.to_string(),
                     }),
                 ));
+                DrainOutcome::StartFailed(error)
             }
         }
+    }
+
+    /// The one wording for "a queued 追问 did not run", shared by every
+    /// settle-driven caller. The sweep deliberately does *not* call this on
+    /// every attempt — it retries on a timer and would repeat the line forever
+    /// (see `note_stalled_follow_up`).
+    fn warn_follow_up_start_failed(session_id: &str, error: &anyhow::Error) {
+        tracing::warn!(
+            "Queued follow-up for session {} failed to start: {}",
+            session_id,
+            error
+        );
     }
 
     /// Background sweep used when settle events were lost.
@@ -991,7 +1133,186 @@ impl Supervisor {
                 .collect()
         };
         for sid in session_ids {
-            self.drain_follow_up(&sid).await;
+            if let DrainOutcome::StartFailed(error) = self.drain_follow_up(&sid).await {
+                Self::warn_follow_up_start_failed(&sid, &error);
+            }
+        }
+    }
+
+    /// The bounded safety net for gap D4, item 2: a periodic pass that starts
+    /// the next parked follow-up for every session that has one waiting and no
+    /// turn running.
+    ///
+    /// Runs until [`Supervisor::stop_follow_up_sweep`] is called (`shutdown_all`
+    /// does it), so neither the daemon nor a test leaves the task behind.
+    async fn run_follow_up_sweep(self, interval: Duration) {
+        let mut ticker = tokio::time::interval(interval);
+        // `Delay`, not the default `Burst`: after a long stall (laptop asleep,
+        // engine blocked) the point is one sweep now, not a burst of catch-up
+        // sweeps that could start several turns back-to-back.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = self.follow_up_sweep_cancel.cancelled() => break,
+                _ = ticker.tick() => self.sweep_parked_follow_ups().await,
+            }
+        }
+        tracing::debug!("follow-up sweep stopped");
+    }
+
+    /// One sweep pass over the sessions that still have parked follow-ups.
+    ///
+    /// Silent by design: an empty queue costs one lock and one early return, and
+    /// a session that is simply busy is skipped without a word — the settle path
+    /// owns it.
+    async fn sweep_parked_follow_ups(&self) {
+        let parked: Vec<(String, usize)> = {
+            let queues = self.follow_ups.lock().await;
+            queues
+                .iter()
+                .filter(|(_, queue)| !queue.is_empty())
+                .map(|(sid, queue)| (sid.clone(), queue.len()))
+                .collect()
+        };
+        for (session_id, pending) in parked {
+            self.sweep_session(session_id, pending).await;
+        }
+    }
+
+    /// The per-session half of a sweep pass.
+    ///
+    /// Window this closes: a turn that died before publishing `turn_end` /
+    /// `agent_settled` (backend crash, `Lagged` broadcast) left its queue parked
+    /// until the next settle — which on a quiet session never comes.
+    ///
+    /// Window it does not close: the gap between [`Supervisor::drain_follow_up`]'s
+    /// last `is_running` check and the engine registering the turn. The engine's
+    /// per-session start guard (`prompt_with` refuses a session that already has
+    /// an active turn) is what makes a double *execution* impossible there; the
+    /// loser arm re-parks the turn, so the worst case is one stray
+    /// `follow_up_failed` event, never a lost 追问 and never two turns running.
+    ///
+    /// The pre-check is not redundant with the drain's own check: without it a
+    /// session with a healthy long-running turn would make the drain wait its
+    /// full second and log "still has a running turn" twice a minute.
+    async fn sweep_session(&self, session_id: String, pending: usize) {
+        if self.engine.is_running(&session_id).await {
+            self.forget_stalled_follow_ups(&session_id).await;
+            return;
+        }
+        // A session that keeps refusing to start is retried, but not on every
+        // tick: a missing API key must not produce a warning and a
+        // `follow_up_failed` event every 30s for the lifetime of the daemon.
+        let ready = {
+            let stalled = self.stalled_follow_ups.lock().await;
+            stalled
+                .get(&session_id)
+                .map(StalledFollowUps::ready_to_retry)
+                .unwrap_or(true)
+        };
+        if !ready {
+            return;
+        }
+        match self.drain_follow_up(&session_id).await {
+            DrainOutcome::Started => {
+                self.forget_stalled_follow_ups(&session_id).await;
+                // The one line this task is allowed to print when it works: a
+                // turn the user was promised ("queued") just started late.
+                tracing::info!(
+                    "Follow-up sweep started the next queued turn for session {} ({} still parked); no settle event came back, so the safety net took over",
+                    session_id,
+                    pending.saturating_sub(1)
+                );
+            }
+            DrainOutcome::Idle | DrainOutcome::StillRunning => {
+                // Idle: another trigger drained the queue first. StillRunning: a
+                // turn appeared between the check and the drain, and that turn's
+                // own settle will carry the rest of the queue.
+                self.forget_stalled_follow_ups(&session_id).await;
+            }
+            DrainOutcome::StartFailed(error) => {
+                self.note_stalled_follow_up(&session_id, pending, &error)
+                    .await;
+            }
+        }
+    }
+
+    /// Records a failed sweep attempt, and reports a stuck session exactly once
+    /// per episode — with the pending count, how long it has been stuck and the
+    /// last reason — instead of repeating that warning on every tick.
+    async fn note_stalled_follow_up(
+        &self,
+        session_id: &str,
+        pending: usize,
+        error: &anyhow::Error,
+    ) {
+        let now = Instant::now();
+        let mut stalled = self.stalled_follow_ups.lock().await;
+        let entry = stalled
+            .entry(session_id.to_string())
+            .or_insert_with(|| StalledFollowUps::new(now));
+        entry.last_attempt = now;
+        let stuck_for = entry.since.elapsed();
+        if entry.warned || stuck_for < STALLED_FOLLOW_UP_WARN_AFTER {
+            tracing::debug!(
+                "Follow-up sweep could not start {} parked turn(s) for session {} ({:?} stuck): {}",
+                pending,
+                session_id,
+                stuck_for,
+                error
+            );
+            return;
+        }
+        entry.warned = true;
+        tracing::warn!(
+            "Session {} has had {} follow-up(s) parked for {:?} with no turn running, and the sweep cannot start them: {}. Retrying every {:?}.",
+            session_id,
+            pending,
+            stuck_for,
+            error,
+            STALLED_FOLLOW_UP_RETRY
+        );
+    }
+
+    /// Drops the stuck bookkeeping for a session that progressed again (or
+    /// emptied its queue), so a later episode can warn once more.
+    async fn forget_stalled_follow_ups(&self, session_id: &str) {
+        let mut stalled = self.stalled_follow_ups.lock().await;
+        stalled.remove(session_id);
+    }
+
+    /// Stops the sweep started by [`Supervisor::new`]. Idempotent.
+    fn stop_follow_up_sweep(&self) {
+        self.follow_up_sweep_cancel.cancel();
+    }
+
+    /// Waits for the sweep task to finish, returning whether it did.
+    ///
+    /// Called from `shutdown_all` so "the daemon stopped" also means "no
+    /// background task is still touching the follow-up queues"; the timeout only
+    /// exists so a drain caught mid-start cannot hang process exit.
+    async fn await_follow_up_sweep_stop(&self) -> bool {
+        self.stop_follow_up_sweep();
+        let handle = {
+            let mut slot = match self.follow_up_sweep_task.lock() {
+                Ok(slot) => slot,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            slot.take()
+        };
+        let Some(handle) = handle else {
+            return true;
+        };
+        match tokio::time::timeout(Duration::from_secs(5), handle).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                tracing::warn!("Follow-up sweep task ended abnormally: {}", error);
+                true
+            }
+            Err(_) => {
+                tracing::warn!("Follow-up sweep did not stop within 5s; leaving it to process exit");
+                false
+            }
         }
     }
 
@@ -1058,7 +1379,11 @@ impl Supervisor {
                                 // kick the drain instead of waiting for a settle
                                 // event that may never come.
                                 if !running {
-                                    self.drain_follow_up(session_id).await;
+                                    if let DrainOutcome::StartFailed(error) =
+                                        self.drain_follow_up(session_id).await
+                                    {
+                                        Self::warn_follow_up_start_failed(session_id, &error);
+                                    }
                                 }
                                 Ok(serde_json::json!({
                                     "type": "follow_up",
@@ -1202,6 +1527,9 @@ impl Supervisor {
     }
 
     pub async fn shutdown_all(&self) {
+        // Stop the safety net first: it starts turns, and starting one while the
+        // engine is being torn down would only produce a `follow_up_failed`.
+        self.await_follow_up_sweep_stop().await;
         if let Err(error) = self.engine.shutdown_and_wait().await {
             tracing::error!("Agent shutdown cleanup failed: {}", error);
         }
@@ -1232,3 +1560,471 @@ impl Default for Supervisor {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod follow_up_sweep_tests {
+    use super::*;
+    use openpi_proto::SessionMode;
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// One isolated data dir for the whole test binary.
+    ///
+    /// `OPENPI_DIR` is process-global while lib tests run on several threads, so
+    /// every test shares this root and separates itself with unique session ids
+    /// instead of its own directory — the same trade `tests/daemon_ipc_test.rs`
+    /// makes, and the reason nothing here touches the real `~/.openpi`.
+    fn isolated_openpi_dir() -> PathBuf {
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| {
+            let root = std::env::temp_dir()
+                .join(format!("openpi-sweep-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(root.join("agent")).unwrap();
+            std::env::set_var("OPENPI_DIR", &root);
+            std::env::set_var("OPENPI_DB_PATH", root.join("openpi.db"));
+            root
+        })
+        .clone()
+    }
+
+    /// A fake OpenAI-compatible endpoint: records what the model was asked to
+    /// answer, and never answers messages starting with `HOLD` — which is how a
+    /// "turn is still running" state is produced without a real provider.
+    #[derive(Clone)]
+    struct FakeModel {
+        seen: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl FakeModel {
+        /// How many turns were actually started for exactly this message.
+        ///
+        /// Equality, not substring: the engine's memory-extraction and
+        /// title-summary side calls quote the user's text inside a longer prompt,
+        /// and counting those would make one turn look like three.
+        fn turns_started(&self, message: &str) -> usize {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|seen| seen.trim() == message)
+                .count()
+        }
+    }
+
+    /// One fake model for the whole binary, on its own thread and runtime.
+    ///
+    /// Per-test endpoints are impossible: `models.json` lives in the shared
+    /// `OPENPI_DIR`, so concurrent tests would overwrite each other's port. The
+    /// thread matters too — `#[tokio::test]` tears its runtime down at the end
+    /// of the test that created the endpoint.
+    fn fake_model() -> FakeModel {
+        static MODEL: std::sync::OnceLock<FakeModel> = std::sync::OnceLock::new();
+        MODEL
+            .get_or_init(|| {
+                let root = isolated_openpi_dir();
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+                let seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+                // The two files the real daemon reads, so the turn path's
+                // `EngineConfig::load()` finds a provider that exists and never
+                // reaches a network the test does not own.
+                std::fs::write(
+                    root.join("agent/models.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "providers": {"sweep": {
+                            "baseUrl": base_url,
+                            "apiKey": "local-fixture-only",
+                            "promptCache": "off",
+                            "models": [{"id": "fixture", "contextWindow": 16000, "maxTokens": 2000}]
+                        }}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                std::fs::write(
+                    root.join("agent/settings.json"),
+                    br#"{"defaultProvider":"sweep","defaultModel":"fixture","maxSteps":5}"#,
+                )
+                .unwrap();
+                let state = seen.clone();
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("fake model runtime");
+                    runtime.block_on(async move {
+                        let listener = TcpListener::from_std(listener).expect("fake model listener");
+                        loop {
+                            let Ok((stream, _)) = listener.accept().await else {
+                                return;
+                            };
+                            tokio::spawn(handle_fake_model(stream, state.clone()));
+                        }
+                    });
+                });
+                FakeModel { seen }
+            })
+            .clone()
+    }
+
+    async fn handle_fake_model(mut stream: TcpStream, seen: Arc<StdMutex<Vec<String>>>) {
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            if stream.read_exact(&mut byte).await.is_err() {
+                return;
+            }
+            header.push(byte[0]);
+            assert!(header.len() < 65536, "request header never ended");
+        }
+        let size = String::from_utf8_lossy(&header)
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; size];
+        if stream.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let messages = request["messages"].as_array().cloned().unwrap_or_default();
+        let latest = messages
+            .iter()
+            .rposition(|message| message["role"] == "user")
+            .map(|index| user_text(&messages[index]))
+            .unwrap_or_default();
+        seen.lock().unwrap().push(latest.clone());
+        if latest.starts_with("HOLD") {
+            // Never answers while the test is alive: the engine keeps this
+            // session's turn "running", which is the state the sweep must skip.
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        let chunk = serde_json::json!({"id":"sweep","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]});
+        let end =
+            serde_json::json!({"id":"sweep","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+    }
+
+    fn user_text(message: &Value) -> String {
+        match &message["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    }
+
+    /// A live supervisor, one isolated session, the shared fake model and a
+    /// sweep the test drives itself with a short interval.
+    struct Fixture {
+        supervisor: Supervisor,
+        session_id: String,
+        model: FakeModel,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let model = fake_model();
+            let root = isolated_openpi_dir();
+            let work = root.join(format!("work-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&work).unwrap();
+            let mut supervisor = Supervisor::new();
+            let session_id = uuid::Uuid::new_v4().to_string();
+            // Every test owns its sidecar. The env-resolved store is
+            // process-global, so a turn one test parked would be found by
+            // another test's `Supervisor::new()` and "recovered" into a
+            // supervisor that never accepted it — the parked turn would then run
+            // twice. Recovery already ran above against the env store, which
+            // nothing parks into any more, so it restored nothing.
+            supervisor.follow_up_store =
+                FollowUpStore::at(root.join(format!("follow-ups-{session_id}.json")));
+            supervisor
+                .create_session(
+                    session_id.clone(),
+                    work.to_string_lossy().into_owned(),
+                    SessionMode::Code,
+                    Some("sweep/fixture".into()),
+                    Some("sweep-test".into()),
+                    Some(true),
+                )
+                .await
+                .unwrap();
+            Self {
+                supervisor,
+                session_id,
+                model,
+            }
+        }
+
+        /// Runs the safety net at a test interval — the product interval is 30s
+        /// and no test should ever wait it out.
+        fn spawn_sweep(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+            let supervisor = self.supervisor.clone();
+            tokio::spawn(async move { supervisor.run_follow_up_sweep(interval).await })
+        }
+
+        async fn stop_sweep(&self, handle: tokio::task::JoinHandle<()>) {
+            self.supervisor.stop_follow_up_sweep();
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("the sweep task outlived its cancellation")
+                .expect("the sweep task panicked");
+        }
+
+        /// Parks a 追问 exactly the way a "queued" RPC reply leaves it: in the
+        /// queue and on disk, with nothing running for the session.
+        async fn park(&self, message: &str) {
+            let outcome = self
+                .supervisor
+                .enqueue_follow_up(&self.session_id, QueuedTurn::new(message, Vec::new()))
+                .await;
+            assert!(
+                matches!(outcome, EnqueueOutcome::Queued { .. }),
+                "parking was refused: {outcome:?}"
+            );
+        }
+
+        async fn pending(&self) -> usize {
+            self.supervisor.pending_follow_ups(&self.session_id).await
+        }
+
+        async fn wait_for_seen(&self, needle: &str) {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while self.model.turns_started(needle) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the fake model was never asked to answer {needle}"));
+        }
+    }
+
+    /// Waits for one event kind for one session.
+    async fn wait_for_event(
+        events: &mut broadcast::Receiver<(String, Value)>,
+        session_id: &str,
+        kind: &str,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await {
+                    Ok((sid, event)) if sid == session_id && event["type"] == kind => return event,
+                    Ok(_) => continue,
+                    Err(error) => panic!("event channel failed before {kind} arrived: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {kind} event for session {session_id} within 15s"))
+    }
+
+    /// Collects this session's event kinds for `window`, so a test can assert
+    /// both what arrived and what did not.
+    async fn collect_events(
+        events: &mut broadcast::Receiver<(String, Value)>,
+        session_id: &str,
+        window: Duration,
+    ) -> Vec<String> {
+        let mut kinds = Vec::new();
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return kinds;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok((sid, event))) if sid == session_id => {
+                    if let Some(kind) = event["type"].as_str() {
+                        kinds.push(kind.to_string());
+                    }
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(error)) => panic!("event channel closed: {error}"),
+                Err(_) => return kinds,
+            }
+        }
+    }
+    #[tokio::test]
+    async fn sweep_starts_a_parked_follow_up_no_settle_event_can_reach() {
+        let fixture = Fixture::new().await;
+        let marker = format!("SWEEP-ONLY-{}", uuid::Uuid::new_v4().simple());
+        // Exactly the state a "queued" reply leaves behind — but no turn ever ran
+        // for this session, so no settle event can ever come back for it. Before
+        // the sweep, this 追问 waited for a signal that does not exist.
+        fixture.park(&marker).await;
+        assert_eq!(fixture.pending().await, 1);
+        assert!(!fixture
+            .supervisor
+            .is_session_running(&fixture.session_id)
+            .await);
+
+        let mut events = fixture.supervisor.subscribe_events();
+        let sweep = fixture.spawn_sweep(Duration::from_millis(10));
+        let started = wait_for_event(&mut events, &fixture.session_id, "follow_up_started").await;
+        assert_eq!(started["message"], marker);
+
+        assert_eq!(fixture.pending().await, 0, "the sweep left the queue behind");
+        fixture.stop_sweep(sweep).await;
+        // Not just a queue bookkeeping change: the turn really reached the model.
+        fixture.wait_for_seen(&marker).await;
+        assert_eq!(fixture.model.turns_started(&marker), 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_leaves_a_session_with_a_running_turn_alone() {
+        let fixture = Fixture::new().await;
+        let hold = format!("HOLD-{}", uuid::Uuid::new_v4().simple());
+        fixture
+            .supervisor
+            .send_rpc(
+                &fixture.session_id,
+                &serde_json::json!({"type": "prompt", "message": hold}),
+            )
+            .await
+            .unwrap();
+        // The fake model never answers this one, so the turn stays running.
+        fixture.wait_for_seen(&hold).await;
+        let parked = format!("WAIT-IN-LINE-{}", uuid::Uuid::new_v4().simple());
+        fixture.park(&parked).await;
+        assert_eq!(fixture.pending().await, 1);
+
+        let mut events = fixture.supervisor.subscribe_events();
+        let sweep = fixture.spawn_sweep(Duration::from_millis(10));
+        let kinds =
+            collect_events(&mut events, &fixture.session_id, Duration::from_millis(300)).await;
+        assert!(
+            !kinds
+                .iter()
+                .any(|kind| kind == "follow_up_started" || kind == "follow_up_failed"),
+            "the sweep touched a busy session: {kinds:?}"
+        );
+        assert_eq!(
+            fixture.pending().await,
+            1,
+            "the parked follow-up was taken or dropped"
+        );
+        assert!(fixture
+            .supervisor
+            .is_session_running(&fixture.session_id)
+            .await);
+        assert_eq!(
+            fixture.model.turns_started(&parked),
+            0,
+            "the parked follow-up ran while the session was busy"
+        );
+        fixture.stop_sweep(sweep).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_sweeps_never_start_the_same_follow_up_twice() {
+        let fixture = Fixture::new().await;
+        let markers: Vec<String> = (0..3)
+            .map(|index| format!("DUP-{}-{index}", uuid::Uuid::new_v4().simple()))
+            .collect();
+        for marker in &markers {
+            fixture.park(marker).await;
+        }
+        assert_eq!(fixture.pending().await, 3);
+
+        // Four sweeps racing each other, which is what a settle event racing a
+        // tick looks like from the queue's point of view.
+        let sweeps: Vec<_> = (0..4)
+            .map(|_| fixture.spawn_sweep(Duration::from_millis(5)))
+            .collect();
+        for marker in &markers {
+            fixture.wait_for_seen(marker).await;
+        }
+        for sweep in sweeps {
+            fixture.stop_sweep(sweep).await;
+        }
+        for marker in &markers {
+            assert_eq!(
+                fixture.model.turns_started(marker),
+                1,
+                "{marker} ran more than once"
+            );
+        }
+        assert_eq!(fixture.pending().await, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_sweep_task() {
+        let fixture = Fixture::new().await;
+        // The sweep `new()` started runs at the 30s product interval; shutdown
+        // has to cancel it, not wait for its next tick.
+        tokio::time::timeout(Duration::from_secs(3), fixture.supervisor.shutdown_all())
+            .await
+            .expect("shutdown_all waited for the sweep's next tick instead of cancelling it");
+        assert!(
+            fixture.supervisor.await_follow_up_sweep_stop().await,
+            "the sweep task did not stop on shutdown"
+        );
+
+        // And nothing is left to pick a follow-up up behind the shutdown's back.
+        let marker = format!("AFTER-SHUTDOWN-{}", uuid::Uuid::new_v4().simple());
+        fixture.park(&marker).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fixture.model.turns_started(&marker), 0);
+        assert_eq!(fixture.pending().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_start_is_retried_on_a_backoff_not_every_tick() {
+        let fixture = Fixture::new().await;
+        // A shut-down engine refuses every new turn ("engine is shutting down"),
+        // a deterministic stand-in for a missing provider or an active kill
+        // switch.
+        tokio::time::timeout(Duration::from_secs(3), fixture.supervisor.shutdown_all())
+            .await
+            .unwrap();
+        let marker = format!("STUCK-{}", uuid::Uuid::new_v4().simple());
+        fixture.park(&marker).await;
+
+        let mut events = fixture.supervisor.subscribe_events();
+        // 60 passes is what a 5ms interval would do in 300ms; driving the passes
+        // directly keeps the claim ("one attempt per backoff, not per tick")
+        // exact instead of timing-dependent.
+        for _ in 0..60 {
+            fixture.supervisor.sweep_parked_follow_ups().await;
+        }
+        let kinds = collect_events(&mut events, &fixture.session_id, Duration::from_millis(50)).await;
+        let failures = kinds
+            .iter()
+            .filter(|kind| kind.as_str() == "follow_up_failed")
+            .count();
+        assert_eq!(
+            failures, 1,
+            "60 ticks must not mean 60 attempts and 60 failure events: {kinds:?}"
+        );
+        // A failed start is not a lost turn: it is back at the head of the queue.
+        assert_eq!(fixture.pending().await, 1);
+
+        let stalled = fixture.supervisor.stalled_follow_ups.lock().await;
+        let entry = stalled
+            .get(&fixture.session_id)
+            .expect("the sweep forgot the stalled session");
+        assert!(
+            !entry.ready_to_retry(),
+            "the sweep would retry on the very next tick instead of backing off"
+        );
+        assert!(
+            !entry.warned,
+            "no warning before {STALLED_FOLLOW_UP_WARN_AFTER:?} of being stuck"
+        );
+        drop(stalled);
+    }
+}
+
+
