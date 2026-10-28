@@ -4,8 +4,10 @@ use serde_json::{json, Value};
 use std::fs::{create_dir_all, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use tracing::warn;
 use uuid::Uuid;
 
+use crate::backend::TurnImage;
 use crate::config::sessions_dir;
 use crate::protocol::{ChatMessage, FunctionCall, ToolCall};
 
@@ -37,6 +39,40 @@ const DIGEST_LINE_CHARS: usize = 90;
 const DIGEST_MAX_CHARS: usize = 1400;
 /// How many digest lines to keep from each end when truncating.
 const DIGEST_EDGE_LINES: usize = 6;
+
+// ── Bounded image journaling (D1c) ────────────────────────────────────────
+//
+// Images used to live only inside the request: `append_user_message` wrote a
+// single text block, so after a daemon/desktop restart the replayed context was
+// text-only and "我那张截图里第二行是什么" was unanswerable. They are journaled
+// now — *bounded*, because a journal is a transcript, not a photo album.
+//
+// These caps are deliberately tighter than the wire accepts
+// (`openpi-daemon::prompt_images`: 8 images, 8 MiB of base64 each). A journal
+// line is appended to disk, re-read by every turn's history window, and the tail
+// scanner only widens up to `TAIL_MAX_BYTES` (16 MiB) before it accepts a shorter
+// history — images at wire size would let one turn exhaust that window and
+// silently shorten the very history it belongs to.
+
+/// Base64 payload cap for one journaled image (~1.5 MB of binary image data).
+/// A 2000 px screenshot survives the desktop's own downscale under this.
+pub const MAX_JOURNAL_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Images journaled per turn. Equals the desktop composer's
+/// `MAX_IMAGE_ATTACHMENTS`, so a normal turn is never truncated by count.
+pub const MAX_JOURNAL_IMAGES_PER_TURN: usize = 4;
+
+/// Base64 cap for the whole image set of one turn. Four images at the per-image
+/// cap do not fit, so the turn total is bounded independently of it.
+pub const MAX_JOURNAL_IMAGES_BYTES_PER_TURN: usize = 4 * 1024 * 1024;
+
+/// Context cost charged for one inline image inside [`message_chars`].
+///
+/// Images are not text: a 2 MiB base64 string is 2M *characters* but only about
+/// 1–1.5k prompt tokens, and charging the base64 would evict every older turn
+/// the moment a screenshot arrived. A fixed token-equivalent keeps the 48k
+/// budget honest about images without letting them raze the window.
+const IMAGE_CHAR_EQUIVALENT: usize = 4_000;
 
 /// Prefix of the synthetic digest message. It carries the `user` role to stay
 /// valid across providers, so callers that count real user turns must skip it.
@@ -102,6 +138,20 @@ fn complete_lines(bytes: &[u8], base: u64, skip_first_partial: bool) -> Vec<(u64
 fn is_user_line(line: &[u8]) -> bool {
     const NEEDLE: &[u8] = b"\"role\":\"user\"";
     line.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
+/// Rebuilds the `data:<mime>;base64,<payload>` URL for one journaled image
+/// block, or `None` when the block carries nothing usable.
+///
+/// Byte-identical to [`TurnImage::data_url`], which is what the turn actually
+/// sent: replay has to reproduce the request, not approximate it.
+fn image_block_to_data_url(block: &Value) -> Option<String> {
+    let mime = block.get("mimeType").and_then(Value::as_str)?.trim();
+    let data = block.get("data").and_then(Value::as_str)?;
+    if mime.is_empty() || data.is_empty() {
+        return None;
+    }
+    Some(format!("data:{};base64,{}", mime, data))
 }
 
 /// Reads the tail of `path` until it holds at least `want_user_turns` user
@@ -181,17 +231,40 @@ fn last_entry_id_tail(path: &PathBuf) -> Option<String> {
 
 /// One digest line per retained message, collapsing it to a single short line.
 fn digest_line(msg: &ChatMessage) -> Option<String> {
-    let text = match &msg.content {
-        Some(crate::protocol::ChatContent::Text(t)) => t.trim().to_string(),
-        _ => String::new(),
+    // A user turn with images carries `Parts`, and its text lives in one of
+    // them: reading only `Text` would drop exactly the turns a person is most
+    // likely to refer back to ("what was in that screenshot?").
+    let (raw_text, images) = match &msg.content {
+        Some(crate::protocol::ChatContent::Text(t)) => (t.trim().to_string(), 0usize),
+        Some(crate::protocol::ChatContent::Parts(parts)) => {
+            let text = parts
+                .iter()
+                .filter_map(|part| match part {
+                    crate::protocol::ChatContentPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let images = parts
+                .iter()
+                .filter(|part| matches!(part, crate::protocol::ChatContentPart::ImageUrl { .. }))
+                .count();
+            (text.trim().to_string(), images)
+        }
+        _ => (String::new(), 0),
     };
-    if text.is_empty() {
+    if raw_text.is_empty() && images == 0 {
         return None;
     }
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut short: String = flat.chars().take(DIGEST_LINE_CHARS).collect();
     if flat.chars().count() > DIGEST_LINE_CHARS {
         short.push('…');
+    }
+    if images > 0 {
+        // Say the pictures were there. The digest cannot carry them, and a line
+        // that silently reads as text-only is what made image turns disappear.
+        short.push_str(&format!("（含 {} 张图片）", images));
     }
     match msg.role.as_str() {
         "user" => Some(format!("· 用户：{}", short)),
@@ -211,6 +284,15 @@ fn digest_line(msg: &ChatMessage) -> Option<String> {
 fn message_chars(m: &ChatMessage) -> usize {
     let content = match &m.content {
         Some(crate::protocol::ChatContent::Text(t)) => t.chars().count(),
+        Some(crate::protocol::ChatContent::Parts(parts)) => parts
+            .iter()
+            .map(|part| match part {
+                crate::protocol::ChatContentPart::Text { text, .. } => text.chars().count(),
+                // Journaled images: charged a fixed token-equivalent, never their
+                // base64 length (see `IMAGE_CHAR_EQUIVALENT`).
+                crate::protocol::ChatContentPart::ImageUrl { .. } => IMAGE_CHAR_EQUIVALENT,
+            })
+            .sum(),
         _ => 0,
     };
     let args: usize = m
@@ -406,6 +488,10 @@ pub struct UsageSummary {
 #[derive(Debug, Clone, Default)]
 pub struct ConversationContext {
     /// Every journaled message, unpruned.
+    ///
+    /// A user turn that carried images comes back as `ChatContent::Parts`
+    /// (`image_url` parts followed by the text), i.e. the same message the model
+    /// received — text-only turns stay plain `ChatContent::Text`.
     pub messages: Vec<ChatMessage>,
     pub usage: UsageSummary,
     pub entry_count: usize,
@@ -760,14 +846,33 @@ impl SessionJournal {
         match role {
             "user" => {
                 let mut text_parts = Vec::new();
+                let mut image_urls = Vec::new();
                 if let Some(contents) = msg.get("content").and_then(|c| c.as_array()) {
                     for c in contents {
-                        if c.get("type").and_then(|t| t.as_str()) == Some("text") {
-                            if let Some(txt) = c.get("text").and_then(|t| t.as_str()) {
-                                text_parts.push(txt.to_string());
+                        match c.get("type").and_then(|t| t.as_str()) {
+                            Some("text") => {
+                                if let Some(txt) = c.get("text").and_then(|t| t.as_str()) {
+                                    text_parts.push(txt.to_string());
+                                }
                             }
+                            // Journaled image (D1c). Rebuilt as the very same
+                            // `data:<mime>;base64,<payload>` URL the turn put on
+                            // the wire, in the order the user attached them.
+                            Some("image") => {
+                                if let Some(url) = image_block_to_data_url(c) {
+                                    image_urls.push(url);
+                                }
+                            }
+                            _ => {}
                         }
                     }
+                }
+                if !image_urls.is_empty() {
+                    // Same shape as the live request: images first, text last.
+                    return Some(ChatMessage::user_with_image_urls(
+                        text_parts.join("\n"),
+                        image_urls,
+                    ));
                 }
                 if text_parts.is_empty() {
                     None
@@ -865,6 +970,13 @@ impl SessionJournal {
     /// Full-fidelity reconstruction of a conversation from the journal alone
     /// (L2 context plane: the journal is the authority; pi/codex session
     /// stores are demotable caches). No digest truncation, no backend cache.
+    ///
+    /// Images are part of that fidelity: a turn journaled through
+    /// [`Self::append_user_message_with_images`] replays as the same
+    /// `image_url` parts (same mime types, same base64, same order) the model
+    /// saw, so "what was in that screenshot?" survives a restart. A turn whose
+    /// images were dropped by the caps replays as text — the drop was reported
+    /// with a `warn!` when it happened.
     pub fn replay(&self) -> ConversationContext {
         let mut ctx = ConversationContext {
             messages: self.load_raw_history_messages(),
@@ -927,8 +1039,50 @@ impl SessionJournal {
     }
 
     pub fn append_user_message(&mut self, text: &str) -> Result<String> {
+        self.append_user_message_with_images(text, &[])
+    }
+
+    /// Appends the user turn **together with the images it carried**, so
+    /// [`Self::replay`] can rebuild the exact multimodal context the model saw.
+    ///
+    /// A text-only call writes byte-for-byte the entry `append_user_message`
+    /// has always written: one `text` block and no new fields, so nothing about
+    /// the common case changes (and no reader needs updating for it).
+    ///
+    /// A turn that carries images grows the same `content` array with
+    /// `{"type":"image","mimeType":…,"data":<base64>}` blocks, images first and
+    /// text last — the same order `ChatMessage::user_with_image_urls` puts them
+    /// in on the wire, which is why replay reproduces the request exactly. The
+    /// shape is the one the daemon already accepts on the way in
+    /// (`openpi-daemon::prompt_images`) and the desktop already renders
+    /// (`web/lib/helpers.ts::contentImages`), so this is an additive field, not
+    /// a new format: an old journal has no image blocks and reads as before, and
+    /// a reader that predates this change sees a block type it ignores.
+    ///
+    /// Images past [`MAX_JOURNAL_IMAGES_PER_TURN`] / [`MAX_JOURNAL_IMAGE_BYTES`]
+    /// / [`MAX_JOURNAL_IMAGES_BYTES_PER_TURN`] are **dropped, one `warn!` each**,
+    /// never truncated in place: half a base64 payload decodes to nothing, so a
+    /// silent cut would turn "the picture is there" into "the picture is corrupt".
+    pub fn append_user_message_with_images(
+        &mut self,
+        text: &str,
+        images: &[TurnImage],
+    ) -> Result<String> {
         let entry_id = Uuid::new_v4().simple().to_string()[..8].to_string();
         let now = Utc::now();
+
+        let mut content: Vec<Value> = Vec::new();
+        for image in self.journalable_images(images) {
+            content.push(json!({
+                "type": "image",
+                "mimeType": image.media_type,
+                "data": image.data_base64
+            }));
+        }
+        content.push(json!({
+            "type": "text",
+            "text": text
+        }));
 
         let entry = json!({
             "type": "message",
@@ -937,15 +1091,72 @@ impl SessionJournal {
             "timestamp": now.to_rfc3339(),
             "message": {
                 "role": "user",
-                "content": [
-                    { "type": "text", "text": text }
-                ],
+                "content": content,
                 "timestamp": now.timestamp_millis()
             }
         });
 
         self.append_entry(&entry)?;
         Ok(entry_id)
+    }
+
+    /// The images of one turn that fit in the journal, in the user's order.
+    ///
+    /// Rejected images are reported, not silently squeezed in: a journal entry
+    /// that grew to tens of megabytes would push the oldest retained turn out of
+    /// the tail window on every read, which is a much worse failure than a
+    /// missing picture nobody was told about.
+    fn journalable_images<'a>(&self, images: &'a [TurnImage]) -> Vec<&'a TurnImage> {
+        let mut kept: Vec<&TurnImage> = Vec::new();
+        let mut kept_bytes = 0usize;
+        for (index, image) in images.iter().enumerate() {
+            let bytes = image.data_base64.len();
+            let reason = if kept.len() >= MAX_JOURNAL_IMAGES_PER_TURN {
+                Some(format!(
+                    "per-turn count cap ({} images)",
+                    MAX_JOURNAL_IMAGES_PER_TURN
+                ))
+            } else if bytes == 0 {
+                Some("empty payload".to_string())
+            } else if image.media_type.trim().is_empty() {
+                Some("missing mime type".to_string())
+            } else if bytes > MAX_JOURNAL_IMAGE_BYTES {
+                Some(format!(
+                    "{} base64 bytes > per-image cap {}",
+                    bytes, MAX_JOURNAL_IMAGE_BYTES
+                ))
+            } else if kept_bytes + bytes > MAX_JOURNAL_IMAGES_BYTES_PER_TURN {
+                Some(format!(
+                    "would exceed the per-turn cap of {} base64 bytes",
+                    MAX_JOURNAL_IMAGES_BYTES_PER_TURN
+                ))
+            } else {
+                None
+            };
+            match reason {
+                Some(reason) => warn!(
+                    session = %self.session_id,
+                    image = index,
+                    "journal: image not stored ({}) — it will be missing from replay; \
+                     the model still saw it this turn",
+                    reason
+                ),
+                None => {
+                    kept_bytes += bytes;
+                    kept.push(image);
+                }
+            }
+        }
+        if kept.len() < images.len() {
+            warn!(
+                session = %self.session_id,
+                stored = kept.len(),
+                offered = images.len(),
+                bytes = kept_bytes,
+                "journal: stored only part of this turn's images"
+            );
+        }
+        kept
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1536,6 +1747,320 @@ mod tests {
         }
         assert_eq!(journal.count_user_turns(), 9);
         let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+    // ── D1c: images in the journal ────────────────────────────────────────
+
+    fn image(media_type: &str, data: &str) -> TurnImage {
+        TurnImage {
+            media_type: media_type.to_string(),
+            data_base64: data.to_string(),
+        }
+    }
+
+    fn png(data: &str) -> TurnImage {
+        image("image/png", data)
+    }
+
+    /// The `image_url` parts a replayed (or live) message carries, in order.
+    fn image_urls(msg: &ChatMessage) -> Vec<String> {
+        match &msg.content {
+            Some(crate::protocol::ChatContent::Parts(parts)) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    crate::protocol::ChatContentPart::ImageUrl { image_url } => {
+                        Some(image_url.url.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn text_of(msg: &ChatMessage) -> String {
+        match &msg.content {
+            Some(crate::protocol::ChatContent::Text(t)) => t.clone(),
+            Some(crate::protocol::ChatContent::Parts(parts)) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    crate::protocol::ChatContentPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => String::new(),
+        }
+    }
+
+    /// The shape under test; identity/time fields are not what we compare.
+    fn without_identity(mut entry: Value) -> Value {
+        let obj = entry.as_object_mut().unwrap();
+        for key in ["id", "parentId", "timestamp"] {
+            obj.remove(key);
+        }
+        if let Some(message) = obj.get_mut("message").and_then(|m| m.as_object_mut()) {
+            message.remove("timestamp");
+        }
+        entry
+    }
+    #[test]
+    fn journaled_images_replay_byte_identically_in_order() {
+        // The point of D1c: after a restart the replayed turn must be the request
+        // the model actually saw — same two pictures, same order, same bytes —
+        // so "第二行写的是什么" is answerable again.
+        let mut journal = temp_journal("images-roundtrip");
+        let shots = [
+            png("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="),
+            image("image/jpeg", "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8U"),
+        ];
+        journal
+            .append_user_message_with_images("这两张图里第二行写的是什么？", &shots)
+            .unwrap();
+
+        let ctx = journal.replay();
+        let user = ctx
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .expect("the user turn must replay");
+
+        assert_eq!(
+            image_urls(user),
+            vec![shots[0].data_url(), shots[1].data_url()],
+            "both images, original order, original base64"
+        );
+        assert_eq!(text_of(user), "这两张图里第二行写的是什么？");
+        // Byte-identical to the message the live turn put on the wire.
+        let live = ChatMessage::user_with_image_urls(
+            "这两张图里第二行写的是什么？",
+            vec![shots[0].data_url(), shots[1].data_url()],
+        );
+        assert_eq!(
+            serde_json::to_value(user).unwrap(),
+            serde_json::to_value(&live).unwrap(),
+            "replay must rebuild the exact multimodal message"
+        );
+        // The text stays the last part (prompt-cache breakpoints hang off it).
+        match user.content.as_ref().unwrap() {
+            crate::protocol::ChatContent::Parts(parts) => assert!(matches!(
+                parts.last(),
+                Some(crate::protocol::ChatContentPart::Text { .. })
+            )),
+            _ => panic!("images must produce a parts message"),
+        }
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn text_only_turns_keep_the_old_entry_shape() {
+        // No schema churn for the common case: both entry points write the same
+        // line, and the content is the single text block it always was.
+        let mut journal = temp_journal("images-text-only");
+        journal.append_user_message("hello").unwrap();
+        journal
+            .append_user_message_with_images("hello", &[])
+            .unwrap();
+
+        let raw = std::fs::read_to_string(&journal.file_path).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            lines[0]["message"]["content"],
+            json!([{ "type": "text", "text": "hello" }])
+        );
+        assert!(
+            !raw.contains("mimeType"),
+            "a text-only journal must not grow image fields"
+        );
+        assert_eq!(
+            without_identity(lines[0].clone()),
+            without_identity(lines[1].clone()),
+            "append_user_message and append_user_message_with_images(&[]) must agree"
+        );
+
+        // And it replays as a plain string, exactly as before.
+        let ctx = journal.replay();
+        let user = ctx.messages.iter().find(|m| m.role == "user").unwrap();
+        assert_eq!(
+            serde_json::to_value(user).unwrap()["content"],
+            json!("hello")
+        );
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+
+    #[test]
+    fn image_turns_survive_the_live_history_window() {
+        // Not just `replay()`: the turn loop reads `load_history_messages`, so
+        // the images have to come back through the windowed tail scan too.
+        let mut journal = temp_journal("images-window");
+        let shot = png(&"QUJD".repeat(400));
+        journal
+            .append_user_message_with_images("看这张截图", std::slice::from_ref(&shot))
+            .unwrap();
+        journal
+            .append_assistant_message("看清了", "", &[], "自建", "test-model", 1, 1, 0, 0, "stop")
+            .unwrap();
+        append_turn(&mut journal, 2, "second");
+
+        let history = journal.load_history_messages();
+        let user = history
+            .iter()
+            .find(|m| m.role == "user" && text_of(m) == "看这张截图")
+            .expect("the image turn must still be in the window");
+        assert_eq!(image_urls(user), vec![shot.data_url()]);
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn oversized_image_is_dropped_whole_never_truncated() {
+        // Half a base64 payload decodes to nothing, so the cap must reject the
+        // image outright. The journal also has to stay bounded (no 2 MiB line).
+        let mut journal = temp_journal("images-too-big");
+        let huge = png(&"A".repeat(MAX_JOURNAL_IMAGE_BYTES + 8));
+        let ok = png("QUJD");
+        journal
+            .append_user_message_with_images("一张太大一张正常", &[huge, ok.clone()])
+            .unwrap();
+
+        let ctx = journal.replay();
+        let user = ctx.messages.iter().find(|m| m.role == "user").unwrap();
+        assert_eq!(
+            image_urls(user),
+            vec![ok.data_url()],
+            "only the image that fits is journaled, byte-identical"
+        );
+        let size = std::fs::metadata(&journal.file_path).unwrap().len();
+        assert!(
+            size < MAX_JOURNAL_IMAGE_BYTES as u64,
+            "an oversized image must not be written at all, journal is {size} bytes"
+        );
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn images_past_the_count_cap_are_dropped_in_order() {
+        let mut journal = temp_journal("images-count-cap");
+        let shots: Vec<TurnImage> = (0..MAX_JOURNAL_IMAGES_PER_TURN + 2)
+            .map(|i| png(&format!("PAYLOAD{i}")))
+            .collect();
+        journal
+            .append_user_message_with_images("六张图", &shots)
+            .unwrap();
+
+        let ctx = journal.replay();
+        let user = ctx.messages.iter().find(|m| m.role == "user").unwrap();
+        let expected: Vec<String> = shots
+            .iter()
+            .take(MAX_JOURNAL_IMAGES_PER_TURN)
+            .map(TurnImage::data_url)
+            .collect();
+        assert_eq!(
+            image_urls(user),
+            expected,
+            "the first {} images are kept, the rest are reported and dropped",
+            MAX_JOURNAL_IMAGES_PER_TURN
+        );
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn images_past_the_per_turn_byte_cap_are_dropped() {
+        // Three images that each pass the per-image cap but together blow the
+        // per-turn budget: the third must be reported, not squeezed in.
+        let mut journal = temp_journal("images-turn-cap");
+        let each = MAX_JOURNAL_IMAGE_BYTES;
+        let shots: Vec<TurnImage> = (0..3).map(|_| png(&"B".repeat(each))).collect();
+        journal
+            .append_user_message_with_images("三张巨图", &shots)
+            .unwrap();
+
+        let ctx = journal.replay();
+        let user = ctx.messages.iter().find(|m| m.role == "user").unwrap();
+        let urls = image_urls(user);
+        assert_eq!(urls.len(), 2, "only two fit in the per-turn byte budget");
+        assert_eq!(urls[0], shots[0].data_url());
+        assert_eq!(urls[1], shots[1].data_url());
+        let size = std::fs::metadata(&journal.file_path).unwrap().len();
+        assert!(
+            size as usize <= MAX_JOURNAL_IMAGES_BYTES_PER_TURN + 4096,
+            "one turn must not exceed the per-turn cap, journal is {size} bytes"
+        );
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_entries_without_images_still_replay() {
+        // The migration is additive: a journal written before D1c has no image
+        // blocks and must keep replaying next to new entries. The legacy line
+        // below is what `append_user_message` used to write, byte for byte.
+        let mut journal = temp_journal("images-legacy");
+        let legacy = json!({
+            "type": "message",
+            "id": "legacy01",
+            "parentId": Value::Null,
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "text", "text": "老会话里的纯文本问题" }],
+                "timestamp": 1767225600000i64
+            }
+        });
+        std::fs::write(
+            &journal.file_path,
+            format!("{}\n", serde_json::to_string(&legacy).unwrap()),
+        )
+        .unwrap();
+
+        let shot = png("QUJD");
+        journal
+            .append_user_message_with_images("新会话里的截图", std::slice::from_ref(&shot))
+            .unwrap();
+
+        let ctx = journal.replay();
+        assert_eq!(ctx.usage.user_messages, 2);
+        let users: Vec<&ChatMessage> = ctx.messages.iter().filter(|m| m.role == "user").collect();
+        assert_eq!(
+            serde_json::to_value(users[0]).unwrap()["content"],
+            json!("老会话里的纯文本问题"),
+            "an entry with no image blocks still reads as plain text"
+        );
+        assert_eq!(image_urls(users[1]), vec![shot.data_url()]);
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_image_turn_never_disappears_from_the_digest() {
+        // `digest_line` used to read only `Text` content, so an image turn was
+        // skipped entirely — the user's instruction vanished from the summary.
+        let msg = ChatMessage::user_with_image_urls(
+            "第二行是什么？",
+            vec![
+                "data:image/png;base64,QUJD".to_string(),
+                "data:image/png;base64,REVG".to_string(),
+            ],
+        );
+        let line = digest_line(&msg).expect("an image turn must produce a digest line");
+        assert!(line.contains("第二行是什么？"));
+        assert!(line.contains("含 2 张图片"));
+        // Text-only lines stay byte-identical to before.
+        assert_eq!(digest_line(&ChatMessage::user("hi")).unwrap(), "· 用户：hi");
+    }
+
+    #[test]
+    fn an_images_base64_never_counts_as_context_chars() {
+        // A 2 MiB screenshot is ~2M characters but only ~1–1.5k tokens: charging
+        // the base64 would evict every older turn the moment one arrived.
+        let big = ChatMessage::user_with_image_urls(
+            "x",
+            vec![format!(
+                "data:image/png;base64,{}",
+                "A".repeat(2 * 1024 * 1024)
+            )],
+        );
+        assert_eq!(message_chars(&big), 1 + IMAGE_CHAR_EQUIVALENT);
     }
 }
 

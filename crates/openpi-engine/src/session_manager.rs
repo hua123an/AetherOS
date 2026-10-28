@@ -25,9 +25,15 @@ struct ActiveSessionState {
 /// limit). `Default` is "an ordinary interactive turn".
 #[derive(Default, Clone, Copy)]
 pub struct PromptOptions<'a> {
-    /// Images attached to this turn. Only a backend declaring
-    /// `image_attachments` consumes them; the text-only adapters report the
-    /// drop (`backend::report_dropped_images`) instead of losing it silently.
+    /// Images attached to this turn, in the order the user added them.
+    ///
+    /// They reach the model as `image_url` parts *and* are journaled by the
+    /// loop (`SessionJournal::append_user_message_with_images`, capped), so a
+    /// replay after a restart still has the pictures instead of a text-only
+    /// ghost of the turn. Only a backend declaring
+    /// `BackendCapabilities::image_attachments` consumes them; the text-only
+    /// adapters report the drop (`backend::report_dropped_images`) instead of
+    /// losing it silently.
     pub images: &'a [TurnImage],
     /// Subagent / sandboxed runs narrow the tool registry to read-only tools.
     pub read_only: bool,
