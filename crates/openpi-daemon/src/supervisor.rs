@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
+use crate::follow_up_queue::{
+    plan_follow_up, EnqueueOutcome, FollowUpAction, FollowUpQueue, QueuedTurn,
+};
+
 pub fn openpi_dir() -> PathBuf {
     if let Ok(p) = std::env::var("OPENPI_DIR") {
         PathBuf::from(p)
@@ -55,6 +59,17 @@ pub fn find_session_file(sid: &str) -> PathBuf {
 
 type PendingMap = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Value, String>>>>>;
 
+/// One error message for both ways a full follow-up queue is reached (the
+/// planner's pre-check and the enqueue itself), because a caller must never have
+/// to read two different phrasings of "your 追问 was not accepted".
+fn full_follow_up_queue_error(session_id: &str, capacity: usize) -> anyhow::Error {
+    anyhow::anyhow!(
+        "follow-up queue for session {} is full ({} pending); wait for the running turn to finish, or abort it",
+        session_id,
+        capacity
+    )
+}
+
 pub struct ManagedSession {
     pub info: SessionInfo,
     pub pending: PendingMap,
@@ -63,6 +78,11 @@ pub struct ManagedSession {
 #[derive(Clone)]
 pub struct Supervisor {
     sessions: Arc<Mutex<HashMap<String, ManagedSession>>>,
+    /// Gap D4: `follow_up` frames that arrived while their session was busy.
+    /// Keyed by session, bounded per session by
+    /// [`crate::follow_up_queue::MAX_PENDING_FOLLOW_UPS`], drained when the
+    /// running turn settles.
+    follow_ups: Arc<Mutex<HashMap<String, FollowUpQueue>>>,
     pub event_tx: broadcast::Sender<(String, Value)>,
     pub jev: Arc<openpi_jev::JevCoordinator>,
     pub memory: Arc<openpi_memory::CodebaseMemoryManager>,
@@ -185,6 +205,7 @@ impl Supervisor {
 
         let supervisor = Self {
             sessions: Arc::new(Mutex::new(map)),
+            follow_ups: Arc::new(Mutex::new(HashMap::new())),
             event_tx,
             jev,
             memory,
@@ -227,6 +248,13 @@ impl Supervisor {
                     }
                 }
             }
+        });
+
+        // D4: queued follow-ups have to be started by someone, and the only
+        // signal that a turn is over is a settle event.
+        let sup_follow_up = supervisor.clone();
+        tokio::spawn(async move {
+            sup_follow_up.run_follow_up_drain_loop().await;
         });
 
         supervisor
@@ -638,6 +666,249 @@ impl Supervisor {
         Ok(())
     }
 
+    /// The session fields a turn needs, read together so a turn never mixes a
+    /// stale cwd with a fresh model.
+    async fn turn_context(&self, session_id: &str) -> (String, Option<String>) {
+        let sessions = self.sessions.lock().await;
+        match sessions.get(session_id) {
+            Some(s) => (s.info.cwd.clone(), s.info.model.clone()),
+            None => (".".into(), None),
+        }
+    }
+
+    /// Names a brand-new session from its first user message.
+    ///
+    /// Shared by `prompt` and `follow_up` so the two entry points for a turn
+    /// cannot drift apart (a follow-up on an unnamed session used to be
+    /// impossible because the frame went nowhere at all).
+    async fn maybe_autoname(&self, session_id: &str, msg: &str, cwd: &str) {
+        let needs_name = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .get(session_id)
+                .map(|s| {
+                    s.info.name.is_none()
+                        || s.info.name.as_deref().unwrap_or("").trim().is_empty()
+                        || s.info.name.as_deref() == Some("新对话")
+                })
+                .unwrap_or(false)
+        };
+        if !needs_name || msg.trim().is_empty() {
+            return;
+        }
+        let fast_title = openpi_engine::title_summarizer::summarize_title_heuristic(msg, cwd);
+        if !fast_title.is_empty() && fast_title != "新对话" {
+            let _ = self
+                .rename_session(session_id, Some(fast_title.clone()))
+                .await;
+            let _ = self.event_tx.send((
+                session_id.to_string(),
+                serde_json::json!({
+                    "type": "session_renamed",
+                    "sessionId": session_id,
+                    "name": fast_title,
+                }),
+            ));
+        }
+    }
+
+    /// Starts one turn from a [`QueuedTurn`].
+    ///
+    /// The single place that turns a parsed frame into execution, so the `prompt`
+    /// arm, the immediate `follow_up` path and the drained path all do the same
+    /// thing: name the session if needed, then hand message + parsed images to
+    /// the engine.
+    async fn start_turn(
+        &self,
+        session_id: &str,
+        turn: &QueuedTurn,
+        cwd: &str,
+        model_override: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.maybe_autoname(session_id, &turn.message, cwd).await;
+        self.engine
+            .prompt_with_images(
+                session_id,
+                &turn.message,
+                &turn.images,
+                cwd,
+                model_override,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Number of follow-ups parked for this session.
+    async fn pending_follow_ups(&self, session_id: &str) -> usize {
+        let queues = self.follow_ups.lock().await;
+        queues.get(session_id).map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// Parks a follow-up. The position comes back from the queue itself, not
+    /// from a planner that could have been overtaken by a concurrent frame.
+    async fn enqueue_follow_up(&self, session_id: &str, turn: QueuedTurn) -> EnqueueOutcome {
+        let mut queues = self.follow_ups.lock().await;
+        queues
+            .entry(session_id.to_string())
+            .or_default()
+            .enqueue(turn)
+    }
+
+    /// Removes the next follow-up, dropping the map entry once it is empty so a
+    /// finished session leaves nothing behind.
+    async fn take_next_follow_up(&self, session_id: &str) -> Option<QueuedTurn> {
+        let mut queues = self.follow_ups.lock().await;
+        let turn = queues.get_mut(session_id)?.pop_front();
+        if queues
+            .get(session_id)
+            .map(FollowUpQueue::is_empty)
+            .unwrap_or(false)
+        {
+            queues.remove(session_id);
+        }
+        turn
+    }
+
+    /// Puts a follow-up back at the head after the engine turned out to still
+    /// be busy. Dropping it here would be the same silent loss D4 was.
+    async fn requeue_follow_up(&self, session_id: &str, turn: QueuedTurn) {
+        let mut queues = self.follow_ups.lock().await;
+        queues
+            .entry(session_id.to_string())
+            .or_default()
+            .push_front(turn);
+    }
+
+    /// Drops every parked follow-up for a session and reports how many died.
+    ///
+    /// Called when the session is stopped: an abort means "stop", so replaying
+    /// queued turns afterwards would be the opposite of what the user asked.
+    /// The count goes into the log and an event because the RPC already told the
+    /// client those turns were "queued".
+    async fn clear_follow_ups(&self, session_id: &str) -> usize {
+        let mut queues = self.follow_ups.lock().await;
+        queues.remove(session_id).map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// Drains queued follow-ups when sessions settle (gap D4).
+    ///
+    /// `agent_settled` is the one event every backend publishes when a turn is
+    /// over: pi and codex emit their own, and `session_manager::prompt_with`
+    /// re-emits an authoritative one for all three. `turn_end` rides along
+    /// because it arrives first and the wait below is cheap.
+    ///
+    /// Each settle starts at most one follow-up, so the next settle triggers the
+    /// next turn and the FIFO order is preserved without any ordering logic.
+    async fn run_follow_up_drain_loop(&self) {
+        let mut rx = self.subscribe_events();
+        loop {
+            match rx.recv().await {
+                Ok((session_id, event)) => {
+                    if matches!(
+                        event.get("type").and_then(Value::as_str),
+                        Some("turn_end") | Some("agent_settled")
+                    ) {
+                        self.drain_follow_up(&session_id).await;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    // A lost settle event would strand a queued follow-up until
+                    // the user happened to send another prompt, so sweep instead
+                    // of waiting for a signal that already went by.
+                    tracing::warn!(
+                        "follow-up drain missed {} events; sweeping queued follow-ups",
+                        missed
+                    );
+                    self.drain_all_pending_follow_ups().await;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+
+    /// Starts the next parked follow-up for one session, if any.
+    async fn drain_follow_up(&self, session_id: &str) {
+        if self.pending_follow_ups(session_id).await == 0 {
+            return;
+        }
+        // The settle event is published while the engine still holds the
+        // session's slot and the slot is cleared before that lock is released,
+        // so this wait normally lasts microseconds — it exists so a settle that
+        // races a still-running turn cannot cost the user a turn.
+        for _ in 0..100 {
+            if !self.engine.is_running(session_id).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if self.engine.is_running(session_id).await {
+            tracing::warn!(
+                "Session {} still has a running turn; queued follow-ups stay parked until the next settle",
+                session_id
+            );
+            return;
+        }
+        let (cwd, model_override) = self.turn_context(session_id).await;
+        let Some(turn) = self.take_next_follow_up(session_id).await else {
+            return;
+        };
+        // Last check before committing the turn: an RPC may have started one in
+        // the gap. Put it back rather than dropping it — a lost frame here would
+        // be exactly the bug this queue exists for.
+        if self.engine.is_running(session_id).await {
+            self.requeue_follow_up(session_id, turn).await;
+            return;
+        }
+        match self
+            .start_turn(session_id, &turn, &cwd, model_override.as_deref())
+            .await
+        {
+            Ok(()) => {
+                let _ = self.event_tx.send((
+                    session_id.to_string(),
+                    serde_json::json!({
+                        "type": "follow_up_started",
+                        "sessionId": session_id,
+                        "message": turn.message,
+                    }),
+                ));
+            }
+            Err(error) => {
+                // The RPC already told the client "queued", so the failure has to
+                // be visible somewhere other than a `true`.
+                tracing::warn!(
+                    "Queued follow-up for session {} failed to start: {}",
+                    session_id,
+                    error
+                );
+                let _ = self.event_tx.send((
+                    session_id.to_string(),
+                    serde_json::json!({
+                        "type": "follow_up_failed",
+                        "sessionId": session_id,
+                        "message": turn.message,
+                        "error": error.to_string(),
+                    }),
+                ));
+            }
+        }
+    }
+
+    /// Background sweep used when settle events were lost.
+    async fn drain_all_pending_follow_ups(&self) {
+        let session_ids: Vec<String> = {
+            let queues = self.follow_ups.lock().await;
+            queues
+                .iter()
+                .filter(|(_, q)| !q.is_empty())
+                .map(|(sid, _)| sid.clone())
+                .collect()
+        };
+        for sid in session_ids {
+            self.drain_follow_up(&sid).await;
+        }
+    }
+
     pub async fn send_rpc(&self, session_id: &str, command: &Value) -> anyhow::Result<Value> {
         let cmd_type = command.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match cmd_type {
@@ -649,57 +920,77 @@ impl Supervisor {
                 // D1b: the desktop puts the turn's images on this command, and
                 // reading only `message` dropped them without a word.
                 let images = crate::prompt_images::parse_images(command.get("images"));
-                let cwd = {
-                    let sessions = self.sessions.lock().await;
-                    sessions
-                        .get(session_id)
-                        .map(|s| s.info.cwd.clone())
-                        .unwrap_or_else(|| ".".into())
-                };
-                let model_override = {
-                    let sessions = self.sessions.lock().await;
-                    sessions.get(session_id).and_then(|s| s.info.model.clone())
-                };
-
-                let needs_name = {
-                    let sessions = self.sessions.lock().await;
-                    sessions
-                        .get(session_id)
-                        .map(|s| {
-                            s.info.name.is_none()
-                                || s.info.name.as_deref().unwrap_or("").trim().is_empty()
-                                || s.info.name.as_deref() == Some("新对话")
-                        })
-                        .unwrap_or(false)
-                };
-                if needs_name && !msg.trim().is_empty() {
-                    let fast_title =
-                        openpi_engine::title_summarizer::summarize_title_heuristic(msg, &cwd);
-                    if !fast_title.is_empty() && fast_title != "新对话" {
-                        let _ = self
-                            .rename_session(session_id, Some(fast_title.clone()))
-                            .await;
-                        let _ = self.event_tx.send((
-                            session_id.to_string(),
-                            serde_json::json!({
-                                "type": "session_renamed",
-                                "sessionId": session_id,
-                                "name": fast_title,
-                            }),
-                        ));
-                    }
-                }
-
-                self.engine
-                    .prompt_with_images(
-                        session_id,
-                        msg,
-                        &images,
-                        &cwd,
-                        model_override.as_deref(),
-                    )
+                let (cwd, model_override) = self.turn_context(session_id).await;
+                let turn = QueuedTurn::new(msg, images);
+                self.start_turn(session_id, &turn, &cwd, model_override.as_deref())
                     .await?;
                 Ok(serde_json::json!(true))
+            }
+            // D4: a 追问. The desktop sends this while the previous turn is
+            // still running, which is why it is not just `prompt`: the frame has
+            // to either start a turn or wait for one, and it must say which.
+            "follow_up" => {
+                let msg = command
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                // Parsed here, at enqueue time: the client is gone by the time a
+                // queued turn finally runs, and the image parser is the one place
+                // that decides what is usable.
+                let images = crate::prompt_images::parse_images(command.get("images"));
+                let turn = QueuedTurn::new(msg, images);
+                let image_count = turn.images.len();
+                let (cwd, model_override) = self.turn_context(session_id).await;
+                let running = self.engine.is_running(session_id).await;
+                let pending = self.pending_follow_ups(session_id).await;
+                match plan_follow_up(running, pending) {
+                    FollowUpAction::Start => {
+                        self.start_turn(session_id, &turn, &cwd, model_override.as_deref())
+                            .await?;
+                        Ok(serde_json::json!({
+                            "type": "follow_up",
+                            "status": "started",
+                            "sessionId": session_id,
+                            "images": image_count,
+                        }))
+                    }
+                    // The planner's `position` is only an estimate — a concurrent
+                    // frame can slip in before the enqueue — so the reply carries
+                    // the position the queue itself assigned.
+                    FollowUpAction::Queue { .. } => {
+                        match self.enqueue_follow_up(session_id, turn).await {
+                            EnqueueOutcome::Queued { position } => {
+                                let _ = self.event_tx.send((
+                                    session_id.to_string(),
+                                    serde_json::json!({
+                                        "type": "follow_up_queued",
+                                        "sessionId": session_id,
+                                        "position": position,
+                                    }),
+                                ));
+                                // Nothing is running but the line was not empty:
+                                // kick the drain instead of waiting for a settle
+                                // event that may never come.
+                                if !running {
+                                    self.drain_follow_up(session_id).await;
+                                }
+                                Ok(serde_json::json!({
+                                    "type": "follow_up",
+                                    "status": "queued",
+                                    "position": position,
+                                    "sessionId": session_id,
+                                    "images": image_count,
+                                }))
+                            }
+                            EnqueueOutcome::Full { capacity } => {
+                                Err(full_follow_up_queue_error(session_id, capacity))
+                            }
+                        }
+                    }
+                    FollowUpAction::QueueFull { capacity } => {
+                        Err(full_follow_up_queue_error(session_id, capacity))
+                    }
+                }
             }
             "abort" => {
                 self.stop_session(session_id).await?;
@@ -778,7 +1069,16 @@ impl Supervisor {
                 Ok(serde_json::json!({ "commands": ["/help", "/compact", "/reset", "/model"] }))
             }
             "extension_ui_response" => Ok(serde_json::json!(true)),
-            _ => Ok(serde_json::json!(true)),
+            other => {
+                // Returning `Ok` keeps old clients working, but silence is what
+                // hid the missing `follow_up` arm (D4) for as long as it did.
+                tracing::warn!(
+                    "Unknown daemon RPC command {:?} for session {}; acknowledging without doing anything",
+                    other,
+                    session_id
+                );
+                Ok(serde_json::json!(true))
+            }
         }
     }
 
@@ -791,6 +1091,26 @@ impl Supervisor {
             for (_, tx) in p.drain() {
                 let _ = tx.send(Err("Session stopped".into()));
             }
+        }
+        drop(sessions);
+        // An abort means stop: replaying parked follow-ups afterwards would be
+        // the opposite of the request, but they were already acknowledged as
+        // "queued", so say how many died instead of dropping them in silence.
+        let dropped = self.clear_follow_ups(session_id).await;
+        if dropped > 0 {
+            tracing::warn!(
+                "Dropped {} queued follow-up(s) for session {} because the session was stopped",
+                dropped,
+                session_id
+            );
+            let _ = self.event_tx.send((
+                session_id.to_string(),
+                serde_json::json!({
+                    "type": "follow_up_dropped",
+                    "sessionId": session_id,
+                    "count": dropped,
+                }),
+            ));
         }
         Ok(())
     }
@@ -806,6 +1126,16 @@ impl Supervisor {
             for (_, tx) in p.drain() {
                 let _ = tx.send(Err("Daemon shutting down".into()));
             }
+        }
+        drop(sessions);
+        let dropped = {
+            let mut queues = self.follow_ups.lock().await;
+            let total: usize = queues.values().map(|q| q.len()).sum();
+            queues.clear();
+            total
+        };
+        if dropped > 0 {
+            tracing::warn!("Dropped {} queued follow-up(s) on shutdown", dropped);
         }
         tracing::info!("All managed sessions stopped.");
     }

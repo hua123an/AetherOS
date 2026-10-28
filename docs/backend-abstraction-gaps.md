@@ -134,10 +134,69 @@
   所以桌面重启后 replay 出来的是纯文本历史，模型和 UI 都看不到当时的图片。
   图片本身在会话里是有价值的（用户会回头问"我那张截图里第二行是什么"），要修得先给 journal
   加 blob/引用列（`session_journal.rs` 正在重写，本轮没碰）。
-- 顺带发现（**D4**）：daemon 根本没有 `"follow_up"` 分支 —— `supervisor.rs:781` 的兜底是
+- 顺带发现（**D4**）：daemon 根本没有 `"follow_up"` 分支 —— `supervisor.rs` 的兜底是
   `_ => Ok(true)`，所以 Tauri 的 `follow_up_conversation`（`ipc_handlers.rs:1423-1431`）
   每次都被"成功"应答却什么也不做。和 D1b 同族（`Ok(true)` 掩盖了没实现），
   但修它需要一个真正的排队语义（当前轮结束后再跑），不是透传级别的改动。
+
+### D4. daemon 缺 `"follow_up"` 分支（假成功）→ **已闭环（2026-10-29）**
+
+原症状：Tauri 每发一次 `{"type":"follow_up","message":…,"images":…}`，daemon 的
+`send_rpc` 没有对应分支，落到 `_ => Ok(json!(true))` —— **回包说成功，追问被丢了**。
+这是 D1b 同族的"沉默失败"：一个 `true` 顶替了没实现的语义。
+
+追踪一次 `follow_up` 的完整生命周期（现状）：
+
+- **入队即解析**：`"follow_up"` 分支在**收到帧的那一刻**调
+  `prompt_images::parse_images`，把 `QueuedTurn { message, images }` 存进队列。
+  坏图片由既有解析器当场丢一次（单张），排队后跑的那一轮就是用户当时发的东西 ——
+  客户端那时早已断开，回头再读帧是不可能的。
+- **决策（纯函数）**：`follow_up_queue::plan_follow_up(running, pending)` 有三种结果：
+  空闲且队列空 → `Start`（与 `"prompt"` 分支复用同一个 `start_turn`：会话取名 +
+  `prompt_with_images`，所以两者不会漂移）；有正在跑的一轮 → `Queue { position }`；
+  队列已满 → `QueueFull`。**队列非空时空闲也走排队**，避免后来者插队。
+- **有界 FIFO**：`follow_up_queue::FollowUpQueue`，上限
+  `MAX_PENDING_FOLLOW_UPS = 8`（每会话）。满时 RPC **报错**
+  （`follow-up queue for session … is full (8 pending)…`），不静默丢弃、不假装成功。
+- **诚实的回包**：`{"type":"follow_up","status":"started","images":N}` vs
+  `{"type":"follow_up","status":"queued","position":N}`。`position` 取**队列实际分配**的
+  那个（不是规划器的估算值，两者之间可能被并发帧插队）。
+- **排空点 = `agent_settled`**（`supervisor.rs::run_follow_up_drain_loop`）：
+  `Supervisor::new()` 起一个后台任务订阅 `event_tx`，收到 `turn_end` / `agent_settled`
+  就尝试排空该会话。选它的理由：`session_manager::prompt_with` 对**三个底座**都在
+  同一个地方补发权威的 `turn_end`/`agent_settled`，且这两条是在**持有 active-session 槽位
+  锁时发出、槽位在释放锁之前清除** —— 所以排空时读 `engine.is_running()` 会在锁上等，
+  醒来必然看到已清空的槽位（不存在"settle 了但还 running"的竞态）。每次 settle 只起
+  **一条**，下一条由下一轮 settle 带出，FIFO 顺序不需要额外排序逻辑。
+- **排空失败不吞**：`follow_up_failed` 事件 + `warn!`（RPC 已经说过 "queued"，
+  失败必须有第二处可见）；若排空时发现又有新的一轮在跑，把它 `push_front` 放回队首
+  （丢帧才是这个队列要消灭的 bug）。
+- **停止即清空**：`stop_session` / `shutdown_all` 会清掉队列并 `warn!` + 发
+  `follow_up_dropped {count}` —— 用户按了停止就不该偷偷把排队轮跑完，但这些轮已经被
+  应答成 "queued"，所以要说清死了几条。
+- **未知命令不再彻底沉默**：兜底从 `_ =>` 改成 `other =>` + `warn!`（仍返回 `Ok` 保持兼容），
+  下一个"接口有了、daemon 没接"的分支至少会出现在日志里。
+
+单测（`follow_up_queue::tests`，不依赖 daemon/网络）：`idle_session_starts_the_follow_up_immediately`、
+`running_turn_queues_and_drains_in_fifo_order`、`a_queued_turn_is_not_overtaken_by_an_idle_session`、
+`full_queue_is_rejected_explicitly`、`requeued_turn_keeps_its_place_at_the_head`、
+`queued_turn_keeps_images_parsed_at_enqueue_time`。
+
+仍然剩下的（**新的 D4b**，本轮没碰，要改 apps/desktop）：
+
+1. Tauri 侧 `follow_up_conversation`（`ipc_handlers.rs`）把 daemon 的回包**丢掉**并硬编码
+   `Ok(json!(true))`，所以 `status`/`position` 到不了前端。daemon 现在不再撒谎，
+   但"队列里排第几"用户还看不见；满队列的显式错误**会**变成 Tauri 的 `Err`（`client.request`
+   一路 `?` 上来），这条已经能报给用户。
+2. 排空只由 settle 事件驱动：若某个底座的回合在**发出 settle 之前**就死掉（进程崩溃、
+   事件通道 `Lagged`），队列可能停到下一次 settle。已有兜底（`Lagged` 时全量 sweep），
+   但没有周期心跳扫描 —— 加心跳只需在 `drain_all_pending_follow_ups` 外面套个 interval。
+3. `abort` 与"排空刚取走一条"之间有一个极窄的窗口（取队首 → `prompt_with_images` 之间），
+   理论上停止之后那条仍可能起飞。两次 `is_running` 复查把它压到一次 await 的长度，
+   要彻底消除得给队列加 generation/epoch（本轮判断不值得）。
+4. 排队中的追问**不在 journal 里**（和 D1c 同源）：桌面重启后队列消失，UI 若照着
+   `status:"queued"` 显示了"排队中"，重启后需要自己收敛。
+
 
 ### D2. 进程常驻模型各不相同
 - codex：app-server 常驻 + 断线重连
@@ -265,7 +324,7 @@
 | **P3** | C2 事件词汇表归一 | 收益大但要点 UI | 全链路，单独一轮 |
 | ~~P1~~ | ~~D1b `images` 透传（daemon 丢弃 images）~~ | ✅ 2026-10-29 完成：daemon 解析 + native 真有图片 part + pi/codex 显式上报丢弃 | `prompt_images.rs` + `TurnRequest` + `agent_loop.rs` |
 | **P1** | D1c 图片进 journal（replay 后图片丢失） | 重启即丢失当时上下文，用户回头追问会答不上 | `session_journal.rs`（正在重写，需排期） |
-| **P2** | D4 daemon 缺 `follow_up` 分支（`_ => Ok(true)` 假成功） | 同族沉默失败；需队列语义 | `supervisor.rs` |
+| ~~P2~~ | ~~D4 daemon 缺 `follow_up` 分支（`_ => Ok(true)` 假成功）~~ | ✅ 2026-10-29 完成：空闲→立即起、忙→有界 FIFO(8) 排空于 `agent_settled`、回包 `started`/`queued(position)`、满队列显式报错 | `supervisor.rs` + `follow_up_queue.rs` |
 | **P3** | D2 生命周期 | 架构级，需设计 | 新建 trait 方法 |
 | **P4** | A4/A5/E1 元数据与工具集统一 | 依赖上层设计 | 大 |
 

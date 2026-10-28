@@ -4,6 +4,7 @@ pub mod cloud_sync;
 pub mod decision;
 pub mod event_bus;
 pub mod event_producers;
+pub mod follow_up_queue;
 pub mod gateway;
 pub mod ipc;
 pub mod lan;
