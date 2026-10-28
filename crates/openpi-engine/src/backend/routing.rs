@@ -182,6 +182,7 @@ mod tests {
             session_id: "s".into(),
             cwd: "/tmp".into(),
             prompt: prompt.into(),
+            images: Vec::new(),
             provider: "selfhosted".into(),
             model: "gemini-3.8-flash-high".into(),
             spec: None,

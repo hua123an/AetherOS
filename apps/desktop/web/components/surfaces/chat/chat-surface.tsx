@@ -63,6 +63,7 @@ import {
 	type VideoResolution,
 	videoDimensions,
 } from "../../../lib/media";
+import { backendAcceptsImages } from "../../../lib/backend-capabilities";
 import { extractLatestSuggestions } from "../../../lib/recap";
 import { joinSpeechText } from "../../../lib/speech-recognition";
 import { desktopCapabilities, formatShortcut } from "../../../lib/platform";
@@ -840,6 +841,17 @@ export function ChatSurface({
 		if (preparingImages || files.length === 0) return;
 		if (!supportsComposerImages) {
 			onError("当前模式不支持图片输入");
+			return;
+		}
+		// Capability gate, not a mode gate: pi / codex take a text-only turn, and a
+		// text-only model would reject the `image_url` parts the native loop now
+		// sends. Without this the transcript shows a picture the model never got
+		// (backend) or the whole turn fails (model). One IPC read, cached.
+		const gate = await backendAcceptsImages(desktopApi.agentBackendStatus, {
+			modelSupportsImages: currentModel?.supportsImages,
+		});
+		if (!gate.allowed) {
+			onError(gate.reason ?? "当前底座或模型不支持图片输入");
 			return;
 		}
 		const supportedFiles = files.filter((file) => SUPPORTED_IMAGE_TYPES.has(file.type));

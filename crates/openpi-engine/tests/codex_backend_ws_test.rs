@@ -325,6 +325,7 @@ fn make_request(session_id: &str, prompt: &str, policy: TurnPolicy) -> TurnReque
         session_id: session_id.to_string(),
         cwd: "/tmp".to_string(),
         prompt: prompt.to_string(),
+        images: Vec::new(),
         provider: "selfhosted".to_string(),
         model: "gemini-3.8-flash-high".to_string(),
         spec: Some(test_spec()),

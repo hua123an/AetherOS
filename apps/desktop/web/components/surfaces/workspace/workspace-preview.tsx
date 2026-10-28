@@ -1392,12 +1392,15 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 		if (incomingImages.length > 0) {
 			// Every paste / drop / file-picker path funnels through here, so this
 			// is the one place that has to ask whether the *effective* backend can
-			// take images. Both external adapters send a text-only turn
-			// (`TurnRequest.prompt` is a `String`), so an image attached there
-			// would be dropped without a word — the user then asks about a
-			// screenshot the model never received. Documents are not gated: they
-			// are inlined into the prompt as text, which every backend accepts.
-			const gate = await backendAcceptsImages(desktopApi.agentBackendStatus);
+			// take images. Two separate "no"s: pi / codex send a text-only turn
+			// (`TurnRequest.images` has no route into their adapters), and a
+			// text-only model would receive `image_url` parts it rejects. Either
+			// way the old behaviour was a dropped image the user kept asking about.
+			// Documents are not gated: they are inlined into the prompt as text,
+			// which every backend and model accepts.
+			const gate = await backendAcceptsImages(desktopApi.agentBackendStatus, {
+				modelSupportsImages: currentModel?.supportsImages,
+			});
 			if (!gate.allowed) {
 				setAttachmentNotice(gate.reason);
 				return;

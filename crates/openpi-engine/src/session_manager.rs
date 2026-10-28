@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::agent_loop::AgentLoop;
+use crate::backend::{BackendRuntime, TurnImage};
 use crate::config::EngineConfig;
 use crate::session_journal::SessionJournal;
 use crate::tool_registry::ToolRegistry;
@@ -17,9 +18,27 @@ struct ActiveSessionState {
     turn_id: u64,
 }
 
+/// The per-turn knobs that are not the message itself.
+///
+/// Bundled rather than passed one by one: `prompt` already takes the four
+/// identifying arguments, and the knobs keep growing (images, read-only, tool
+/// limit). `Default` is "an ordinary interactive turn".
+#[derive(Default, Clone, Copy)]
+pub struct PromptOptions<'a> {
+    /// Images attached to this turn. Only a backend declaring
+    /// `image_attachments` consumes them; the text-only adapters report the
+    /// drop (`backend::report_dropped_images`) instead of losing it silently.
+    pub images: &'a [TurnImage],
+    /// Subagent / sandboxed runs narrow the tool registry to read-only tools.
+    pub read_only: bool,
+    /// Caps this turn's tool budget below the configured limit.
+    pub tool_limit: Option<usize>,
+}
+
 #[derive(Clone)]
 pub struct EngineSessionManager {
     agent_loop: Arc<AgentLoop>,
+    backends: Arc<BackendRuntime>,
     active_sessions: Arc<Mutex<HashMap<String, ActiveSessionState>>>,
     turn_counter: Arc<std::sync::atomic::AtomicU64>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
@@ -116,8 +135,31 @@ impl EngineSessionManager {
         cwd: &str,
         model_override: Option<&str>,
     ) -> Result<()> {
-        self.prompt_with_policy(session_id, message, cwd, model_override, false, None)
+        self.prompt_with(session_id, message, cwd, model_override, PromptOptions::default())
             .await
+    }
+
+    /// `prompt` for a multimodal turn. Images are dropped by the text-only
+    /// adapters (pi / codex) and reported there, never silently.
+    pub async fn prompt_with_images(
+        &self,
+        session_id: &str,
+        message: &str,
+        images: &[TurnImage],
+        cwd: &str,
+        model_override: Option<&str>,
+    ) -> Result<()> {
+        self.prompt_with(
+            session_id,
+            message,
+            cwd,
+            model_override,
+            PromptOptions {
+                images,
+                ..PromptOptions::default()
+            },
+        )
+        .await
     }
 
     pub async fn prompt_with_policy(
@@ -129,6 +171,33 @@ impl EngineSessionManager {
         read_only: bool,
         tool_limit: Option<usize>,
     ) -> Result<()> {
+        self.prompt_with(
+            session_id,
+            message,
+            cwd,
+            model_override,
+            PromptOptions {
+                read_only,
+                tool_limit,
+                ..PromptOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn prompt_with(
+        &self,
+        session_id: &str,
+        message: &str,
+        cwd: &str,
+        model_override: Option<&str>,
+        options: PromptOptions<'_>,
+    ) -> Result<()> {
+        let PromptOptions {
+            images,
+            read_only,
+            tool_limit,
+        } = options;
         if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("engine is shutting down; refusing new execution");
         }
@@ -202,12 +271,19 @@ impl EngineSessionManager {
         });
         let sid = session_id.to_string();
         let msg = message.to_string();
+        let images = images.to_vec();
         let cwd_str = cwd.to_string();
         let model = model_override.map(str::to_string);
         let active_map = self.active_sessions.clone();
         tokio::spawn(async move {
-            let future =
-                loop_runner.run_turn(&sid, &msg, &cwd_str, model.as_deref(), cancel_token.clone());
+            let future = loop_runner.run_turn(
+                &sid,
+                &msg,
+                &images,
+                &cwd_str,
+                model.as_deref(),
+                cancel_token.clone(),
+            );
             tokio::pin!(future);
             let mut watchdog = tokio::time::interval(std::time::Duration::from_millis(100));
             let res = loop {

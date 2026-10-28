@@ -98,18 +98,37 @@
 - **现状（2026-10-28 已闭环）**：`capabilities()` 有了生产消费方 —— 引擎侧唯一事实来源
   `BackendCapabilities::for_kind/table()`（trait impl 全部委托它）→ daemon `agent_backend_status.capabilities`
   （`agent_backend.rs::status_for`）→ 前端 `lib/backend-capabilities.ts` → ①设置卡的能力 chip 与「当前生效底座不支持 X」提示
-  ②composer `addFiles()` 的图片闸门。`health()` 仍缺。
+  ②composer 的图片闸门（`chat-surface.tsx::addImages` 与 `workspace-preview.tsx::addFiles` 共用
+  `imageAttachmentGate`：底座不支持 → 一道闸；`models.json` 未声明 `input: image` 的模型 → 另一道闸，
+  因为 D1b 之后图片真会作为 `image_url` 发给上游）。`health()` 仍缺。
 
-### D1b. `images` 在 daemon 层被静默丢弃（本轮新发现）
-- 前端 → Tauri 会把图片塞进命令：`apps/desktop/src-tauri/src/ipc_handlers.rs:1359-1363`
-  （`{"type":"prompt","message":msg,"images":images}`）。
-- daemon 侧 `crates/openpi-daemon/src/supervisor.rs` 的 `"prompt"` 分支只读 `message`/`cwd`/model，
-  **全仓 Rust 里没有任何代码消费 `images`**（`grep -rn '"images"' crates/` 只命中 `ipc.rs:138` 的一行注释）。
-- 后果：任何底座下附加的图片都到不了模型 —— 用户描述一张模型没见过的截图。
-- 已做：能力表把 `imageAttachments` 按**适配器契约**如实标注（native true，pi/codex false：`TurnRequest.prompt` 是 `String`），
-  composer 对 pi/codex 直接拒绝图片并给出原因；native 这条 flag 目前只是引擎契约，
-  等 `supervisor.rs` 把 `images` 透传进 `TurnRequest` 才真正端到端成立。
-- 未做：透传本身（需要 `TurnRequest` 从 `prompt: String` 扩成 `content: Vec<ContentPart>`，pi/codex 侧再各自降级）。
+### D1b. `images` 在 daemon 层被静默丢弃 → **已闭环（2026-10-29）**
+- 原症状：前端 → Tauri 会把图片塞进命令（`ipc_handlers.rs:1330-1363`：
+  `{"type":"prompt","message":msg,"images":images}`），但 daemon 的 `"prompt"` 分支只读 `message`，
+  **全仓 Rust 里没有任何代码消费 `images`** —— 任何底座下附加的图片都到不了模型。
+- 现状（链路已通）：
+  - `crates/openpi-daemon/src/prompt_images.rs`（新）：`parse_images()` 纯函数解析
+    `{type:"image",data,mimeType}` / agent-SDK 的 `source:{media_type,data}` / `{dataBase64,mediaType}`
+    三种形状，剥掉 `data:` 前缀并以其 mime 为准；跳过 document、非 `image/*`、空载荷、超大（>8MB）
+    与超出 8 张的部分（丢弃单张而不是整轮，文字仍要送达）。8 条单测钉住容错规则。
+  - `supervisor.rs` 的 `"prompt"` 与 `"steer"` 都解析 `images` → `Engine::prompt_with_images`。
+  - 引擎契约：`TurnRequest` 增加 `images: Vec<TurnImage>`（`prompt` 仍是文本通道，pi/codex 的
+    适配器、digest、journal 一行都不用改）；`TurnImage::data_url()` 产出 `data:<mime>;base64,…`。
+  - native 真实消费：`agent_loop.rs` 用 `ChatMessage::user_with_image_urls()` 把图片展开成
+    `image_url` part 排在文本之前（文本留在最后，`mark_cache_breakpoint` 才能挂在文本上）；
+    纯文本轮次序列化与改动前逐字节一致（`protocol::tests` 钉住）。
+  - pi/codex 不再沉默：`backend::run_turn_routed` 在**真正被服务的那一步**发现
+    `has_images() && !capabilities().image_attachments` 就调 `report_dropped_images()` ——
+    `warn!` + 事件 `{"type":"images_dropped","backend","count","capability","message"}`。
+    （`Err` 分支也报：回合起来了但图片确实没发出去。）
+- 仍然剩的半条（**新的 D1c**）：图片**没有进 journal**。`append_user_message` 只写 text 块，
+  所以桌面重启后 replay 出来的是纯文本历史，模型和 UI 都看不到当时的图片。
+  图片本身在会话里是有价值的（用户会回头问"我那张截图里第二行是什么"），要修得先给 journal
+  加 blob/引用列（`session_journal.rs` 正在重写，本轮没碰）。
+- 顺带发现（**D4**）：daemon 根本没有 `"follow_up"` 分支 —— `supervisor.rs:781` 的兜底是
+  `_ => Ok(true)`，所以 Tauri 的 `follow_up_conversation`（`ipc_handlers.rs:1423-1431`）
+  每次都被"成功"应答却什么也不做。和 D1b 同族（`Ok(true)` 掩盖了没实现），
+  但修它需要一个真正的排队语义（当前轮结束后再跑），不是透传级别的改动。
 
 ### D2. 进程常驻模型各不相同
 - codex：app-server 常驻 + 断线重连
@@ -146,7 +165,7 @@
 
 **D1 的残留已解决**（2026-10-28）：上一轮 `capabilities()` 只有单测在调，现在接线到
 `agent_backend_status.capabilities` → 设置卡 chip + 「当前生效底座不支持 X」+ composer 图片闸门。
-过程中还发现清单没提的 **D1b**：`images` 在 daemon 层被静默丢弃（见上）。
+过程中还发现清单没提的 **D1b**：`images` 在 daemon 层被静默丢弃（已闭环，见上；剩下的 D1c 是图片没进 journal）。
 
 ### 证据本身是错的（别照着改）
 
@@ -223,9 +242,9 @@
 
 ## 建议排期（按风险/收益）
 
-> 复核后本表**部分失效**：B2 / C1 / A3（预算）/ D1（capabilities 接口 + 生产消费方）已在
-> 18:03 与 20:xx 两轮完成，见上文「复核」。按当前实况，收益最高的是 **B1 的顺序保证**，
-> 其次 **D1b images 透传**（现在图片在哪都到不了模型）、C2 / D2。
+> 复核后本表**部分失效**：B2 / C1 / A3（预算）/ D1（capabilities 接口 + 生产消费方）/
+> D1b（images 透传到模型）已完成，见上文「复核」。按当前实况，收益最高的是 **B1 的顺序保证**，
+> 其次 **D1c 图片进 journal**（后半条）、C2 / D2。
 
 | 优先级 | 缺口 | 理由 | 改动面 |
 |---|---|---|---|
@@ -235,7 +254,9 @@
 | **P2** | C1 TurnReport 扩用量字段 | 可观测性，低风险 | `mod.rs` + 三底座 |
 | **P2** | A3 digest 预算/通道收敛 | 减少魔法数字 | `mod.rs` |
 | **P3** | C2 事件词汇表归一 | 收益大但要点 UI | 全链路，单独一轮 |
-| **P1** | D1b `images` 透传（daemon 丢弃 images） | 图片现在到不了模型，是沉默失败 | `supervisor.rs` + `TurnRequest` |
+| ~~P1~~ | ~~D1b `images` 透传（daemon 丢弃 images）~~ | ✅ 2026-10-29 完成：daemon 解析 + native 真有图片 part + pi/codex 显式上报丢弃 | `prompt_images.rs` + `TurnRequest` + `agent_loop.rs` |
+| **P1** | D1c 图片进 journal（replay 后图片丢失） | 重启即丢失当时上下文，用户回头追问会答不上 | `session_journal.rs`（正在重写，需排期） |
+| **P2** | D4 daemon 缺 `follow_up` 分支（`_ => Ok(true)` 假成功） | 同族沉默失败；需队列语义 | `supervisor.rs` |
 | **P3** | D2 生命周期 | 架构级，需设计 | 新建 trait 方法 |
 | **P4** | A4/A5/E1 元数据与工具集统一 | 依赖上层设计 | 大 |
 

@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod lan;
 pub mod proactive;
 pub mod proactive_loop;
+pub mod prompt_images;
 pub mod supervisor;
 pub mod task_runner;
 

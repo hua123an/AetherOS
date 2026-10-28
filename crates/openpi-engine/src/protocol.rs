@@ -118,6 +118,39 @@ impl ChatMessage {
         }
     }
 
+    /// User turn with inline images: one `image_url` part per image, then the
+    /// text. Providers read parts in order, so putting the images first matches
+    /// how a person reads a screenshot plus their question, and it keeps the
+    /// text as the last part for prompt-cache breakpoints
+    /// (`mark_cache_breakpoint` rewrites the *last text part*).
+    ///
+    /// `urls` are `data:<mime>;base64,<payload>` strings — inline, because the
+    /// attachments come from pastes/uploads with no file on disk to reference.
+    pub fn user_with_image_urls(text: impl Into<String>, urls: Vec<String>) -> Self {
+        if urls.is_empty() {
+            return Self::user(text);
+        }
+        let mut parts: Vec<ChatContentPart> = urls
+            .into_iter()
+            .map(|url| ChatContentPart::ImageUrl {
+                image_url: ImageUrlContent { url, detail: None },
+            })
+            .collect();
+        parts.push(ChatContentPart::Text {
+            text: text.into(),
+            cache_control: None,
+        });
+        Self {
+            role: "user".into(),
+            content: Some(ChatContent::Parts(parts)),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            artifact: None,
+        }
+    }
+
     pub fn assistant(text: impl Into<String>) -> Self {
         Self {
             role: "assistant".into(),
@@ -386,6 +419,47 @@ pub struct ChatCompletionChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_with_image_urls_puts_images_before_the_text() {
+        // Providers read parts in order, so the pictures have to precede the
+        // question. The text has to stay last as well: prompt-cache breakpoints
+        // are attached to the *last text part*.
+        let msg = ChatMessage::user_with_image_urls(
+            "这行报错什么意思？",
+            vec![
+                "data:image/png;base64,AAA".to_string(),
+                "data:image/webp;base64,BBB".to_string(),
+            ],
+        );
+        let value = serde_json::to_value(&msg).unwrap();
+        let parts = value["content"].as_array().expect("parts, not a string");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AAA");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/webp;base64,BBB");
+        assert_eq!(parts[2]["type"], "text");
+        assert_eq!(parts[2]["text"], "这行报错什么意思？");
+        assert_eq!(value["role"], "user");
+
+        // The cache breakpoint must land on the text part, not on an image.
+        let mut msg = msg;
+        assert!(msg.mark_cache_breakpoint());
+        let marked = serde_json::to_value(&msg).unwrap();
+        assert_eq!(marked["content"][2]["cache_control"]["type"], "ephemeral");
+        assert!(marked["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn user_without_images_stays_a_plain_string_message() {
+        // Text-only turns must serialize byte-identically to before: some
+        // providers reject the parts array, and the prompt cache keys on content.
+        let msg = ChatMessage::user_with_image_urls("hi", Vec::new());
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["content"], serde_json::json!("hi"));
+    }
+
 
     #[test]
     fn token_usage_reads_provider_cache_fields() {

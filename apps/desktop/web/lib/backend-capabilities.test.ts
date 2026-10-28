@@ -119,6 +119,36 @@ describe("imageAttachmentGate", () => {
 	it("fails open when the status is unknown", () => {
 		expect(imageAttachmentGate(null).allowed).toBe(true);
 	});
+
+	it("blocks a text-only model even on the native loop", () => {
+		// The engine sends real `image_url` parts now, so a model that never
+		// declared image input would 4xx the whole turn — refusing here is the
+		// difference between "not here" and a failed turn.
+		const gate = imageAttachmentGate(status({ effective: "native", configured: "native" }), {
+			modelSupportsImages: false,
+		});
+		expect(gate.allowed).toBe(false);
+		expect(gate.reason).toContain("模型");
+		expect(gate.reason).toContain("input: image");
+		// Documents still work with a text-only model.
+		expect(gate.reason).toContain("文档");
+	});
+
+	it("blocks a text-only model on a text-only backend for the backend reason", () => {
+		// Most specific no wins: switching model cannot fix pi.
+		const gate = imageAttachmentGate(status({ effective: "pi", configured: "pi" }), {
+			modelSupportsImages: false,
+		});
+		expect(gate.allowed).toBe(false);
+		expect(gate.reason).toContain("pi");
+		expect(gate.reason).not.toContain("input: image");
+	});
+
+	it("allows images when the model's modality is unknown", () => {
+		// Fail open: an unknown model row must not block a capable setup.
+		const gate = imageAttachmentGate(status({ effective: "native", configured: "native" }), {});
+		expect(gate.allowed).toBe(true);
+	});
 });
 
 describe("capabilityChips", () => {

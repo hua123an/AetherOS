@@ -115,6 +115,7 @@ async fn real_codex_keeps_the_handoff_off_the_user_message() {
         session_id: "real-handoff".to_string(),
         cwd: dir.to_string_lossy().to_string(),
         prompt: THIS_TURN.to_string(),
+        images: Vec::new(),
         provider,
         model: model.clone(),
         spec: Some(ModelConfig {

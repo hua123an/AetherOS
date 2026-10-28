@@ -22,7 +22,7 @@ pub mod routing;
 use std::sync::Arc;
 
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -354,12 +354,41 @@ pub fn prompt_for_backend(req: &TurnRequest, kind: BackendKind) -> String {
     out
 }
 
+/// One image the user attached to a turn.
+///
+/// Kept as base64 rather than a path so a turn stays self-contained: the
+/// attachment may have come from a paste, a phone upload or a document
+/// thumbnail, and none of those exist on disk in a form the model could read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnImage {
+    /// IANA media type, e.g. `image/png`.
+    pub media_type: String,
+    /// Raw base64 payload, *without* the `data:` URL prefix.
+    pub data_base64: String,
+}
+
+impl TurnImage {
+    /// `data:<mime>;base64,<payload>` — the shape every multimodal provider
+    /// accepts for inline images.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data_base64)
+    }
+}
+
 /// Everything one turn needs, independent of which backend runs it.
 #[derive(Clone)]
 pub struct TurnRequest {
     pub session_id: String,
     pub cwd: String,
     pub prompt: String,
+    /// Images attached to this turn, in the order the user added them.
+    ///
+    /// `prompt` stays the text channel even for multimodal turns: pi and codex
+    /// have no image path at all, and keeping the text separate means their
+    /// adapters (and the digest/journal writers) need no change. Only a backend
+    /// declaring [`BackendCapabilities::image_attachments`] may consume this;
+    /// everyone else must report the loss instead of dropping it silently.
+    pub images: Vec<TurnImage>,
     pub provider: String,
     pub model: String,
     /// The resolved model configuration — the single credential/provider
@@ -381,6 +410,10 @@ impl TurnRequest {
         } else {
             format!("{}/{}", self.provider, self.model)
         }
+    }
+
+    pub fn has_images(&self) -> bool {
+        !self.images.is_empty()
     }
 }
 
@@ -509,17 +542,10 @@ impl BackendCapabilities {
     pub fn for_kind(kind: BackendKind) -> Self {
         match kind {
             BackendKind::Native => Self {
-                // The engine's own loop builds messages from
-                // `protocol::ContentPart`, which has an `image_url` variant.
-                //
-                // Caveat, deliberately not hidden here: the *daemon* still
-                // drops the `images` field of the `prompt` command
-                // (`supervisor.rs`, the `"prompt"` arm reads only `message`,
-                // while `ipc_handlers.rs` does send `images`), so today an
-                // image attached on the native backend never reaches the
-                // model. This flag states the adapter contract; when the
-                // daemon path is plumbed it becomes true end-to-end, and pi /
-                // codex stay false because `TurnRequest.prompt` is a `String`.
+                // End-to-end true: the daemon parses the `images` field of the
+                // `prompt` command into `TurnRequest.images`, and the loop turns
+                // each one into an `image_url` content part
+                // (`ChatMessage::user_with_image_urls`).
                 image_attachments: true,
                 // The loop builds its own system prompt, so the digest never
                 // has to ride the user message.
@@ -530,8 +556,9 @@ impl BackendCapabilities {
                 budget_enforced: true,
             },
             BackendKind::Pi => Self {
-                // `TurnRequest` carries a text prompt only, so images have no
-                // way in.
+                // `TurnRequest.images` has no way into pi's RPC turn (the
+                // adapter sends `prompt` text), so declaring this would promise
+                // something the adapter cannot keep.
                 image_attachments: false,
                 // pi has no per-turn developer channel: the overlay rides the
                 // prompt (`--append-system-prompt` at spawn, prompt after that).
@@ -665,6 +692,11 @@ impl BackendRuntime {
             let Some(backend) = self.backend(step.kind) else {
                 continue;
             };
+            // An adapter that cannot take images says so once, out loud, right
+            // where the turn is actually served. Silence here is exactly the bug
+            // D1b recorded: the user asks about a screenshot the model never got.
+            let images_dropped =
+                req.has_images() && !backend.capabilities().image_attachments;
             match backend.run_turn(&req).await {
                 Ok(BackendRun::Unavailable(reason)) => {
                     warn!(
@@ -675,8 +707,20 @@ impl BackendRuntime {
                     last_reason = reason;
                     continue;
                 }
-                Ok(run) => return Ok((step.kind, run)),
-                Err(err) => return Err(err),
+                Ok(run) => {
+                    if images_dropped {
+                        report_dropped_images(&req, step.kind);
+                    }
+                    return Ok((step.kind, run));
+                }
+                Err(err) => {
+                    // The turn started and failed, but the images were still
+                    // never sent — report before surfacing the error.
+                    if images_dropped {
+                        report_dropped_images(&req, step.kind);
+                    }
+                    return Err(err);
+                }
             }
         }
         Ok((last_kind, BackendRun::Unavailable(last_reason)))
@@ -703,6 +747,40 @@ pub type SharedRuntime = Arc<BackendRuntime>;
 
 pub(crate) fn emit(req: &TurnRequest, event: Value) {
     let _ = req.event_tx.send((req.session_id.clone(), event));
+}
+
+/// Announces images an adapter cannot carry, instead of dropping them silently.
+///
+/// The composer already refuses to attach images to a backend whose
+/// [`BackendCapabilities::image_attachments`] is false, so this is the backstop
+/// for the paths that cannot ask first (IPC/SDK/mobile clients, and a turn that
+/// routes to pi/codex after the user attached images in native).
+pub(crate) fn report_dropped_images(req: &TurnRequest, kind: BackendKind) {
+    let count = req.images.len();
+    if count == 0 {
+        return;
+    }
+    warn!(
+        "{} backend cannot carry images: dropping {} image(s) for session {}",
+        kind.as_str(),
+        count,
+        req.session_id
+    );
+    emit(
+        req,
+        json!({
+            "type": "images_dropped",
+            "backend": kind.as_str(),
+            "count": count,
+            "capability": "imageAttachments",
+            // The text turn still ran; say what the user has to do about it.
+            "message": format!(
+                "{} 底座不支持图片，本轮已忽略 {} 张图片（文字部分照常发送）",
+                kind.as_str(),
+                count
+            ),
+        }),
+    );
 }
 
 /// Journals an assistant message built from pi's message shape:
@@ -1033,6 +1111,7 @@ mod tests {
             session_id: "s".into(),
             cwd: ".".into(),
             prompt: "hi".into(),
+            images: Vec::new(),
             provider: "gateway".into(),
             model: "m".into(),
             spec: None,
@@ -1058,6 +1137,7 @@ mod tests {
             session_id: "s".into(),
             cwd: ".".into(),
             prompt: "hi".into(),
+            images: Vec::new(),
             provider: "gateway".into(),
             model: "m".into(),
             spec: None,
@@ -1153,13 +1233,76 @@ mod tests {
 
     #[test]
     fn external_adapters_declare_no_image_path() {
-        // `TurnRequest.prompt` is a `String`: neither adapter can carry an
-        // image, so the UI must not offer one. Declaring pi as capable (its CLI
-        // can take images) would only describe the binary, not our adapter —
-        // the user would attach a screenshot and watch it vanish.
+        // `TurnRequest.images` has no route into pi's RPC turn or codex's
+        // `turn/start`: both adapters send the text prompt and nothing else.
+        // Declaring pi as capable (its CLI can take images) would only describe
+        // the binary, not our adapter — the user would attach a screenshot and
+        // watch it vanish.
         assert!(!BackendCapabilities::for_kind(BackendKind::Pi).image_attachments);
         assert!(!BackendCapabilities::for_kind(BackendKind::Codex).image_attachments);
         assert!(BackendCapabilities::for_kind(BackendKind::Native).image_attachments);
+    }
+
+    #[test]
+    fn images_build_an_inline_data_url() {
+        let image = TurnImage {
+            media_type: "image/webp".into(),
+            data_base64: "QUJD".into(),
+        };
+        assert_eq!(image.data_url(), "data:image/webp;base64,QUJD");
+    }
+
+    #[test]
+    fn dropped_images_are_announced_on_the_session_channel() {
+        // D1b's actual failure mode was silence: the turn ran, the answer
+        // ignored the picture, and nothing said why. A text-only adapter now has
+        // to say it on the channel the UI already listens to.
+        let (tx, mut rx) = broadcast::channel(8);
+        let req = TurnRequest {
+            session_id: "s1".into(),
+            cwd: ".".into(),
+            prompt: "这是什么报错？".into(),
+            images: vec![
+                TurnImage {
+                    media_type: "image/png".into(),
+                    data_base64: "AAA".into(),
+                },
+                TurnImage {
+                    media_type: "image/png".into(),
+                    data_base64: "BBB".into(),
+                },
+            ],
+            provider: "gateway".into(),
+            model: "m".into(),
+            spec: None,
+            policy: TurnPolicy::default(),
+            cancel: CancellationToken::new(),
+            event_tx: tx.clone(),
+        };
+        assert!(req.has_images());
+
+        report_dropped_images(&req, BackendKind::Pi);
+        let (session, event) = rx.try_recv().expect("the drop must be reported");
+        assert_eq!(session, "s1");
+        assert_eq!(event["type"], "images_dropped");
+        assert_eq!(event["backend"], "pi");
+        assert_eq!(event["count"], 2);
+        assert_eq!(event["capability"], "imageAttachments");
+        assert!(
+            event["message"].as_str().unwrap().contains("2"),
+            "the notice has to name how many were lost: {event}"
+        );
+
+        // A text-only turn must not invent an event.
+        let (tx2, mut rx2) = broadcast::channel(8);
+        let text_only = TurnRequest {
+            images: Vec::new(),
+            event_tx: tx2,
+            ..req.clone()
+        };
+        assert!(!text_only.has_images());
+        report_dropped_images(&text_only, BackendKind::Codex);
+        assert!(rx2.try_recv().is_err());
     }
 
     #[test]

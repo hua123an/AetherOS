@@ -59,25 +59,57 @@ export interface AttachmentGate {
 	reason?: string;
 }
 
+/** What the composer knows about this turn that the backend table cannot. */
+export interface ImageGateContext {
+	/**
+	 * Whether `models.json` declares inline image input for the chosen model
+	 * (`input` contains `"image"`, surfaced as `supportsImages`).
+	 *
+	 * `undefined` means "unknown" and fails open, like every other gate here.
+	 * `false` is trustworthy in this codebase: the model list always carries an
+	 * explicit `input` (53 of the 105 configured models declare `image`), so the
+	 * composer would otherwise hand the provider `image_url` parts it rejects —
+	 * which is how a screenshot turns into a failed turn instead of an answer.
+	 */
+	modelSupportsImages?: boolean;
+}
+
 /**
  * Whether the effective backend can take an **image**.
  *
- * Both external adapters send a text-only turn (`TurnRequest.prompt` is a
- * `String`), so an image attached there is dropped silently — the user types a
- * paragraph about a screenshot the model never saw. Documents are unaffected:
- * they are inlined into the prompt as text, which every backend takes.
+ * Two independent "no"s, checked most-specific first:
+ *
+ * 1. the backend has no image path (pi / codex) — nothing can be done in the
+ *    composer, the user has to switch backend;
+ * 2. the *model* is text-only — the user has to switch model. The engine cannot
+ *    tell you (its `ModelConfig` carries no modality), so the composer asks the
+ *    model list instead of discovering it as a provider error.
+ *
+ * Documents are never gated: they are inlined into the prompt as text, which
+ * every backend and every model takes.
  */
 export function imageAttachmentGate(
 	status: AgentBackendStatus | null | undefined,
+	context: ImageGateContext = {},
 ): AttachmentGate {
 	const backend = effectiveBackendId(status);
 	const allowed = capabilitiesFor(status, backend).imageAttachments;
-	if (allowed) return { allowed, backend };
-	return {
-		allowed,
-		backend,
-		reason: `当前底座（${backend}）不支持图片：它只接受文本回合。图片已忽略，请在「设置 → 执行底座」切到支持图片的底座后重试；文档附件不受影响。`,
-	};
+	if (!allowed) {
+		return {
+			allowed,
+			backend,
+			reason: `当前底座（${backend}）不支持图片：它只接受文本回合。图片已忽略，请在「设置 → 执行底座」切到支持图片的底座后重试；文档附件不受影响。`,
+		};
+	}
+	if (context.modelSupportsImages === false) {
+		return {
+			allowed: false,
+			backend,
+			reason:
+				"当前模型不支持图片输入（models.json 里没有声明 input: image）。请在上方模型选择器里换成带图片标记的模型；文档附件不受影响。",
+		};
+	}
+	return { allowed, backend };
 }
 
 export interface CapabilityChip {
@@ -173,7 +205,8 @@ export function loadBackendStatusOnce(
  */
 export async function backendAcceptsImages(
 	loader: () => Promise<AgentBackendStatus>,
+	context: ImageGateContext = {},
 ): Promise<AttachmentGate> {
 	const status = await loadBackendStatusOnce(loader);
-	return imageAttachmentGate(status);
+	return imageAttachmentGate(status, context);
 }

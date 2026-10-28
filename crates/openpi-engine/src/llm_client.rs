@@ -800,6 +800,29 @@ mod prompt_cache_tests {
     }
 
     #[test]
+    fn multimodal_user_turn_reaches_the_wire_body_intact() {
+        // D1b ends at this boundary: everything upstream can be perfect, but if
+        // `build_request_body` reshaped or dropped the parts the model would
+        // still never see the picture. Pin the actual JSON a provider gets.
+        let mut msgs = messages();
+        *msgs.last_mut().unwrap() = ChatMessage::user_with_image_urls(
+            "看这张截图里第二行是什么",
+            vec!["data:image/png;base64,QUJD".to_string()],
+        );
+        let (body, _) = build_request_body(&model(PromptCacheMode::Off), msgs, None, None, None);
+        let v = serde_json::to_value(&body).unwrap();
+        let content = v["messages"][3]["content"]
+            .as_array()
+            .expect("images force the parts array");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image_url");
+        assert_eq!(content[0]["image_url"]["url"], "data:image/png;base64,QUJD");
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "看这张截图里第二行是什么");
+        assert_eq!(v["messages"][3]["role"], "user");
+    }
+
+    #[test]
     fn a_conversation_without_a_system_message_is_untouched() {
         let msgs = vec![ChatMessage::user("hello"), ChatMessage::assistant("hi")];
         let (body, mark) =

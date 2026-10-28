@@ -5,7 +5,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::backend::{BackendKind, BackendRun, BackendRuntime, TurnRequest};
+use crate::backend::{BackendKind, BackendRun, BackendRuntime, TurnImage, TurnRequest};
 use crate::config::{EngineConfig, ModelConfig};
 use crate::llm_client::{tool_calls_may_execute, LlmClient, StreamEventHandler};
 use crate::protocol::ChatMessage;
@@ -365,6 +365,7 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         &self,
         session_id: &str,
         user_prompt: &str,
+        images: &[TurnImage],
         cwd: &str,
         model_override: Option<&str>,
         cancel_token: CancellationToken,
@@ -461,7 +462,19 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
 
         active_messages.push(ChatMessage::system(system_prompt));
         active_messages.extend(history);
-        active_messages.push(ChatMessage::user(user_prompt));
+        // Multimodal turn: images ride the user message as `image_url` parts.
+        // They are *not* journaled (`append_user_message` above is text-only),
+        // so a replay after a restart keeps the text but loses the pictures —
+        // recorded as the remaining half of D1b in
+        // docs/backend-abstraction-gaps.md.
+        active_messages.push(if images.is_empty() {
+            ChatMessage::user(user_prompt)
+        } else {
+            ChatMessage::user_with_image_urls(
+                user_prompt,
+                images.iter().map(TurnImage::data_url).collect(),
+            )
+        });
 
         let tool_defs = self.tool_registry.stable_definitions();
 
@@ -538,6 +551,7 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                 session_id: session_id.to_string(),
                 cwd: cwd.to_string(),
                 prompt: user_prompt.to_string(),
+                images: images.to_vec(),
                 provider: model_cfg.provider.clone(),
                 model: model_cfg.id.clone(),
                 spec: Some(model_cfg.clone()),

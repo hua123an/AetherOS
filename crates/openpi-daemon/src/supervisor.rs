@@ -646,6 +646,9 @@ impl Supervisor {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                // D1b: the desktop puts the turn's images on this command, and
+                // reading only `message` dropped them without a word.
+                let images = crate::prompt_images::parse_images(command.get("images"));
                 let cwd = {
                     let sessions = self.sessions.lock().await;
                     sessions
@@ -688,7 +691,13 @@ impl Supervisor {
                 }
 
                 self.engine
-                    .prompt(session_id, msg, &cwd, model_override.as_deref())
+                    .prompt_with_images(
+                        session_id,
+                        msg,
+                        &images,
+                        &cwd,
+                        model_override.as_deref(),
+                    )
                     .await?;
                 Ok(serde_json::json!(true))
             }
@@ -741,6 +750,7 @@ impl Supervisor {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let images = crate::prompt_images::parse_images(command.get("images"));
                 let cwd = {
                     let sessions = self.sessions.lock().await;
                     sessions
@@ -754,7 +764,13 @@ impl Supervisor {
                 };
                 self.engine.abort_and_wait(session_id).await?;
                 self.engine
-                    .prompt(session_id, msg, &cwd, model_override.as_deref())
+                    .prompt_with_images(
+                        session_id,
+                        msg,
+                        &images,
+                        &cwd,
+                        model_override.as_deref(),
+                    )
                     .await?;
                 Ok(serde_json::json!(true))
             }

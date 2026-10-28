@@ -6,6 +6,27 @@
 ---
 
 ## 已完成的工作与特性记录
+
+### D1b 收口：图片真的到得了模型了（2026-10-29）
+
+上一轮把 `imageAttachments` 标成「native = true」，但那只是**适配器契约**：`supervisor.rs` 的
+`"prompt"` 分支只读 `message`，`images` 全仓无人消费，任何底座下附加的图片都被静默丢弃。
+这一轮把链路打通，并把「做不到」改成**说出来**：
+
+- **daemon 解析**（新 `crates/openpi-daemon/src/prompt_images.rs`）：`parse_images()` 吃三种常见
+  形状（桌面 `ImageContent`、agent-SDK 的 `source:{media_type,data}`、`{dataBase64,mediaType}`），
+  剥 `data:` 前缀、以其中的 mime 为准；跳过 document / 非 `image/*` / 空 / >8MB / 超出 8 张的部分。
+  丢的是单张而不是整轮 —— 文字仍要送达。8 条单测。
+- **发动机契约**：`TurnRequest` 加 `images: Vec<TurnImage>`；`prompt` 保持文本通道，所以 pi/codex
+  适配器、digest、journal 都不用改。
+- **native 真消费**：`ChatMessage::user_with_image_urls()` 把图展开成 `image_url` part 排前面、
+  文本排最后（`mark_cache_breakpoint` 只能挂文本）；纯文本轮次序列化与改动前逐字节一致。
+- **pi/codex 不沉默**：`run_turn_routed` 在真正被服务的那一步 `warn!` + 发
+  `{"type":"images_dropped","backend","count","capability","message"}`；`Err` 分支也报。
+- **还没做**：图片没进 journal（`append_user_message` 只写 text），重启 replay 后模型与 UI 都
+  看不到当时的图 —— 记为 **D1c**，要等 `session_journal.rs` 那轮重写排期。顺带发现 daemon 没有
+  `"follow_up"` 分支（`_ => Ok(true)` 假成功，**D4**）。
+
 - **D1 收口：`capabilities()` 有了生产消费方（daemon → 桌面 UI）**：
   - 背景：上一轮加了 `BackendCapabilities`，但**只有单测在调** —— `capabilities()` 在生产路径没有消费方，
     「UI 声明式禁用」这件事没发生。
