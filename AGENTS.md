@@ -39,6 +39,7 @@ yarn typecheck && yarn build && yarn test
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings
 yarn check:targets          # 非本机架构的 cfg 分支
 yarn smoke:codex            # 真 daemon → IPC → 真 codex → journal（要网关 key，隔离 HOME，约 40s）
+yarn smoke:images           # 真 daemon → IPC → native → 上游真实 body（假上游，无需 key，约 30s）
 ```
 
 改完 Rust 至少跑 `yarn check:targets`；它比 `cargo check` 强，是 clippy 级别。
@@ -53,6 +54,11 @@ yarn smoke:codex            # 真 daemon → IPC → 真 codex → journal（要
 （`HOME=/tmp/xxx` + `OPENPI_TURN_TOOL_BUDGET=...`），别碰真实数据。
 
 ## 铁律（踩过坑的，别再踩）
+
+- **HEAD 单独不可编译**：`lib.rs` re-export 了 `skill_synthesizer` 里不存在的
+  `select_skills_for_prompt`、`agent_loop.rs` 调了 `SessionJournal::count_user_turns`（HEAD 没有）……
+  历史提交是「部分提交」，**只有维护者的工作树能构建**。所以别在干净 worktree 里验编译/测试
+  （会撞见一堆与你无关的错），要验就把改动落到工作树再跑。
 
 - **别用 sed 批量改 Rust**：本项目已经因此弄坏过文件（`.to_string()).into())`），用编辑工具。
 - **别用 `cp` 原地覆盖运行中的 daemon 二进制**：进程会**静默冻结**（不崩溃），UI 靠内存里的

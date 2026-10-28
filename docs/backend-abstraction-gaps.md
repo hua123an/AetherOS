@@ -341,16 +341,17 @@
 
 ## 建议排期（按风险/收益）
 
-> 复核后本表**部分失效**：B2 / C1 / A3（预算）/ D1（capabilities 接口 + 生产消费方）/
-> D1b（images 透传到模型）已完成，见上文「复核」；B1（单写者 + 顺序测试）也已完成，见 B1 节。
-> 按当前实况，收益最高的是 **D1c 图片进 journal**（后半条），其次 C2 / D2。
+> 复核后本表**部分失效**：B2 / C1（报告字段）/ A3（预算）/ D1（capabilities 接口 + 生产消费方）/
+> D1b（images 透传到模型）/ B1（单写者 + 顺序测试）/ D4（`follow_up` 真语义）已完成，见上文各节。
+> 按当前实况，收益最高的是 **D1c 图片进 journal**，其次是 **C1 的 native 半边**（native 从不发
+> `turn_usage`，用量面板在默认底座上是瞎的 —— 这是实测出来的，不是推测），然后再 C2 / D2。
 
 | 优先级 | 缺口 | 理由 | 改动面 |
 |---|---|---|---|
 | ~~P0~~ | ~~B1 codex developer 通道合并~~ | 已修：唯一构造点 `thread_developer_instructions()`，`OPERATING_RULES` 无条件；顺序由集成测试钉住 | — |
 | ~~P1~~ | ~~A2 个人上下文进 TurnPolicy~~ | ✅ 2026-10-28 完成 | `mod.rs` + `agent_loop.rs` |
 | **P1** | B2 native 原则与 OPERATING_RULES 同源 | 低风险，消除漂移 | `agent_loop.rs` |
-| **P2** | C1 TurnReport 扩用量字段 | 可观测性，低风险 | `mod.rs` + 三底座 |
+| **P2** | C1 TurnReport 扩用量字段 | 可观测性，低风险。**native 半边更急**：它压根不发 `turn_usage`（用量只在 journal 里） | `agent_loop.rs`（native 累加后发事件）+ `mod.rs` |
 | **P2** | A3 digest 预算/通道收敛 | 减少魔法数字 | `mod.rs` |
 | **P3** | C2 事件词汇表归一 | 收益大但要点 UI | 全链路，单独一轮 |
 | ~~P1~~ | ~~D1b `images` 透传（daemon 丢弃 images）~~ | ✅ 2026-10-29 完成：daemon 解析 + native 真有图片 part + pi/codex 显式上报丢弃 | `prompt_images.rs` + `TurnRequest` + `agent_loop.rs` |

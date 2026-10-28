@@ -7,6 +7,23 @@
 
 ## 已完成的工作与特性记录
 
+### D4 + B1：又两个「接口有了、没人接」的洞（2026-10-29）
+
+- **D4 `follow_up` 假成功**：桌面每次「追问」都发 `{"type":"follow_up",...}`，daemon 的 `send_rpc`
+  没有这个分支 → 落到 `_ => Ok(json!(true))`，Tauri 报成功、用户的话**凭空消失**（无日志、无报错）。
+  现在：空闲 → 立即起（与 `prompt` 共用 `start_turn`，两条入口不会漂）；忙 → 有界 FIFO（8 条/会话）
+  排空于 `agent_settled`/`turn_end`，一次 settle 只起一条所以顺序天然是 FIFO；满 → 显式报错。
+  回包不再撒谎：`{"status":"started"}` / `{"status":"queued","position":N}`。图片在入队时就解析好
+  （客户端那时已经走了）。`_ =>` 兜底改成 `other =>` + `warn!`，下一个这种洞会出现在日志里。
+  6 条单测（`follow_up_queue::tests`）+ clippy 干净。剩 D4b：Tauri 侧还把回包丢掉。
+- **B1 codex developer 通道两个写者**：`thread/start.developerInstructions` **整体替换**
+  `CODEX_HOME/config.toml` 的同名项，而它以前**只在有 digest 时才设** —— 也就是说
+  「操作守则到底到没到」取决于走了哪条路径，只有注释拦着后人。现在唯一构造点
+  `thread_developer_instructions(digest)` 无条件发（新线程＝rules，中途接手＝rules+digest）；
+  `thread/resume` 那条路径上没有这个参数，所以 config.toml 保留为**那条路径的唯一写者**。
+  集成测试钉住**精确顺序** `thread/start → thread/inject_items → turn/start`，以及「无 digest 的新线程
+  也带 OPERATING_RULES」「persona 只在每轮通道上」；两处都做过故障注入（改坏就红）。
+
 ### D1b 收口：图片真的到得了模型了（2026-10-29）
 
 上一轮把 `imageAttachments` 标成「native = true」，但那只是**适配器契约**：`supervisor.rs` 的
