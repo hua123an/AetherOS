@@ -3544,6 +3544,32 @@
 	transform: translateY(-1px);
 }
 
+/* A 追问 parked behind the running turn (D4b). Quiet on purpose: it reports a
+   fact ("排队中 #2"), it does not ask for an action. */
+.reference-queued-follow-up {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: var(--chat-content-width, min(768px, 100%));
+	max-width: 100%;
+	padding: 6px 12px;
+	margin-bottom: 8px;
+	background: var(--bg-elevated);
+	border: 1px dashed var(--border, rgba(148, 163, 184, 0.45));
+	border-radius: 10px;
+	font-size: 12px;
+	color: var(--text-muted, var(--text));
+}
+
+.reference-queued-follow-up-label {
+	font-weight: 600;
+	color: var(--text);
+}
+
+.reference-queued-follow-up-hint {
+	opacity: 0.75;
+}
+
 .code-autopilot-active-left {
 	display: flex;
 	align-items: center;

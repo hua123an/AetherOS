@@ -1,4 +1,5 @@
 import { isMacOS } from "./lib/platform";
+import type { FollowUpReply } from "./lib/follow-up-queue";
 import type { SpeechInputEvent } from "./lib/speech-recognition";
 import type {
 	AppSettings,
@@ -257,7 +258,10 @@ const res = isMacOS
 	steerConversation: (instanceId: string, message: string, images: ImageContent[] = []) =>
 		call<boolean>("steer_conversation", { instanceId, message, images }),
 	followUpConversation: (instanceId: string, message: string, images: ImageContent[] = []) =>
-		call<boolean>("follow_up_conversation", { instanceId, message, images }),
+		// The daemon says whether the turn started or was parked (`status`/`position`),
+		// and rejects the call when the per-session queue is full. Both sides of that
+		// answer are contract, so the reply is returned as-is instead of a boolean.
+		call<FollowUpReply | boolean>("follow_up_conversation", { instanceId, message, images }),
 	abortConversation: (instanceId: string, reason?: string) => call<boolean>("abort_conversation", { instanceId, reason }),
 	compactConversation: (instanceId: string, customInstructions?: string) =>
 		call<unknown>("compact_conversation", { instanceId, customInstructions }),

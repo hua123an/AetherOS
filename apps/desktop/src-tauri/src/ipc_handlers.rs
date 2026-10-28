@@ -1422,14 +1422,23 @@ pub async fn handle_invoke(
             let msg = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
             let images = args.get("images");
 
-            client
+            // D4b: `follow_up` is not fire-and-forget on the daemon side. It
+            // answers `{"status":"started","images":N}` when the turn starts now,
+            // `{"status":"queued","position":N,...}` when a turn is already
+            // running, and an explicit error when the per-session queue is full.
+            // This wrapper used to discard that reply and return `true`, so a
+            // parked message looked exactly like a sent one — the daemon stopped
+            // lying, the desktop kept lying. Pass the reply through untouched so
+            // the composer can say "排队中 #N". The `?` keeps the full-queue
+            // error a real error at the UI.
+            let reply = client
                 .request(ClientRequest::Rpc {
                     id: Uuid::new_v4().to_string(),
                     session_id: sid.to_string(),
                     command: json!({ "type": "follow_up", "message": msg, "images": images }),
                 })
                 .await?;
-            Ok(json!(true))
+            Ok(reply)
         }
 
         "abort_conversation" => {

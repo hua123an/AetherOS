@@ -59,6 +59,7 @@ import { reduceTurnProgress, submittedTurnProgress, type TurnProgress } from "./
 import { hashForView, initialView, isView, normalizeView, VIEW_STORAGE_KEY, viewFromHash } from "./lib/view-route";
 import { draftStore } from "./lib/draft-store";
 import { messageWithDocuments } from "./lib/attachment-prompt";
+import { parseFollowUpReply } from "./lib/follow-up-queue";
 import { isSuccessfulActionResult } from "./lib/frontend-fixes";
 import { exportAndDownloadConversation } from "./lib/export-markdown";
 import { supportsMainNavigation } from "./components/surfaces/workspace/panel-controls";
@@ -171,6 +172,15 @@ export function App() {
 	const [error, setError] = useState<string>();
 	// Track which instances are actively processing (agent_start → agent_settled)
 	const [streamingInstances, setStreamingInstances] = useState<Set<string>>(new Set());
+	/**
+	 * Follow-ups the daemon answered with `status: "queued"` (D4b), keyed by
+	 * instance: the message is parked behind the running turn. It exists because
+	 * a parked message used to be indistinguishable from a sent one. The daemon
+	 * owns the actual queue — this map is only that acknowledgement, and it is
+	 * cleared as soon as the parked turn starts (agent_start), the queue is
+	 * dropped/failed, or the run ends.
+	 */
+	const [queuedFollowUps, setQueuedFollowUps] = useState<Record<string, { position?: number }>>({});
 	const [turnProgress, setTurnProgress] = useState<TurnProgress>();
 	const [showCreateTask, setShowCreateTask] = useState(false);
 	const [taskPrefill, setTaskPrefill] = useState<{ title?: string; prompt?: string }>({});
@@ -864,12 +874,30 @@ export function App() {
 				turnStartTimesRef.current[payload.instanceId] = Date.now();
 				liveStreamRef.current[payload.instanceId] = { text: "" };
 				clearRunningTools();
+				// A new turn started, so nothing is parked any more: the queued
+				// follow-up either just became this turn, or a different turn won
+				// the slot. Either way "排队中 #N" would now be a lie.
+				clearQueuedFollowUp(payload.instanceId);
 				setStreamConnectedInstanceId(payload.instanceId);
 				setStreamingInstances((prev) => new Set(prev).add(payload.instanceId));
 				setConversation((current) =>
 					current?.instance?.id === payload.instanceId
 						? { ...current, state: { ...current.state, isStreaming: true } }
 						: current,
+				);
+				return;
+			}
+			if (eventType === "follow_up_dropped" || eventType === "follow_up_failed") {
+				// The daemon already answered these with `status: "queued"`, so the
+				// queue dying must be visible here too — otherwise the composer keeps
+				// showing "排队中 #N" for a message that will never run (D4b).
+				clearQueuedFollowUp(payload.instanceId);
+				const dropped = typeof event.count === "number" ? event.count : 1;
+				const detail = typeof event.error === "string" ? event.error : undefined;
+				setError(
+					eventType === "follow_up_dropped"
+						? `已停止：${dropped} 条排队中的追问已丢弃，不会再发送。`
+						: `排队中的追问没能开始：${detail ?? "daemon 没有给出原因"}`,
 				);
 				return;
 			}
@@ -1841,12 +1869,37 @@ export function App() {
 		const instanceId = selectedInstanceIdRef.current ?? selectedInstanceId;
 		if (!instanceId) throw new Error("未选择对话。");
 		try {
-			await desktopApi.followUpConversation(instanceId, messageWithDocuments(message, documents), images);
+			const reply = await desktopApi.followUpConversation(instanceId, messageWithDocuments(message, documents), images);
+			// D4b: `follow_up` answers with `started` when the turn begins now and
+			// `queued` + position when it is parked behind the running turn. A full
+			// queue throws above and becomes the error banner — never a silent
+			// success. Only `queued` needs a surface here: `started` is covered by
+			// the ordinary streaming indicator.
+			const outcome = parseFollowUpReply(reply);
+			if (outcome.status === "queued") {
+				setQueuedFollowUps((current) => ({ ...current, [instanceId]: { position: outcome.position } }));
+			} else {
+				clearQueuedFollowUp(instanceId);
+			}
 		} catch (caught) {
+			clearQueuedFollowUp(instanceId);
 			const messageText = caught instanceof Error ? caught.message : String(caught);
 			setError(messageText);
 			throw caught;
 		}
+	}
+
+	/**
+	 * Drop the "排队中 #N" acknowledgement for one instance. Local-only: it says
+	 * nothing about the daemon's queue, which is the single owner of that state.
+	 */
+	function clearQueuedFollowUp(instanceId: string): void {
+		setQueuedFollowUps((current) => {
+			if (!(instanceId in current)) return current;
+			const next = { ...current };
+			delete next[instanceId];
+			return next;
+		});
 	}
 
 	function selectConversation(instanceId: string): void {
@@ -1855,6 +1908,12 @@ export function App() {
 		setTurnProgress(undefined);
 		setTurnMeta(undefined);
 		clearRunningTools();
+		// The "排队中 #N" badge only describes a parked turn, and this instance's
+		// events were filtered out while it was unselected. If it comes back idle
+		// nothing can still be parked (the queue drains on settle, and a stop
+		// drops it), so the badge would be stale — converge instead of trusting
+		// it. A still-streaming conversation keeps it.
+		if (!cached?.state?.isStreaming) clearQueuedFollowUp(instanceId);
 		selectedInstanceIdRef.current = instanceId;
 		setConversation(cached);
 		setSelectedInstanceId(instanceId);
@@ -1864,6 +1923,9 @@ export function App() {
 		const instanceId = selectedInstanceIdRef.current;
 		if (!instanceId) return;
 		console.log(`[App:abortConversation] Triggered for instance ${instanceId}, reason: ${reason}`);
+		// Stopping drops the daemon's queue for this session, so the parked-message
+		// badge has to go with it (the daemon also emits `follow_up_dropped`).
+		clearQueuedFollowUp(instanceId);
 		setStreamingInstances((prev) => {
 			const next = new Set(prev);
 			next.delete(instanceId);
@@ -2740,6 +2802,7 @@ return deleted;
 			loadingModels={loadingConversationModels}
 			configuring={busy === "set-model" || busy === "set-thinking"}
 			sending={busy === "send-message"}
+			queuedFollowUp={selectedInstanceId ? queuedFollowUps[selectedInstanceId] : undefined}
 			appMode={appMode}
 			sidebarOpen={sidebarOpen}
 			userProfile={userProfile}

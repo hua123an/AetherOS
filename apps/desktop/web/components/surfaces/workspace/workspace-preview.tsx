@@ -213,6 +213,7 @@ import "../crew/crew.css";
 import { expandMentions, mentionCandidates as buildMentionCandidates } from "../../../lib/mentions";
 import { collapseDuplicateUserTurns, withOptimisticMessage } from "../../../lib/feed-dedupe";
 import { ChatStatusBar } from "./chat-status-bar";
+import { QueuedFollowUpNotice } from "./queued-follow-up-notice";
 import {
 	AgentOutcomeCard,
 	parseAgentOutcome,
@@ -313,6 +314,7 @@ export function ReferenceWorkspacePreview({
 	loadingModels,
 	configuring,
 	sending,
+	queuedFollowUp,
 	appMode,
 	slashCommands = [],
 	onSelectConversation,
@@ -371,6 +373,12 @@ export function ReferenceWorkspacePreview({
 	loadingModels: boolean;
 	configuring: boolean;
 	sending: boolean;
+	/**
+	 * A 追问 that the daemon answered with `status: "queued"` (D4b): it is parked
+	 * behind the running turn and will be sent when that turn settles. Absent =
+	 * nothing parked. The daemon owns the queue; this is only what it told us.
+	 */
+	queuedFollowUp?: { position?: number };
 	appMode: AppMode;
 	slashCommands: string[];
 	sidebarOpen?: boolean;
@@ -2583,6 +2591,7 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 								</button>
 							</div>
 						)}
+					<QueuedFollowUpNotice position={queuedFollowUp?.position} />
 					<div className="reference-composer">
 					{(attachments.length > 0 || documents.length > 0) && (
 						<div className="reference-attachment-list" aria-label="已附加内容">
