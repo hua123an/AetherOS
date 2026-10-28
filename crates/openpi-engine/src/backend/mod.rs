@@ -480,10 +480,14 @@ pub trait Backend: Send + Sync {
 /// Declarative limits of one backend. Deliberately conservative: a capability
 /// that is merely *sometimes* available must be reported as unavailable, so the
 /// caller never promises what the backend may refuse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackendCapabilities {
-    /// Accepts image/file attachments in the prompt.
-    pub attachments: bool,
+    /// Accepts inline image content blocks (multimodal turns).
+    ///
+    /// Only images need declaring: document attachments are inlined into the
+    /// prompt as text (`attachment-prompt.ts`), so every backend takes them.
+    pub image_attachments: bool,
     /// Has a per-turn non-user channel (codex `thread/inject_items`), so the
     /// handoff digest does not have to touch the user's message.
     pub inject_channel: bool,
@@ -493,18 +497,74 @@ pub struct BackendCapabilities {
     pub budget_enforced: bool,
 }
 
+impl BackendCapabilities {
+    /// The only capability table in the codebase.
+    ///
+    /// The trait impls below, the daemon's `agent_backend_status` and the
+    /// desktop UI all resolve through here, because the alternative — a table
+    /// here, a JSON blob there, a hard-coded chip list in the UI — is exactly
+    /// how a UI ends up offering an affordance the backend cannot honour. A
+    /// drifted copy silently makes the UI lie; one function makes that
+    /// impossible.
+    pub fn for_kind(kind: BackendKind) -> Self {
+        match kind {
+            BackendKind::Native => Self {
+                // The engine's own loop builds messages from
+                // `protocol::ContentPart`, which has an `image_url` variant.
+                //
+                // Caveat, deliberately not hidden here: the *daemon* still
+                // drops the `images` field of the `prompt` command
+                // (`supervisor.rs`, the `"prompt"` arm reads only `message`,
+                // while `ipc_handlers.rs` does send `images`), so today an
+                // image attached on the native backend never reaches the
+                // model. This flag states the adapter contract; when the
+                // daemon path is plumbed it becomes true end-to-end, and pi /
+                // codex stay false because `TurnRequest.prompt` is a `String`.
+                image_attachments: true,
+                // The loop builds its own system prompt, so the digest never
+                // has to ride the user message.
+                inject_channel: true,
+                // Its "own store" *is* the journal: resuming with it is a
+                // replay, not a shortcut.
+                native_resume: false,
+                budget_enforced: true,
+            },
+            BackendKind::Pi => Self {
+                // `TurnRequest` carries a text prompt only, so images have no
+                // way in.
+                image_attachments: false,
+                // pi has no per-turn developer channel: the overlay rides the
+                // prompt (`--append-system-prompt` at spawn, prompt after that).
+                inject_channel: false,
+                native_resume: true,
+                budget_enforced: true,
+            },
+            BackendKind::Codex => Self {
+                // codex app-server (and our adapter) takes text turns only.
+                image_attachments: false,
+                inject_channel: true,
+                native_resume: true,
+                budget_enforced: true,
+            },
+        }
+    }
+
+    /// Every backend in display order, so callers do not invent their own list.
+    pub fn table() -> [(BackendKind, Self); 3] {
+        [
+            (BackendKind::Native, Self::for_kind(BackendKind::Native)),
+            (BackendKind::Pi, Self::for_kind(BackendKind::Pi)),
+            (BackendKind::Codex, Self::for_kind(BackendKind::Codex)),
+        ]
+    }
+}
+
 impl Backend for pi::PiRuntime {
     fn kind(&self) -> BackendKind {
         BackendKind::Pi
     }
     fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            attachments: true,
-            // pi has no per-turn developer channel: the overlay rides the prompt.
-            inject_channel: false,
-            native_resume: true,
-            budget_enforced: true,
-        }
+        BackendCapabilities::for_kind(BackendKind::Pi)
     }
     fn run_turn<'a>(
         &'a self,
@@ -525,12 +585,7 @@ impl Backend for codex::CodexRuntime {
         BackendKind::Codex
     }
     fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            attachments: false,
-            inject_channel: true,
-            native_resume: true,
-            budget_enforced: true,
-        }
+        BackendCapabilities::for_kind(BackendKind::Codex)
     }
     fn run_turn<'a>(
         &'a self,
@@ -1059,6 +1114,67 @@ mod tests {
         // the user's own message.
         assert!(codex::CodexRuntime::default().capabilities().inject_channel);
         assert!(!pi::PiRuntime::default().capabilities().inject_channel);
+    }
+
+    #[test]
+    fn capability_table_is_the_single_source_of_truth() {
+        // The runtimes, the daemon payload and the desktop UI must never
+        // disagree: if someone edits a runtime's capabilities without the
+        // table (or the reverse), the UI starts offering what the backend
+        // refuses. Pin them together.
+        use super::Backend as _;
+        assert_eq!(
+            pi::PiRuntime::default().capabilities(),
+            BackendCapabilities::for_kind(BackendKind::Pi)
+        );
+        assert_eq!(
+            codex::CodexRuntime::default().capabilities(),
+            BackendCapabilities::for_kind(BackendKind::Codex)
+        );
+        for (kind, caps) in BackendCapabilities::table() {
+            assert_eq!(
+                caps,
+                BackendCapabilities::for_kind(kind),
+                "{} is missing from the table",
+                kind.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn native_declares_no_separate_store_but_a_real_channel() {
+        // The built-in loop's "store" *is* the journal, so a resume replays it;
+        // claiming native_resume would make the daemon skip that replay and
+        // hand the loop an empty history.
+        let caps = BackendCapabilities::for_kind(BackendKind::Native);
+        assert!(!caps.native_resume);
+        assert!(caps.inject_channel);
+    }
+
+    #[test]
+    fn external_adapters_declare_no_image_path() {
+        // `TurnRequest.prompt` is a `String`: neither adapter can carry an
+        // image, so the UI must not offer one. Declaring pi as capable (its CLI
+        // can take images) would only describe the binary, not our adapter —
+        // the user would attach a screenshot and watch it vanish.
+        assert!(!BackendCapabilities::for_kind(BackendKind::Pi).image_attachments);
+        assert!(!BackendCapabilities::for_kind(BackendKind::Codex).image_attachments);
+        assert!(BackendCapabilities::for_kind(BackendKind::Native).image_attachments);
+    }
+
+    #[test]
+    fn capabilities_serialize_as_camel_case_for_the_ui() {
+        // The desktop reads these keys verbatim; snake_case silently yields
+        // `undefined`, which the UI would treat as "supported".
+        let value = serde_json::to_value(BackendCapabilities::for_kind(BackendKind::Codex)).unwrap();
+        assert_eq!(value["imageAttachments"], serde_json::json!(false));
+        assert_eq!(value["injectChannel"], serde_json::json!(true));
+        assert_eq!(value["nativeResume"], serde_json::json!(true));
+        assert_eq!(value["budgetEnforced"], serde_json::json!(true));
+        assert!(
+            value.get("image_attachments").is_none(),
+            "snake_case key leaked: {value}"
+        );
     }
 
     #[test]

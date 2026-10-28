@@ -95,6 +95,21 @@
 - `kind()` / `run_turn()` / `abort()`（`mod.rs:353`）。
 - 缺：`health()`、`shutdown()`、`capabilities()`。
 - 后果：降级链只能靠 `Unavailable(String)` 一个自由文本猜原因；UI 无法声明式禁用不支持的输入（如图片）。
+- **现状（2026-10-28 已闭环）**：`capabilities()` 有了生产消费方 —— 引擎侧唯一事实来源
+  `BackendCapabilities::for_kind/table()`（trait impl 全部委托它）→ daemon `agent_backend_status.capabilities`
+  （`agent_backend.rs::status_for`）→ 前端 `lib/backend-capabilities.ts` → ①设置卡的能力 chip 与「当前生效底座不支持 X」提示
+  ②composer `addFiles()` 的图片闸门。`health()` 仍缺。
+
+### D1b. `images` 在 daemon 层被静默丢弃（本轮新发现）
+- 前端 → Tauri 会把图片塞进命令：`apps/desktop/src-tauri/src/ipc_handlers.rs:1359-1363`
+  （`{"type":"prompt","message":msg,"images":images}`）。
+- daemon 侧 `crates/openpi-daemon/src/supervisor.rs` 的 `"prompt"` 分支只读 `message`/`cwd`/model，
+  **全仓 Rust 里没有任何代码消费 `images`**（`grep -rn '"images"' crates/` 只命中 `ipc.rs:138` 的一行注释）。
+- 后果：任何底座下附加的图片都到不了模型 —— 用户描述一张模型没见过的截图。
+- 已做：能力表把 `imageAttachments` 按**适配器契约**如实标注（native true，pi/codex false：`TurnRequest.prompt` 是 `String`），
+  composer 对 pi/codex 直接拒绝图片并给出原因；native 这条 flag 目前只是引擎契约，
+  等 `supervisor.rs` 把 `images` 透传进 `TurnRequest` 才真正端到端成立。
+- 未做：透传本身（需要 `TurnRequest` 从 `prompt: String` 扩成 `content: Vec<ContentPart>`，pi/codex 侧再各自降级）。
 
 ### D2. 进程常驻模型各不相同
 - codex：app-server 常驻 + 断线重连
@@ -126,12 +141,12 @@
 |---|---|---|
 | **B2** native 5 条原则硬编码（P1 首推） | **已修**：native 的 system prompt 直接引用 `OPERATING_RULES` | `agent_loop.rs:448-454`（`format!` 里 `crate::backend::OPERATING_RULES,`） |
 | **C1** `TurnReport` 只有 text + aborted（P2） | **已修**：新增 `TurnUsage`，并已在运行链路里消费 | `mod.rs:384-400`、`agent_loop.rs:568-574`（input/output/cacheRead/cacheWrite/toolCalls/durationMs/model） |
-| **D1** 缺 `capabilities()` | **已修（半）**：trait 默认方法 + `BackendCapabilities{attachments, inject_channel, native_resume, budget_enforced}` | `mod.rs:429-457` |
+| **D1** 缺 `capabilities()` | **已修（全）**：trait 默认方法 + `BackendCapabilities{image_attachments, inject_channel, native_resume, budget_enforced}`，且已有生产消费方（daemon → UI） | `mod.rs` `BackendCapabilities::for_kind/table`、`agent_backend.rs::status_for`、`lib/backend-capabilities.ts` |
 | **A3** 「三套预算、散落两处魔法数字」 | **预算已统一**：`TurnPolicy.digest_budget_chars`（默认 `DEFAULT_DIGEST_BUDGET = 8000`），两个底座共用 | `mod.rs:159/172/232`、`pi.rs:173`、`codex.rs:296` |
 
-**D1 的真正残留**（比清单原话更准）：`capabilities()` 目前**只有单测在调**
-（`mod.rs:1023-1024`），daemon / desktop 的生产路径没有任何消费方 —— 也就是说
-「UI 声明式禁用」这件事**还没发生**，只是接口就位了。
+**D1 的残留已解决**（2026-10-28）：上一轮 `capabilities()` 只有单测在调，现在接线到
+`agent_backend_status.capabilities` → 设置卡 chip + 「当前生效底座不支持 X」+ composer 图片闸门。
+过程中还发现清单没提的 **D1b**：`images` 在 daemon 层被静默丢弃（见上）。
 
 ### 证据本身是错的（别照着改）
 
@@ -208,9 +223,9 @@
 
 ## 建议排期（按风险/收益）
 
-> 复核后本表**部分失效**：B2 / C1 / A3（预算）/ D1（capabilities 接口）已在 18:03 那轮完成，
-> 见上文「复核」。按当前实况，收益最高的是 **D1 的生产消费方**（把 `capabilities()` 接进
-> daemon → desktop，让 UI 真的禁用不支持的能力）与 **B1 的顺序保证**，其次才是 C2 / D2。
+> 复核后本表**部分失效**：B2 / C1 / A3（预算）/ D1（capabilities 接口 + 生产消费方）已在
+> 18:03 与 20:xx 两轮完成，见上文「复核」。按当前实况，收益最高的是 **B1 的顺序保证**，
+> 其次 **D1b images 透传**（现在图片在哪都到不了模型）、C2 / D2。
 
 | 优先级 | 缺口 | 理由 | 改动面 |
 |---|---|---|---|
@@ -220,7 +235,8 @@
 | **P2** | C1 TurnReport 扩用量字段 | 可观测性，低风险 | `mod.rs` + 三底座 |
 | **P2** | A3 digest 预算/通道收敛 | 减少魔法数字 | `mod.rs` |
 | **P3** | C2 事件词汇表归一 | 收益大但要点 UI | 全链路，单独一轮 |
-| **P3** | D1/D2 能力声明 + 生命周期 | 架构级，需设计 | 新建 trait 方法 |
+| **P1** | D1b `images` 透传（daemon 丢弃 images） | 图片现在到不了模型，是沉默失败 | `supervisor.rs` + `TurnRequest` |
+| **P3** | D2 生命周期 | 架构级，需设计 | 新建 trait 方法 |
 | **P4** | A4/A5/E1 元数据与工具集统一 | 依赖上层设计 | 大 |
 
 ## 验证纪律（针对本类缺口）

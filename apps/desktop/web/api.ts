@@ -160,6 +160,48 @@ export interface LanStatus {
 	code: string | null;
 }
 
+/**
+ * Declarative limits of one agent backend, as reported by the daemon
+ * (`agent_backend_status.capabilities`). These come from the engine's single
+ * capability table, so the UI never promises what the backend will refuse.
+ */
+export interface AgentBackendCapabilities {
+	/**
+	 * Accepts inline image content blocks. Documents always work: they are
+	 * inlined into the prompt as text before sending.
+	 */
+	imageAttachments: boolean;
+	/** Has a per-turn non-user channel (codex `thread/inject_items`). */
+	injectChannel: boolean;
+	/** Keeps its own session store, so a resume skips the journal replay. */
+	nativeResume: boolean;
+	/** Honours tool / time budgets mid-turn. */
+	budgetEnforced: boolean;
+}
+
+export type AgentBackendId = "pi" | "codex" | "native";
+
+export interface AgentBackendStatus {
+	/** The saved choice (`pi` / `codex` / `native` / `auto`), or null when never set. */
+	configured: string | null;
+	/** `OPENPI_BACKEND`, when the environment pins the backend. */
+	envOverride: string | null;
+	/** True when the env override outranks the saved choice. */
+	envWins: boolean;
+	/** The backend that will actually run the next turn. */
+	effective: string;
+	available: { pi: boolean; codex: boolean; native: boolean };
+	/** Absent on daemons older than the capability channel — treat as "unknown". */
+	capabilities?: Partial<Record<AgentBackendId, AgentBackendCapabilities>>;
+	paths: {
+		bundledDir: string | null;
+		pi: string | null;
+		codex: string | null;
+		piHome: string;
+		codexHome: string;
+	};
+}
+
 export const desktopApi = {
 	isNative,
 	getSnapshot: (opts?: { includeStopped?: boolean }) =>

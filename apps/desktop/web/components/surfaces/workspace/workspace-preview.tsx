@@ -27,6 +27,7 @@ import {
 	import { isDiffContent } from "../../../lib/diff";
 	import { ErrorBoundary } from "../../error-boundary";
 	import { draftStore } from "../../../lib/draft-store";
+	import { backendAcceptsImages } from "../../../lib/backend-capabilities";
 	import { utf8ByteLength } from "../../../lib/document-size";
 	import { TodayBriefingHero } from "./today-briefing-hero";
 import { supabase } from "../../../lib/supabase-client";
@@ -1387,7 +1388,22 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 	async function addFiles(files: File[]): Promise<void> {
 		if (files.length === 0) return;
 		setAttachmentNotice(undefined);
-		const imageFiles = files.filter((file) => SUPPORTED_IMAGE_TYPES.has(file.type));
+		const incomingImages = files.filter((file) => SUPPORTED_IMAGE_TYPES.has(file.type));
+		if (incomingImages.length > 0) {
+			// Every paste / drop / file-picker path funnels through here, so this
+			// is the one place that has to ask whether the *effective* backend can
+			// take images. Both external adapters send a text-only turn
+			// (`TurnRequest.prompt` is a `String`), so an image attached there
+			// would be dropped without a word — the user then asks about a
+			// screenshot the model never received. Documents are not gated: they
+			// are inlined into the prompt as text, which every backend accepts.
+			const gate = await backendAcceptsImages(desktopApi.agentBackendStatus);
+			if (!gate.allowed) {
+				setAttachmentNotice(gate.reason);
+				return;
+			}
+		}
+		const imageFiles = incomingImages;
 		const documentFiles = files.filter((file) => !SUPPORTED_IMAGE_TYPES.has(file.type) && isDocumentFile(file));
 		if (imageFiles.length + documentFiles.length !== files.length) {
 			setAttachmentNotice("仅支持 PNG、JPEG、GIF、WebP、PDF、DOCX 和文本类文档");

@@ -6,6 +6,36 @@
 ---
 
 ## 已完成的工作与特性记录
+- **D1 收口：`capabilities()` 有了生产消费方（daemon → 桌面 UI）**：
+  - 背景：上一轮加了 `BackendCapabilities`，但**只有单测在调** —— `capabilities()` 在生产路径没有消费方，
+    「UI 声明式禁用」这件事没发生。
+  - 落地：
+    1. **引擎侧单一事实来源**（`backend/mod.rs`）：新增 `BackendCapabilities::for_kind(kind)` / `table()`，
+       pi / codex 的 trait impl 全部委托它（原来三处各写一份字面量，正是 UI 说谎的温床）；
+       结构体 `derive(Serialize)` + `rename_all = "camelCase"`，daemon 直接 `json!(caps)`。
+    2. **daemon 暴露**（`agent_backend.rs`）：`agent_backend_status` / `agent_backend_set` 的 payload 新增
+       `capabilities: {native, pi, codex}`；顺带把 `status()` 拆成「读盘 + 纯函数 `status_for(&Value)`」，
+       这样单测能断言 payload 形状而**不必写用户的真实 `app_settings.json`**（旧写法用 `set()` 拿 status，
+       测试会把 live backend 改掉）。
+    3. **前端决策层**（新 `lib/backend-capabilities.ts`）：`capabilitiesFor` / `effectiveBackendId` /
+       `effectiveCapabilities` / `capabilityChips` / `unsupportedLabels` / `imageAttachmentGate`，
+       以及**带缓存的** `loadBackendStatusOnce`（composer 每次粘贴都会问，不能每次都走 IPC）。
+       未知能力一律**乐观**（旧 daemon 不发这个字段 → 不阻断用户），失败也 fail-open。
+    4. **UI 接线**：设置卡每个底座显示能力 chip（不支持的显示成删除线而不是隐藏，能看出「为什么缺」），
+       生效底座有缺失时给一条「当前生效底座（codex）不支持：图片」的提示；
+       切底座后 `resetBackendCapabilityCache()`（否则 composer 还是旧答案）。
+    5. **composer 闸门**：`workspace-preview.tsx::addFiles()`（粘贴/拖拽/选文件都走它）在**含图片**时问一次
+       `backendAcceptsImages`，不支持就拒绝并说明原因；**文档不拦**（文档是内联成文本的，任何底座都吃）。
+  - **顺手纠正上一轮的一个错误声明**：`pi.attachments` 原本写 `true`。`TurnRequest.prompt` 是 `String`，
+    pi/codex 适配器根本没有图片通路 —— 声明 pi 能收图只是在描述它的 CLI、不是我们的适配器，
+    用户会贴张截图然后看它消失。字段改名为 `image_attachments`（`imageAttachments`），
+    **native true / pi false / codex false**，并有单测钉住。
+  - **本轮新发现 D1b**：`images` 在 daemon 层被静默丢弃 —— Tauri 把图片塞进命令
+    （`ipc_handlers.rs:1359-1363`），daemon 的 `prompt` 分支只读 `message`（`supervisor.rs`），
+    全仓 Rust 无任何 `images` 消费方。已写进 `docs/backend-abstraction-gaps.md`（现在图片在任何底座都到不了模型）。
+  - 验证：`yarn typecheck` 0 错；`npx vitest run lib/backend-capabilities.test.ts` 17/17；
+    `cargo test -p openpi-engine --lib backend::` 30 passed；daemon `agent_backend::` 5 passed；
+    `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` exit 0。
 - **双底座第一步：pi / codex 打进桌面包（不再依赖用户机器上的 CLI）**：
   - 背景：用户决定「codex 和 pi 直接打包进桌面环境」。此前 `codex_bridge.rs` 只 `Command::new("codex")` 走 PATH，`OPENPI_PI_CLI_PATH` 是没人用的占位符（`supervisor.rs:591` 形参写成 `_pi_cli_path` 直接忽略）。
   - 落地：

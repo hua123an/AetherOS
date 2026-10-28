@@ -9,7 +9,7 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use openpi_engine::backend::{BackendKind, BACKEND_ENV};
+use openpi_engine::backend::{BackendCapabilities, BackendKind, BACKEND_ENV};
 use openpi_engine::config::openpi_dir;
 use openpi_engine::BackendPaths;
 
@@ -26,7 +26,11 @@ fn read_settings() -> Value {
 
 /// The value the user picked, if any.
 pub fn configured() -> Option<String> {
-    read_settings()
+    configured_in(&read_settings())
+}
+
+fn configured_in(settings: &Value) -> Option<String> {
+    settings
         .get("backend")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_lowercase())
@@ -48,12 +52,29 @@ fn display(path: &Option<std::path::PathBuf>) -> Value {
 }
 
 pub fn status() -> Value {
-    let configured = configured();
+    status_for(&read_settings())
+}
+
+/// Pure half of [`status`]: the same payload, but from settings handed in.
+///
+/// Split out so tests can assert the shape without writing to the user's real
+/// `app_settings.json` — `set()` used to be the only way to obtain a status
+/// reply, and a test calling it silently rewrote the live backend choice.
+fn status_for(settings: &Value) -> Value {
+    let configured = configured_in(settings);
     let env = env_override();
     let effective = BackendKind::resolve(configured.as_deref());
     let paths = BackendPaths::resolve();
     // An env override always outranks the saved choice.
     let env_wins = env.as_deref().and_then(BackendKind::parse).is_some();
+    // What each backend can actually accept, straight from the engine's one
+    // table. The desktop disables affordances from this instead of offering a
+    // control the backend will refuse (images on pi/codex) or that would
+    // silently change behaviour.
+    let mut capabilities = serde_json::Map::new();
+    for (kind, caps) in BackendCapabilities::table() {
+        capabilities.insert(kind.as_str().to_string(), json!(caps));
+    }
     json!({
         "configured": configured,
         "envOverride": env,
@@ -64,6 +85,7 @@ pub fn status() -> Value {
             "codex": paths.codex_bin.is_some(),
             "native": true,
         },
+        "capabilities": Value::Object(capabilities),
         "paths": {
             "bundledDir": display(&paths.bundled_dir),
             "pi": display(&paths.pi_bin),
@@ -141,5 +163,44 @@ mod tests {
             );
         }
         assert!(BackendKind::parse(st["effective"].as_str().unwrap()).is_some());
+    }
+
+    #[test]
+    fn status_ships_capabilities_for_every_backend() {
+        // The desktop needs this on the *status* call: without it the UI falls
+        // back to "everything is supported" (undefined is falsy-adjacent and
+        // gets defaulted), which is how codex ended up being offered image
+        // attachments it cannot accept.
+        let st = status();
+        let caps = &st["capabilities"];
+        for key in ["pi", "codex", "native"] {
+            assert!(
+                caps[key].is_object(),
+                "missing capabilities for {key}: {st}"
+            );
+            for field in ["imageAttachments", "injectChannel", "nativeResume", "budgetEnforced"] {
+                assert!(
+                    caps[key][field].is_boolean(),
+                    "capabilities.{key}.{field} is not a boolean: {st}"
+                );
+            }
+        }
+        // Values must match the engine table, not merely exist.
+        assert_eq!(caps["codex"]["imageAttachments"], json!(false));
+        assert_eq!(caps["pi"]["imageAttachments"], json!(false));
+        assert_eq!(caps["native"]["imageAttachments"], json!(true));
+        assert_eq!(caps["pi"]["injectChannel"], json!(false));
+        assert_eq!(caps["native"]["nativeResume"], json!(false));
+    }
+
+    #[test]
+    fn set_reply_carries_the_same_capabilities() {
+        // `set` returns `status()`, and the desktop swaps the whole object in;
+        // if capabilities were only on the read path the chips would go blank
+        // right after a switch. Asserted through the pure half, so this test
+        // never rewrites the live `app_settings.json`.
+        let st = status_for(&json!({"backend": "codex"}));
+        assert_eq!(st["configured"], json!("codex"));
+        assert!(st["capabilities"]["codex"]["injectChannel"].is_boolean());
     }
 }
