@@ -12,6 +12,7 @@ members = [
     "crates/openpi-jev",
     "crates/openpi-engine",
     "crates/openpi-gateway",
+    "crates/openpi-bench",
     "crates/openpi-safety",
     "apps/desktop/src-tauri",
 ]
