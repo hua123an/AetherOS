@@ -19,7 +19,7 @@ pub mod codex;
 pub mod pi;
 pub mod routing;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -688,6 +688,144 @@ impl BackendCapabilities {
     }
 }
 
+/// What one backend does with a declared `ModelConfig` capability field.
+///
+/// `context_window` / `max_tokens` / `reasoning` are declared once in
+/// `models.json` and consumed by whichever backend serves the turn. Before this
+/// table existed each backend decided on its own — native honoured all three,
+/// pi forwarded two, codex ignored all three — so the same model truncated and
+/// budgeted differently depending on which runtime ran the turn. That is a
+/// behavioural difference no user could see, which is exactly the class of bug
+/// the backend abstraction is supposed to remove (docs/backend-abstraction-gaps.md
+/// A4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFieldSupport {
+    /// Consumed by the backend. The payload names the channel it rides, so a
+    /// reader can go and check the code that sends it.
+    Honoured(&'static str),
+    /// Genuinely unsupported here; the payload says *why*. A dropped field is
+    /// reported through [`report_dropped_model_params`] — never silently
+    /// ignored.
+    Dropped(&'static str),
+}
+
+impl ModelFieldSupport {
+    pub fn is_honoured(self) -> bool {
+        matches!(self, Self::Honoured(_))
+    }
+
+    /// The channel it rides, or the reason it cannot be honoured.
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Honoured(detail) | Self::Dropped(detail) => detail,
+        }
+    }
+}
+
+/// The model-capability plane: one row per backend, per declared field.
+///
+/// Same shape and purpose as [`BackendCapabilities`] — a single table with
+/// `for_kind`/`table()` so no caller invents its own answer — but kept separate
+/// because these fields are `ModelFieldSupport` values (with a human-readable
+/// channel/reason), not booleans the UI gates an affordance on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub context_window: ModelFieldSupport,
+    pub max_tokens: ModelFieldSupport,
+    pub reasoning: ModelFieldSupport,
+}
+
+impl ModelCapabilities {
+    /// The only model-capability table in the codebase. Each entry names the
+    /// place the field is consumed, so changing a backend without changing this
+    /// table is immediately visible.
+    pub fn for_kind(kind: BackendKind) -> Self {
+        match kind {
+            BackendKind::Native => Self {
+                // The loop has no token window to bind this to: history is
+                // windowed by user turns and bytes (`session_journal`'s tail
+                // window, `AgentLoop::compact_inflight_messages`), and the
+                // value reaches only the desktop context meter. (The gap audit
+                // claimed native used it as a compaction threshold; it does
+                // not.) Declared as dropped so the difference is visible
+                // instead of implied — reported once per process, see
+                // `report_dropped_model_params`.
+                context_window: ModelFieldSupport::Dropped(
+                    "the native loop windows history by user turns and bytes, not tokens \
+                     (session_journal tail window + compact_inflight_messages)",
+                ),
+                max_tokens: ModelFieldSupport::Honoured(
+                    "llm_client::build_request_body → chat-completions `max_tokens`",
+                ),
+                reasoning: ModelFieldSupport::Honoured(
+                    "llm_client::is_reasoning_model → the `high` sampling preset (temperature/top_p)",
+                ),
+            },
+            BackendKind::Pi => Self {
+                context_window: ModelFieldSupport::Honoured(
+                    "`set_model.contextWindow` → pi's own auto-compaction threshold",
+                ),
+                max_tokens: ModelFieldSupport::Honoured(
+                    "`set_model.maxTokens` → pi's per-request output cap",
+                ),
+                reasoning: ModelFieldSupport::Honoured(
+                    "`set_thinking_level` → `high` when declared, `off` when not",
+                ),
+            },
+            BackendKind::Codex => Self {
+                context_window: ModelFieldSupport::Honoured(
+                    "config.toml `model_context_window` → codex's auto-compaction threshold",
+                ),
+                max_tokens: ModelFieldSupport::Honoured(
+                    "config.toml `model_max_output_tokens` → Responses `max_output_tokens`",
+                ),
+                reasoning: ModelFieldSupport::Honoured(
+                    "config.toml `model_reasoning_effort`/`model_reasoning_summary` when declared",
+                ),
+            },
+        }
+    }
+
+    /// Every backend in display order, so callers do not invent their own list.
+    pub fn table() -> [(BackendKind, Self); 3] {
+        [
+            (BackendKind::Native, Self::for_kind(BackendKind::Native)),
+            (BackendKind::Pi, Self::for_kind(BackendKind::Pi)),
+            (BackendKind::Codex, Self::for_kind(BackendKind::Codex)),
+        ]
+    }
+
+    /// Fields this backend cannot honour, as `(field, reason)` pairs.
+    pub fn dropped(&self) -> Vec<(&'static str, &'static str)> {
+        let mut out = Vec::new();
+        for (field, support) in [
+            ("context_window", self.context_window),
+            ("max_tokens", self.max_tokens),
+            ("reasoning", self.reasoning),
+        ] {
+            if let ModelFieldSupport::Dropped(reason) = support {
+                out.push((field, reason));
+            }
+        }
+        out
+    }
+}
+
+/// Fields a declared model asks for that `kind` cannot honour.
+///
+/// A turn with no resolved spec (SDK/IPC callers that only pass provider and
+/// model id) declared nothing, so nothing can be dropped.
+pub fn dropped_model_fields(
+    spec: Option<&ModelConfig>,
+    kind: BackendKind,
+) -> Vec<(&'static str, &'static str)> {
+    if spec.is_none() {
+        return Vec::new();
+    }
+    ModelCapabilities::for_kind(kind).dropped()
+}
+
+
 impl Backend for pi::PiRuntime {
     fn kind(&self) -> BackendKind {
         BackendKind::Pi
@@ -813,6 +951,11 @@ impl BackendRuntime {
                     if images_dropped {
                         report_dropped_images(&req, step.kind);
                     }
+                    // The model plane is reported the same way: a field this
+                    // backend cannot honour is said out loud where the turn is
+                    // actually served, not left for the user to infer from a
+                    // different answer length than native gave.
+                    report_dropped_model_params(&req, step.kind);
                     return Ok((step.kind, run));
                 }
                 Err(err) => {
@@ -821,10 +964,15 @@ impl BackendRuntime {
                     if images_dropped {
                         report_dropped_images(&req, step.kind);
                     }
+                    report_dropped_model_params(&req, step.kind);
                     return Err(err);
                 }
             }
         }
+        // Chain exhausted: the caller replays this turn on the native loop, so
+        // *that* is the backend the model's metadata meets. Reporting here is
+        // what keeps native's one dropped field visible instead of implied.
+        report_dropped_model_params(req, BackendKind::Native);
         Ok((last_kind, BackendRun::Unavailable(last_reason)))
     }
 
@@ -883,6 +1031,89 @@ pub(crate) fn report_dropped_images(req: &TurnRequest, kind: BackendKind) {
             ),
         }),
     );
+}
+
+/// Fields already reported, so a long conversation warns once per (backend,
+/// field) instead of once per turn. A native turn drops `context_window` every
+/// single time; a per-turn warning would be noise nobody reads.
+static REPORTED_MODEL_FIELDS: Mutex<Vec<(BackendKind, &'static str)>> = Mutex::new(Vec::new());
+
+/// Returns `true` the first time `kind`/`field` is seen in `store`.
+///
+/// Split out from the static so the dedup rule itself is testable without
+/// touching process-global state.
+fn first_report(
+    store: &Mutex<Vec<(BackendKind, &'static str)>>,
+    kind: BackendKind,
+    field: &'static str,
+) -> bool {
+    let mut seen = match store.lock() {
+        Ok(guard) => guard,
+        // A panicking test thread must not turn every later report into a panic.
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if seen.contains(&(kind, field)) {
+        return false;
+    }
+    seen.push((kind, field));
+    true
+}
+
+/// The event the UI reads when a declared capability had no effect.
+fn model_params_reduced_event(
+    kind: BackendKind,
+    dropped: &[(&'static str, &'static str)],
+) -> Value {
+    let fields = dropped
+        .iter()
+        .map(|(field, reason)| json!({ "field": field, "reason": reason }))
+        .collect::<Vec<_>>();
+    let names = dropped
+        .iter()
+        .map(|(field, _)| *field)
+        .collect::<Vec<_>>()
+        .join(", ");
+    json!({
+        "type": "model_params_reduced",
+        "backend": kind.as_str(),
+        "fields": fields,
+        // The turn still runs; say what did not apply and why.
+        "message": format!(
+            "{} 底座不消费模型声明的 {}（本轮照常执行，但该字段在此底座的预算/截断行为上与 native 不同）",
+            kind.as_str(),
+            names
+        ),
+    })
+}
+
+/// Announces declared model capabilities a backend cannot honour, instead of
+/// dropping them silently.
+///
+/// Mirrors [`report_dropped_images`]: one `warn!` per (backend, field) so the
+/// log explains the cross-backend behavioural difference, plus an event so the
+/// UI can show it. Returns what it reported this call, which is how the tests
+/// prove the path is not silent.
+pub(crate) fn report_dropped_model_params(
+    req: &TurnRequest,
+    kind: BackendKind,
+) -> Vec<(&'static str, &'static str)> {
+    let fresh: Vec<(&'static str, &'static str)> = dropped_model_fields(req.spec.as_ref(), kind)
+        .into_iter()
+        .filter(|(field, _)| first_report(&REPORTED_MODEL_FIELDS, kind, field))
+        .collect();
+    for (field, reason) in &fresh {
+        warn!(
+            "{} backend drops the model's `{}`: {} (the turn still runs; the declared \
+             window/budget does not apply on this backend)",
+            kind.as_str(),
+            field,
+            reason
+        );
+    }
+    if !fresh.is_empty() {
+        emit(req, model_params_reduced_event(kind, &fresh));
+    }
+    fresh
 }
 
 /// Journals an assistant message built from pi's message shape:
@@ -1207,6 +1438,92 @@ pub(crate) fn pi_tool_result_text(event: &Value) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn model_spec(context_window: usize, max_tokens: usize, reasoning: bool) -> ModelConfig {
+        ModelConfig {
+            id: "m".into(),
+            name: None,
+            provider: "gateway".into(),
+            base_url: "https://relay.example.test/v1".into(),
+            api_key: "sk".into(),
+            context_window,
+            max_tokens,
+            reasoning,
+            sampling_params_by_thinking_level: None,
+            prompt_cache: crate::config::PromptCacheMode::Auto,
+        }
+    }
+
+    /// A4: one table answers "what does this backend do with context_window /
+    /// max_tokens / reasoning", and every entry names the channel it rides (or
+    /// why it cannot be honoured). Without it the same model silently truncated
+    /// and budgeted differently per backend.
+    #[test]
+    fn model_capability_table_names_a_channel_or_a_reason() {
+        for (kind, caps) in ModelCapabilities::table() {
+            assert_eq!(caps, ModelCapabilities::for_kind(kind), "{} missing", kind.as_str());
+            for support in [caps.context_window, caps.max_tokens, caps.reasoning] {
+                // Every cell is documented: a channel, or a reason. Never blank.
+                assert!(
+                    support.detail().len() > 10,
+                    "{} has an undocumented model-capability cell",
+                    kind.as_str()
+                );
+            }
+        }
+    }
+
+    /// The two external backends consume all three fields; the native loop is
+    /// honest about the one it cannot (`context_window` reaches only the desktop
+    /// context meter — its history window is counted in turns and bytes).
+    #[test]
+    fn native_is_the_only_backend_that_drops_a_declared_capability() {
+        let spec = model_spec(200_000, 8_192, true);
+
+        let native = dropped_model_fields(Some(&spec), BackendKind::Native);
+        assert_eq!(native.len(), 1, "{native:?}");
+        assert_eq!(native[0].0, "context_window");
+        assert!(native[0].1.contains("turns"), "{}", native[0].1);
+
+        for kind in [BackendKind::Pi, BackendKind::Codex] {
+            assert!(
+                dropped_model_fields(Some(&spec), kind).is_empty(),
+                "{} must honour every declared field",
+                kind.as_str()
+            );
+        }
+
+        // A turn that declares nothing drops nothing, whatever the backend.
+        for kind in [BackendKind::Native, BackendKind::Pi, BackendKind::Codex] {
+            assert!(dropped_model_fields(None, kind).is_empty());
+        }
+    }
+
+    /// The warning path itself: a dropped field is named on the session channel
+    /// (for the UI) and in the log, instead of vanishing. D1b's lesson — silence
+    /// is the bug.
+    #[test]
+    fn a_dropped_capability_is_announced_not_silent() {
+        let dropped = dropped_model_fields(Some(&model_spec(200_000, 8_192, true)), BackendKind::Native);
+        let event = model_params_reduced_event(BackendKind::Native, &dropped);
+        assert_eq!(event["type"], "model_params_reduced");
+        assert_eq!(event["backend"], "native");
+        assert_eq!(event["fields"][0]["field"], "context_window");
+        assert!(event["fields"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("turns"));
+        assert!(event["message"].as_str().unwrap().contains("context_window"));
+
+        // Reported through the real entry point as well: a fresh store reports
+        // it, and the same (backend, field) is never warned twice — a native turn
+        // would otherwise warn on every single turn.
+        let store: Mutex<Vec<(BackendKind, &'static str)>> = Mutex::new(Vec::new());
+        assert!(first_report(&store, BackendKind::Native, "context_window"));
+        assert!(!first_report(&store, BackendKind::Native, "context_window"));
+        // Different backend, same field name: its own report.
+        assert!(first_report(&store, BackendKind::Pi, "context_window"));
+    }
 
     #[test]
     fn parse_accepts_known_spellings() {

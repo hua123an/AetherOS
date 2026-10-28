@@ -34,10 +34,37 @@
 - native：`replay()` 全量回放
 - 影响：同一会话换底座，前情详略程度不一致；预算是魔法数字散落两处。
 
-### A4. 模型能力元数据消费不一致
-- `req.spec` 有 `context_window` / `max_tokens` / `reasoning`。
-- native：用于压缩阈值等；pi：只用 `max_tokens`（`pi.rs:377`）；codex：完全不用（`codex.rs:1128` 是测试硬编码）。
-- 影响：同一模型在不同底座下的截断/预算行为不同。
+### A4. 模型能力元数据消费不一致 —— ✅ 已修（codex/pi 全部落地，native 一条显式声明）
+- 原症状：`req.spec` 的 `context_window` / `max_tokens` / `reasoning` 三底座各用各的。
+  复核更正：native **并没有**用它做压缩阈值（`context_window` 只到桌面端上下文百分比表），
+  它的历史窗口按「用户轮数 + 字节」算；pi 早就同时发 `contextWindow` + `maxTokens`；
+  codex 是真的整轮不用。
+- 现状：**唯一事实来源** `backend/mod.rs::ModelCapabilities::for_kind/table()`
+  （`ModelFieldSupport::Honoured(通道) | Dropped(原因)`，一格一句人话，和
+  `BackendCapabilities` 同款表）：
+  | 底座 | context_window | max_tokens | reasoning |
+  |---|---|---|---|
+  | native | **Dropped**（历史按轮/字节开窗，没有 token 窗口可挂） | `build_request_body` → chat `max_tokens` | `is_reasoning_model` → `high` 采样预设 |
+  | pi | `set_model.contextWindow`（pi 自己的自动压缩阈值） | `set_model.maxTokens` | `set_thinking_level`（true→`high`，false→`off`） |
+  | codex | config.toml `model_context_window` | config.toml `model_max_output_tokens` → Responses `max_output_tokens` | config.toml `model_reasoning_effort`/`model_reasoning_summary`（仅 `reasoning: true`） |
+- 不再沉默：`report_dropped_model_params()`（`run_turn_routed` 里真正服务这一轮的位置调用）
+  → 每 (底座, 字段) 一条 `warn!` + `{"type":"model_params_reduced",...}` 事件。
+  native 的 `context_window` 走这条路径（降级链耗尽、回合落到 native 时触发），**不刷屏**。
+- 顺带修掉的两个洞：
+  - codex 的 `provider_signature()` 现在包含这三项：spec 变了才会重启 app-server 重写 config.toml，
+    否则跑着的进程一直吃旧的窗口/预算。
+  - pi 的 `model_key` 起手为空：`--model/--provider` 只选模型，不带能力元数据，所以
+    **第一轮也必须发一次 `set_model`**（原来第一轮完全依赖 `~/.pi` 的旧值）。
+- 钉住：`backend::tests::model_capability_table_names_a_channel_or_a_reason` /
+  `native_is_the_only_backend_that_drops_a_declared_capability` /
+  `a_dropped_capability_is_announced_not_silent` /
+  `backend::pi::tests::set_model_payload_carries_the_spec_budget_and_window` /
+  `thinking_level_follows_the_declared_reasoning_flag` /
+  `backend::codex::tests::generated_config_carries_the_specs_capability_metadata` /
+  `provider_signature_tracks_the_capability_metadata`。
+- 剩余（刻意留下）：`reasoning` 是布尔开关，不是等级，所以 codex 只能表达「high 或默认」，
+  pi 只能表达「high 或 off」；要分级得先给 `ModelConfig` 加 `thinkingLevel`。
+  native 的 `context_window` 要真消费，得让 `session_journal` 的开窗吃 token 预算（不在本轮范围）。
 
 ### A5. 内置工具集未统一
 - native 用 `tool_registry.stable_definitions()`；codex 用自己 config.toml 里的 MCP；pi 用内置工具。

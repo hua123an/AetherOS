@@ -31,12 +31,19 @@ use super::{
     TurnRequest, TurnUsage,
 };
 use crate::backends::BackendPaths;
+use crate::config::ModelConfig;
 use crate::session_journal::SessionJournal;
 
 /// How long pi gets to finish its own abort before the child is killed.
 const ABORT_GRACE: Duration = Duration::from_secs(15);
 /// How long a control command (`get_state`, `set_model`, …) may take.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the *optional* thinking-level command may take.
+///
+/// Deliberately shorter than [`CONTROL_TIMEOUT`]: it carries no data the turn
+/// needs, and a pi build that does not know `set_thinking_level` must not delay
+/// a real prompt by the full control budget.
+const THINKING_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_TAIL: usize = 4096;
 
 static PROMPT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -131,6 +138,9 @@ struct PiSession {
     stderr_task: JoinHandle<()>,
     /// `provider/model` pi currently has selected.
     model_key: String,
+    /// Thinking level already applied to this pi process, so it is sent once per
+    /// model selection instead of on every turn.
+    thinking_level: Option<String>,
     session_file: Option<String>,
     alive: bool,
 }
@@ -231,7 +241,13 @@ impl PiSession {
             stderr_tail: Arc::new(Mutex::new(String::new())),
             reader,
             stderr_task: tokio::spawn(async {}),
-            model_key: req.model_label(),
+            // Deliberately empty: `--model`/`--provider` only pick the model,
+            // they carry none of the spec's capability metadata. Starting
+            // unselected guarantees the first turn pushes the whole
+            // `set_model` payload (window, token budget, credentials) instead of
+            // running one turn with whatever `~/.pi` happened to hold.
+            model_key: String::new(),
+            thinking_level: None,
             session_file: None,
             alive: true,
         };
@@ -299,7 +315,13 @@ impl PiSession {
     }
 
     /// Sends one command and waits for the `response` with the same id.
-    async fn request(&mut self, mut command: Value) -> Result<Value> {
+    async fn request(&mut self, command: Value) -> Result<Value> {
+        self.request_with_timeout(command, CONTROL_TIMEOUT).await
+    }
+
+    /// Same, with an explicit deadline so an optional command cannot spend the
+    /// whole control budget.
+    async fn request_with_timeout(&mut self, mut command: Value, timeout: Duration) -> Result<Value> {
         let id = command
             .get("id")
             .and_then(Value::as_str)
@@ -312,7 +334,7 @@ impl PiSession {
             obj.insert("id".into(), json!(id));
         }
         self.send(command).await?;
-        let deadline = Instant::now() + CONTROL_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             let Some(event) = self.recv_until(deadline).await? else {
                 self.alive = false;
@@ -375,33 +397,53 @@ impl PiSession {
     }
 
     async fn set_model(&mut self, req: &TurnRequest) -> Result<()> {
-        // L1 model plane: the full ModelSpec rides along so pi never needs its
-        // own credential store. Older pi builds ignore the additive fields.
-        let mut payload = json!({
-            "type": "set_model",
-            "provider": req.provider,
-            "modelId": req.model,
-        });
-        if let Some(spec) = &req.spec {
-            payload["baseUrl"] = json!(spec.base_url);
-            payload["apiKey"] = json!(spec.api_key);
-            payload["contextWindow"] = json!(spec.context_window);
-            payload["maxTokens"] = json!(spec.max_tokens);
-        }
-        let response = self.request(payload).await?;
+        let response = self.request(set_model_payload(req)).await?;
         self.model_key = req.model_label();
+        // A different model may support different thinking levels, so the next
+        // selection has to re-apply it instead of reusing the previous value.
+        self.thinking_level = None;
         debug!("pi model selected: {}", summarize_model(&response));
         Ok(())
+    }
+
+    /// Best-effort: pi's thinking level follows the spec's `reasoning` flag.
+    ///
+    /// pi resolves nothing about reasoning from `set_model`, so the declared
+    /// capability needs its own command (`set_thinking_level`). Failures are not
+    /// worth failing the turn over — pi keeps whatever level it had — but they
+    /// must not repeat every turn, so the attempted level is remembered either
+    /// way and the warning fires once per selection.
+    async fn apply_thinking_level(&mut self, req: &TurnRequest) {
+        let Some(level) = thinking_level_for(req.spec.as_ref()) else {
+            return;
+        };
+        if self.thinking_level.as_deref() == Some(level) {
+            return;
+        }
+        self.thinking_level = Some(level.to_string());
+        match self
+            .request_with_timeout(set_thinking_level_payload(level), THINKING_TIMEOUT)
+            .await
+        {
+            Ok(_) => debug!("pi thinking level set to {level}"),
+            Err(err) => warn!(
+                "pi refused the `{level}` thinking level ({err:#}); keeping pi's own setting \
+                 — the model's declared `reasoning` flag has no effect on this build"
+            ),
+        }
     }
 
     /// Runs the prompt and pumps pi's session events into OpenPI's event bus.
     async fn run(&mut self, req: &TurnRequest) -> Result<BackendRun> {
         let mut journal = SessionJournal::open(&req.session_id);
         if self.model_key != req.model_label() && !req.model.is_empty() {
-            if let Err(err) = self.set_model(req).await {
+            match self.set_model(req).await {
+                // The declared capabilities ride the same selection: window and
+                // token budget in `set_model`, thinking level right after it.
+                Ok(()) => self.apply_thinking_level(req).await,
                 // A model mismatch is not worth failing the turn over: pi keeps
                 // whatever it had selected.
-                warn!("pi set_model failed, keeping previous model: {err:#}");
+                Err(err) => warn!("pi set_model failed, keeping previous model: {err:#}"),
             }
         }
 
@@ -709,9 +751,139 @@ fn write_bindings(bindings: &HashMap<String, String>) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
+/// The `set_model` payload for this turn's spec — pi's half of the model plane.
+///
+/// pi's canonical `set_model` takes `provider`/`modelId` only; OpenPI extends it
+/// with the resolved `ModelConfig` (L1 model plane, docs/unified-abstraction-plan.md
+/// §P1) so pi never needs its own credential store. The capability metadata is
+/// part of that extension and is what makes the *same* `models.json` entry budget
+/// and window identically here and in native (docs/backend-abstraction-gaps.md A4):
+///
+/// * `contextWindow` → pi's own auto-compaction threshold,
+/// * `maxTokens` → the output cap of every request this turn issues.
+///
+/// Older pi builds ignore the additive fields, which is why
+/// [`super::ModelCapabilities::for_kind`] names this payload as the channel.
+pub(crate) fn set_model_payload(req: &TurnRequest) -> Value {
+    let mut payload = json!({
+        "type": "set_model",
+        "provider": req.provider,
+        "modelId": req.model,
+    });
+    if let Some(spec) = &req.spec {
+        payload["baseUrl"] = json!(spec.base_url);
+        payload["apiKey"] = json!(spec.api_key);
+        // A zero window/budget is not a declaration, it is a hole in the
+        // config: sending it would let pi cap the output at nothing.
+        if spec.context_window > 0 {
+            payload["contextWindow"] = json!(spec.context_window);
+        }
+        if spec.max_tokens > 0 {
+            payload["maxTokens"] = json!(spec.max_tokens);
+        }
+    }
+    payload
+}
+
+/// The thinking level OpenPI asks pi for, given the declared model.
+///
+/// `ModelConfig.reasoning` is a switch, not a level: `true` asks for pi's
+/// `high` level (the same name native's reasoning sampling preset uses, see
+/// `llm_client::is_reasoning_model`), `false` asks for `off`. `None` — a turn
+/// with no resolved spec — leaves pi's own setting alone, which keeps callers
+/// that declare nothing on exactly the behaviour they had before.
+pub(crate) fn thinking_level_for(spec: Option<&ModelConfig>) -> Option<&'static str> {
+    spec.map(|spec| if spec.reasoning { "high" } else { "off" })
+}
+
+fn set_thinking_level_payload(level: &str) -> Value {
+    json!({ "type": "set_thinking_level", "level": level })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::TurnPolicy;
+
+    fn spec_with(context_window: usize, max_tokens: usize, reasoning: bool) -> ModelConfig {
+        ModelConfig {
+            id: "claude-sonnet-4".into(),
+            name: None,
+            provider: "gateway".into(),
+            base_url: "https://relay.example.test/v1".into(),
+            api_key: "sk-secret-do-not-leak".into(),
+            context_window,
+            max_tokens,
+            reasoning,
+            sampling_params_by_thinking_level: None,
+            prompt_cache: crate::config::PromptCacheMode::Auto,
+        }
+    }
+
+    fn request_for(spec: Option<ModelConfig>) -> TurnRequest {
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        TurnRequest {
+            session_id: "s".into(),
+            cwd: ".".into(),
+            prompt: "hi".into(),
+            images: Vec::new(),
+            provider: "gateway".into(),
+            model: "claude-sonnet-4".into(),
+            spec,
+            policy: TurnPolicy::default(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            event_tx: tx,
+        }
+    }
+
+    /// A4: the declared token budget and window have to reach pi, not just the
+    /// model id — otherwise the same `models.json` entry caps output differently
+    /// here than in native.
+    #[test]
+    fn set_model_payload_carries_the_spec_budget_and_window() {
+        let req = request_for(Some(spec_with(200_000, 16_384, true)));
+        let payload = set_model_payload(&req);
+        assert_eq!(payload["type"], "set_model");
+        assert_eq!(payload["provider"], "gateway");
+        assert_eq!(payload["modelId"], "claude-sonnet-4");
+        assert_eq!(payload["maxTokens"], 16_384);
+        assert_eq!(payload["contextWindow"], 200_000);
+        // The credential rides the same payload (L1 plane); it must never be an
+        // empty-string placeholder that would wipe pi's own auth setup.
+        assert_eq!(payload["apiKey"], "sk-secret-do-not-leak");
+    }
+
+    /// A turn with no resolved spec declares nothing: no zeroed cap, no zeroed
+    /// window, so pi keeps its own numbers (the pre-A4 behaviour).
+    #[test]
+    fn set_model_payload_without_a_spec_forwards_only_the_ids() {
+        let payload = set_model_payload(&request_for(None));
+        assert_eq!(payload["type"], "set_model");
+        assert!(payload.get("maxTokens").is_none(), "{payload}");
+        assert!(payload.get("contextWindow").is_none(), "{payload}");
+        assert!(payload.get("apiKey").is_none(), "{payload}");
+    }
+
+    /// A declared `0` is a config hole, not a declaration.
+    #[test]
+    fn set_model_payload_never_sends_a_zero_budget() {
+        let payload = set_model_payload(&request_for(Some(spec_with(0, 0, false))));
+        assert!(payload.get("maxTokens").is_none(), "{payload}");
+        assert!(payload.get("contextWindow").is_none(), "{payload}");
+    }
+
+    /// A4: the reasoning switch needs its own command — pi resolves nothing
+    /// about thinking from `set_model`.
+    #[test]
+    fn thinking_level_follows_the_declared_reasoning_flag() {
+        assert_eq!(thinking_level_for(Some(&spec_with(200_000, 8_192, true))), Some("high"));
+        assert_eq!(thinking_level_for(Some(&spec_with(200_000, 8_192, false))), Some("off"));
+        // Nothing declared → leave pi's own setting alone (no behaviour change
+        // for callers that were fine before).
+        assert_eq!(thinking_level_for(None), None);
+        assert_eq!(set_thinking_level_payload("high")["type"], "set_thinking_level");
+        assert_eq!(set_thinking_level_payload("high")["level"], "high");
+    }
 
     #[test]
     fn assistant_text_joins_text_blocks_only() {
