@@ -5,7 +5,8 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::config::EngineConfig;
+use crate::backend::{BackendKind, BackendRun, BackendRuntime, TurnRequest};
+use crate::config::{EngineConfig, ModelConfig};
 use crate::llm_client::{tool_calls_may_execute, LlmClient, StreamEventHandler};
 use crate::protocol::ChatMessage;
 use crate::session_journal::SessionJournal;
@@ -163,6 +164,10 @@ pub struct AgentLoop {
     pub tool_registry: ToolRegistry,
     pub llm_client: LlmClient,
     pub event_tx: broadcast::Sender<(String, Value)>,
+    /// Backend child processes (pi RPC / codex app-server) live here. It is
+    /// shared across the per-turn `AgentLoop` instances so a conversation keeps
+    /// one process (and therefore its context) for the whole session.
+    pub backends: Arc<BackendRuntime>,
 }
 
 impl AgentLoop {
@@ -171,11 +176,26 @@ impl AgentLoop {
         tool_registry: ToolRegistry,
         event_tx: broadcast::Sender<(String, Value)>,
     ) -> Self {
+        Self::with_runtime(
+            config,
+            tool_registry,
+            event_tx,
+            Arc::new(BackendRuntime::new()),
+        )
+    }
+
+    pub fn with_runtime(
+        config: EngineConfig,
+        tool_registry: ToolRegistry,
+        event_tx: broadcast::Sender<(String, Value)>,
+        backends: Arc<BackendRuntime>,
+    ) -> Self {
         Self {
             config: std::sync::RwLock::new(config),
             tool_registry,
             llm_client: LlmClient::new(),
             event_tx,
+            backends,
         }
     }
 
@@ -375,7 +395,10 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         let history = journal.load_history_messages();
 
         // 1-based turn index within the session, used to sample background work.
-        let turn_number = history.iter().filter(|m| m.role == "user").count() as u64 + 1;
+        // It must come from the whole journal: the windowed history holds at most
+        // five turns, so counting it pinned `turn_number` at 6 for every later
+        // turn and the "sample every 3rd turn" cadence never fired again.
+        let turn_number = journal.count_user_turns() as u64 + 1;
 
         // 2. Append current user prompt to journal
         journal.append_user_message(user_prompt)?;
@@ -419,19 +442,21 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         let persona_directive = persona.to_prompt_directive();
         let all_skills = crate::skill_synthesizer::scan_all_skills();
         let skills_directive =
-            crate::skill_synthesizer::format_skills_prompt_directive(&all_skills);
+            crate::skill_synthesizer::format_skills_prompt_directive(&all_skills, user_prompt);
         let personal_directive = crate::build_personal_context_directive(cwd, user_prompt);
 
         let system_prompt = format!(
             "You are OpenPI, an autonomous AI software engineer running on the native Rust engine (openpi-engine).\n\
              Workspace: {}\n\
-             Principles:\n\
-             1. Fast, surgical execution: use read to inspect files, edit/search_replace to perform minimal atomic updates, and bash to test or run commands.\n\
-             2. Be decisive and efficient: avoid redundant repeated searches, excessive read cycles, or unnecessary multiple rounds of verification. When the target code or root cause is clear, make the edit directly.\n\
-             3. Never run broad recursive searches across the home directory; use targeted grep or find instead.\n\
-             4. Decisive reasoning: Keep your chain of thought concise, goal-oriented, and analytical. Never repeat identical thoughts, loops of deliberation, or stall before action. Once a plan or step is decided, immediately proceed to tool calls or response.\n\
-             5. [Dream-RSI Prior ({}, Beta* = {:.2})]: Focus strictly on solving the assigned task with low churn and high precision.{}{}{}",
-            cwd, ctx_label, beta, persona_directive, skills_directive, personal_directive
+             {}\n\
+             [Dream-RSI Prior ({}, Beta* = {:.2})]: Focus strictly on solving the assigned task with low churn and high precision.{}{}{}",
+            cwd,
+            crate::backend::OPERATING_RULES,
+            ctx_label,
+            beta,
+            persona_directive,
+            skills_directive,
+            personal_directive
         );
 
         active_messages.push(ChatMessage::system(system_prompt));
@@ -447,6 +472,143 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         let _ = self
             .event_tx
             .send((session_id.to_string(), json!({ "type": "agent_start" })));
+
+        // === 外部底座：pi RPC / codex app-server ===
+        // 两个底座都自带完整执行循环（工具、历史、取消），OpenPI 负责选择底座、
+        // 归一化事件、写 journal。`native` 才走下面的原生循环。
+        let backend_kind = {
+            let configured = self.config.read().ok().and_then(|c| c.backend.clone());
+            BackendKind::resolve(configured.as_deref())
+        };
+        if backend_kind != BackendKind::Native {
+            info!(
+                "Session {}: turn goes to the {} backend",
+                session_id,
+                backend_kind.as_str()
+            );
+            let _ = self.event_tx.send((
+                session_id.to_string(),
+                json!({
+                    "type": "turn_start",
+                    "step": 1,
+                    "maxSteps": 1,
+                    "model": model_cfg.id,
+                    "provider": model_cfg.provider,
+                    "backend": backend_kind.as_str()
+                }),
+            ));
+            let _ = self.event_tx.send((
+                session_id.to_string(),
+                json!({
+                    "type": "message_start",
+                    "message": { "role": "assistant" }
+                }),
+            ));
+
+            // L3/L4 policy plane: native 和外部底座共享同一份安全预算、
+            // skills 指令与 MCP 配置（TurnGuard 的预算值即统一口径）。
+            // 外部底座的预算按问题形态给：状态类问题（"现在用哪个底座"）拿小硬顶，
+            // 免得模型把一句问话跑成 40 次代码考古；native 自己的 TurnGuard
+            // （160 次 + soft/firm/hard 三层软着陆）不受影响。
+            let (max_tool_calls, time_budget_secs) =
+                crate::turn_guard::budget_for_prompt(user_prompt);
+            let policy = crate::backend::TurnPolicy {
+                sandbox: crate::backend::SandboxLevel::DangerFullAccess,
+                max_tool_calls,
+                time_budget_secs,
+                skills_directive: if skills_directive.is_empty() {
+                    None
+                } else {
+                    Some(skills_directive.clone())
+                },
+                persona_directive: if persona_directive.is_empty() {
+                    None
+                } else {
+                    Some(persona_directive.clone())
+                },
+                personal_directive: if personal_directive.is_empty() {
+                    None
+                } else {
+                    Some(personal_directive.clone())
+                },
+                digest_budget_chars: crate::backend::DEFAULT_DIGEST_BUDGET,
+                mcp_servers: crate::backend::load_mcp_servers(&crate::config::openpi_dir()),
+            };
+            let request = TurnRequest {
+                session_id: session_id.to_string(),
+                cwd: cwd.to_string(),
+                prompt: user_prompt.to_string(),
+                provider: model_cfg.provider.clone(),
+                model: model_cfg.id.clone(),
+                spec: Some(model_cfg.clone()),
+                policy,
+                cancel: cancel_token.clone(),
+                event_tx: self.event_tx.clone(),
+            };
+
+            // L4 policy plane: the routing chain (routing.json rules →
+            // configured backend → degradation across external backends)
+            // decides who runs this turn; native remains the final fallback.
+            match self
+                .backends
+                .run_turn_routed(&request, Some(backend_kind.as_str()))
+                .await
+            {
+                Ok((used_kind, BackendRun::Completed(report))) => {
+                    if report.aborted {
+                        info!("Session {}: {} backend turn aborted", session_id, used_kind.as_str());
+                    }
+                    // Uniform accounting: the usage panel reads one shape no
+                    // matter which backend served the turn.
+                    let _ = self.event_tx.send((
+                        session_id.to_string(),
+                        serde_json::json!({
+                            "type": "turn_usage",
+                            "backend": used_kind.as_str(),
+                            "inputTokens": report.usage.input_tokens,
+                            "outputTokens": report.usage.output_tokens,
+                            "cacheReadTokens": report.usage.cache_read_tokens,
+                            "cacheWriteTokens": report.usage.cache_write_tokens,
+                            "toolCalls": report.usage.tool_calls,
+                            "durationMs": report.usage.duration_ms,
+                            "model": report.usage.model,
+                        }),
+                    ));
+                    self.spawn_background_learning(
+                        session_id,
+                        user_prompt,
+                        cwd,
+                        &model_cfg,
+                        report.text,
+                        turn_number,
+                    );
+                    return Ok(());
+                }
+                Ok((_, BackendRun::Unavailable(reason))) => {
+                    // Nothing ran, so replaying the prompt on the native loop is
+                    // safe — and better than failing the turn outright.
+                    warn!(
+                        "external backends unavailable ({}); falling back to the native loop",
+                        reason
+                    );
+                    let _ = self.event_tx.send((
+                        session_id.to_string(),
+                        json!({
+                            "type": "backend_fallback",
+                            "backend": backend_kind.as_str(),
+                            "reason": reason
+                        }),
+                    ));
+                }
+                Err(err) => {
+                    warn!(
+                        "{} backend failed mid-turn: {err:#}",
+                        backend_kind.as_str()
+                    );
+                    return Err(err);
+                }
+            }
+        }
 
         let bridge = Arc::new(DesktopStreamBridge {
             session_id: session_id.to_string(),
@@ -512,6 +674,30 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                     turn_guard.tool_calls(),
                     turn_guard.budget()
                 );
+                tool_budget_exhausted = true;
+                break;
+            }
+            // 墙钟闸：工具调用次数不多但每次很慢（`sleep` 轮询、长命令）时，
+            // 只靠工具预算挡不住。超时同样转入最终总结，而不是无声中断。
+            if turn_guard.time_exhausted() {
+                let minutes = turn_guard.elapsed_secs() / 60;
+                warn!(
+                    "Session {}: turn time budget exhausted ({}s, budget {}s, {} tool calls), requesting final synthesis",
+                    session_id,
+                    turn_guard.elapsed_secs(),
+                    turn_guard.time_budget_secs(),
+                    turn_guard.tool_calls()
+                );
+                let _ = self.event_tx.send((
+                    session_id.to_string(),
+                    json!({
+                        "type": "turn_guard",
+                        "level": "firm",
+                        "toolCalls": turn_guard.tool_calls(),
+                        "budget": turn_guard.budget(),
+                        "message": format!("本轮已运行 {} 分钟，正在收尾", minutes),
+                    }),
+                ));
                 tool_budget_exhausted = true;
                 break;
             }
@@ -1270,7 +1456,32 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
             .event_tx
             .send((session_id.to_string(), json!({ "type": "agent_settled" })));
 
-        // 6. Trigger offline Jev dreaming in background
+        self.spawn_background_learning(
+            session_id,
+            user_prompt,
+            cwd,
+            &model_cfg,
+            last_assistant_text,
+            turn_number,
+        );
+
+        Ok(())
+    }
+
+    /// Offline work that follows every finished turn, whatever ran it: Jev
+    /// dreaming, autonomous memory extraction and title summarisation. Both
+    /// external backends reuse it so the learning loop does not depend on which
+    /// runtime executed the tools.
+    fn spawn_background_learning(
+        &self,
+        session_id: &str,
+        user_prompt: &str,
+        cwd: &str,
+        model_cfg: &ModelConfig,
+        answer: String,
+        turn_number: u64,
+    ) {
+        // Offline Jev dreaming.
         let jev_bg = self.tool_registry.jev.clone();
         let s_dir = crate::config::sessions_dir();
         tokio::spawn(async move {
@@ -1278,9 +1489,8 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
             let _ = jev_bg.trigger_offline_dreaming(&s_dir).await;
         });
 
-        // 7. Trigger Autonomous Memory Stage 1 thread extraction. Sampled rather
-        // than per-turn, and skipped for casual chatter: it re-summarizes the whole
-        // session with an LLM call, so firing it every turn was pure overhead.
+        // Stage-1 memory extraction is sampled (and skipped for casual chatter):
+        // it re-summarises the whole session with an LLM call.
         if !self.tool_registry.read_only
             && (turn_number == 1 || turn_number.is_multiple_of(BACKGROUND_TURN_INTERVAL))
             && !crate::memory_worker::is_casual_noise(user_prompt)
@@ -1288,7 +1498,7 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
             let sid = session_id.to_string();
             let cwd_str = cwd.to_string();
             let prompt_str = user_prompt.to_string();
-            let answer_for_mem = last_assistant_text.clone();
+            let answer_for_mem = answer.clone();
             let llm_client_mem = self.llm_client.clone();
             let model_cfg_mem = model_cfg.clone();
             tokio::spawn(async move {
@@ -1303,14 +1513,12 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
             });
         }
 
-        // 8. Trigger Autonomous Title Summarization and broadcast if refined.
-        // The first couple of turns get a chance to name the session; after that
-        // it is sampled instead of re-summarized on every turn.
+        // Title summarisation: the first couple of turns get a chance to name the
+        // session; after that it is sampled instead of run every turn.
         if turn_number <= 2 || turn_number.is_multiple_of(BACKGROUND_TURN_INTERVAL) {
             let event_tx_title = self.event_tx.clone();
             let sid_title = session_id.to_string();
             let prompt_title = user_prompt.to_string();
-            let answer_title = last_assistant_text;
             let llm_client = self.llm_client.clone();
             let model_for_title = model_cfg.clone();
             tokio::spawn(async move {
@@ -1318,7 +1526,7 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                     &llm_client,
                     &model_for_title,
                     &prompt_title,
-                    &answer_title,
+                    &answer,
                 )
                 .await
                 {
@@ -1335,8 +1543,6 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                 }
             });
         }
-
-        Ok(())
     }
 }
 

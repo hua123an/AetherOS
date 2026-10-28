@@ -797,7 +797,9 @@ impl ToolRegistry {
                 )
                 .into_iter()
                 .filter(|f| {
-                    f.severity >= openpi_security::Severity::High || f.rule_id == "TOOL-ALIGN-01"
+                    // 入库闸门：确定命中的 High+ 一律拦截；工具对齐启发式同样拦截（宁可误拒）。
+                    matches!(f.severity, Some(s) if s >= openpi_security::Severity::High)
+                        || f.rule_id == "TOOL-ALIGN-01"
                 })
                 .collect();
                 if !findings.is_empty() {
@@ -806,7 +808,7 @@ impl ToolRegistry {
                         .map(|f| {
                             format!(
                                 "[{}] {} L{}: {}",
-                                f.severity.label(),
+                                f.severity_label(),
                                 f.rule_id,
                                 f.line,
                                 f.snippet
@@ -886,7 +888,10 @@ impl ToolRegistry {
                     openpi_security::scan_dir(&dir)
                 };
 
-                report.findings.retain(|f| f.severity >= min);
+                // needs_validation（severity = null）不受 --min 过滤：它们永远需要人看。
+                report
+                    .findings
+                    .retain(|f| f.severity.is_none_or(|s| s >= min));
                 let mut out = format!(
                     "🛡️ skill_scan: {} file(s), {} rule(s)\n",
                     report.files_scanned,
@@ -898,8 +903,8 @@ impl ToolRegistry {
                     for f in &report.findings {
                         out.push_str(&format!(
                             "\n{} [{}] {} · {} ({}:L{})\n   {} — {}",
-                            f.severity.emoji(),
-                            f.severity.label(),
+                            f.severity.map(|s| s.emoji()).unwrap_or("❓"),
+                            f.severity_label(),
                             f.rule_id,
                             f.category,
                             f.file,
@@ -909,12 +914,13 @@ impl ToolRegistry {
                         ));
                     }
                     out.push_str(&format!(
-                        "\n\nSummary: 🟥{} 🟧{} 🟨{} ⬜{}  total {}  | blocking: {}",
+                        "\n\nSummary: 🟥{} 🟧{} 🟨{} ⬜{}  total {}  | needs-validation: {}  | blocking: {}",
                         report.count(openpi_security::Severity::Critical),
                         report.count(openpi_security::Severity::High),
                         report.count(openpi_security::Severity::Medium),
                         report.count(openpi_security::Severity::Low),
                         report.findings.len(),
+                        report.needs_validation_count(),
                         report.has_blocking(),
                     ));
                 }

@@ -1,4 +1,7 @@
 pub mod agent_loop;
+pub mod backend;
+pub mod backends;
+pub mod codex_bridge;
 pub mod config;
 pub mod llm_client;
 pub mod memory_worker;
@@ -11,11 +14,14 @@ pub mod tool_registry;
 pub mod turn_guard;
 
 pub use agent_loop::AgentLoop;
+pub use backend::{BackendKind, BackendRun, BackendRuntime, TurnReport, TurnRequest};
+pub use backends::BackendPaths;
 pub use config::{EngineConfig, ModelConfig, PersonaConfig, ReviewerConfig};
 pub use llm_client::LlmClient;
 pub use session_manager::EngineSessionManager;
 pub use skill_synthesizer::{
-    format_skills_prompt_directive, save_synthesized_skill, scan_all_skills, SynthesizedSkill,
+    format_skills_prompt_directive, save_synthesized_skill, scan_all_skills,
+    select_skills_for_prompt, SKILL_INJECTION_CAP, SynthesizedSkill,
 };
 pub use tool_registry::ToolRegistry;
 

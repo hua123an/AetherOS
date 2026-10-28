@@ -1,0 +1,1210 @@
+//! Pluggable turn executors: OpenPI can run a conversation on two external
+//! agent runtimes, or on the built-in Rust loop.
+//!
+//! * [`BackendKind::Pi`] — the bundled `pi` binary in RPC mode. Long-lived
+//!   child process per conversation, JSONL commands/events on stdin/stdout.
+//!   Its event vocabulary (`message_update`/`assistantMessageEvent`,
+//!   `tool_execution_*`) is already what the desktop UI consumes, so its
+//!   events are forwarded almost verbatim.
+//! * [`BackendKind::Codex`] — the bundled `codex app-server`, a JSON-RPC 2.0
+//!   server over a unix socket. Threads live in `CODEX_HOME`, so history,
+//!   cancellation (`turn/interrupt`) and tool execution are owned by codex.
+//! * [`BackendKind::Native`] — `openpi-engine`'s own agent loop.
+//!
+//! Both external backends keep their *own* session store (pi session file,
+//! codex thread) for model context, and also write the shared journal so the
+//! desktop history, usage panel and memory worker see one conversation.
+
+pub mod codex;
+pub mod pi;
+pub mod routing;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use serde_json::Value;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::backends::BackendPaths;
+use crate::config::ModelConfig;
+use crate::session_journal::SessionJournal;
+
+/// Overrides the configured backend (`pi` / `codex` / `native`).
+pub const BACKEND_ENV: &str = "OPENPI_BACKEND";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Native,
+    Pi,
+    Codex,
+}
+
+impl BackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendKind::Native => "native",
+            BackendKind::Pi => "pi",
+            BackendKind::Codex => "codex",
+        }
+    }
+
+    /// Lenient parse so settings files can spell it `pi`, `Pi`, `pi-rpc`…
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pi" | "pi-rpc" | "pi_rpc" => Some(BackendKind::Pi),
+            "codex" | "codex-app-server" | "codex_app_server" => Some(BackendKind::Codex),
+            "native" | "builtin" | "legacy" | "openpi" => Some(BackendKind::Native),
+            _ => None,
+        }
+    }
+
+    /// `OPENPI_BACKEND` wins, then `settings.json`/`app_settings.json`'s
+    /// `backend`, and `native` otherwise. `OPENPI_USE_LEGACY_LOOP` (the old
+    /// escape hatch) also forces the built-in loop.
+    ///
+    /// The default stays `native` on purpose: silently moving existing
+    /// conversations onto a different runtime is not something an upgrade should
+    /// do. Users opt into `pi`/`codex`, or into `auto` for "first installed".
+    pub fn resolve(configured: Option<&str>) -> Self {
+        if std::env::var("OPENPI_USE_LEGACY_LOOP").is_ok() {
+            return BackendKind::Native;
+        }
+        if let Ok(raw) = std::env::var(BACKEND_ENV) {
+            if let Some(kind) = BackendKind::parse(&raw) {
+                return kind;
+            }
+            if !raw.trim().is_empty() {
+                tracing::warn!("unknown {}={}, ignoring the override", BACKEND_ENV, raw);
+            }
+        }
+        match configured.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(value) if value.eq_ignore_ascii_case("auto") => BackendKind::auto(),
+            Some(value) => BackendKind::parse(value).unwrap_or(BackendKind::Native),
+            None => BackendKind::Native,
+        }
+    }
+
+    /// Prefer the backend that is actually installed (used by the `auto` choice).
+    pub fn auto() -> Self {
+        let paths = BackendPaths::resolve();
+        if paths.pi_bin.is_some() {
+            BackendKind::Pi
+        } else if paths.codex_bin.is_some() {
+            BackendKind::Codex
+        } else {
+            BackendKind::Native
+        }
+    }
+}
+
+/// Sandbox level a backend should run its tools under. Maps 1:1 to codex's
+/// sandbox modes; pi/native enforce it via their own tool gating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxLevel {
+    ReadOnly,
+    /// Tools may write inside the workspace only. Sensible default for
+    /// day-to-day turns; full access must be opted into.
+    #[default]
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+impl SandboxLevel {
+    pub fn as_codex_str(self) -> &'static str {
+        match self {
+            SandboxLevel::ReadOnly => "read-only",
+            SandboxLevel::WorkspaceWrite => "workspace-write",
+            SandboxLevel::DangerFullAccess => "danger-full-access",
+        }
+    }
+}
+
+/// One stdio MCP server, spec'd once in OpenPI and materialised into every
+/// backend that supports MCP (codex `config.toml` today).
+#[derive(Debug, Clone)]
+pub struct McpServerSpec {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+}
+
+/// Cross-backend safety and capability policy for one turn (L3/L4 planes).
+/// Defaults preserve legacy behaviour (unlimited, full access) until routing
+/// (P3) starts tightening them.
+#[derive(Debug, Clone)]
+pub struct TurnPolicy {
+    pub sandbox: SandboxLevel,
+    /// 0 = unlimited.
+    pub max_tool_calls: usize,
+    /// 0 = unlimited.
+    pub time_budget_secs: u64,
+    /// Composed skills directive (same content native injects into its system
+    /// prompt), prepended to the prompt external backends receive.
+    pub skills_directive: Option<String>,
+    /// Composed persona contract (same content native injects into its system
+    /// prompt). Placed right after the runtime facts so the contract outranks
+    /// the skill list, which is large and mostly irrelevant per turn.
+    pub persona_directive: Option<String>,
+    /// Retrieved memory / project context for this turn (native's
+    /// `build_personal_context_directive`). Without it an external backend runs
+    /// the same conversation with none of the user's accumulated context.
+    pub personal_directive: Option<String>,
+    /// Character budget for the handoff digest. One knob for every backend, so
+    /// switching backends does not silently change how much context survives.
+    pub digest_budget_chars: usize,
+    pub mcp_servers: Vec<McpServerSpec>,
+}
+
+impl Default for TurnPolicy {
+    fn default() -> Self {
+        Self {
+            sandbox: SandboxLevel::DangerFullAccess,
+            max_tool_calls: 0,
+            time_budget_secs: 0,
+            skills_directive: None,
+            persona_directive: None,
+            personal_directive: None,
+            digest_budget_chars: DEFAULT_DIGEST_BUDGET,
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
+/// Loads MCP server specs from `$OPENPI_DIR/mcp.json` (Claude-style
+/// `{"mcpServers": {name: {command, args, env}}}`). Missing file → empty list.
+pub fn load_mcp_servers(openpi_dir: &Path) -> Vec<McpServerSpec> {
+    let Ok(raw) = std::fs::read_to_string(openpi_dir.join("mcp.json")) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        warn!("mcp.json is not valid JSON; ignoring MCP servers");
+        return Vec::new();
+    };
+    let Some(servers) = value.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter_map(|(name, cfg)| {
+            let command = cfg.get("command").and_then(Value::as_str)?.to_string();
+            let args = cfg
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env = cfg
+                .get("env")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| {
+                            v.as_str().map(|s| (k.clone(), s.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(McpServerSpec {
+                name: name.clone(),
+                command,
+                args,
+                env,
+            })
+        })
+        .collect()
+}
+
+/// The operating rules every backend shares (native inlines the same points in
+/// its system prompt). Without them an external backend treats a status
+/// question — "which backend am I on?" — as a code-archaeology task and burns
+/// dozens of tool calls re-deriving facts the runtime already handed it.
+/// Default character budget for a cross-backend handoff digest. Sized so the
+/// previous few user instructions survive but a huge tool transcript does not.
+pub const DEFAULT_DIGEST_BUDGET: usize = 8000;
+
+pub const OPERATING_RULES: &str = "\
+OpenPI operating rules — they override your default exploration habits:
+
+1. Answer the question that was asked, first. A question about current state
+   (which backend/model/config is active, what a setting is, whether something
+   is installed, how much budget is left) is answered from the runtime facts
+   given to you, or with ONE targeted command. Never read source code to
+   answer it.
+2. Explore only to change something or to diagnose a concrete failure.
+   \"Verifying by reading the code\" is not a default step.
+3. Every tool call must buy information you do not already have. Batch related
+   questions into a single command (e.g. `grep -n foo file && sed -n '1,40p'
+   file`), never one call per question.
+4. Stop as soon as the answer is known. Do not re-verify with a second tool,
+   do not re-read the same file, do not narrate the exploration.
+5. Budget discipline: a status/lookup question should cost at most 3 tool
+   calls, a normal change at most 20. Going far past that means you are
+   circling — stop and answer with what you have.
+6. Prefer one precise command over broad recursive scans. Never scan the home
+   directory or a whole repository when a path is known.";
+
+/// Facts about *this* turn that the model would otherwise go dig for. Cheap to
+/// emit, and it removes the main reason an external backend over-explores.
+pub fn runtime_facts(req: &TurnRequest, kind: BackendKind) -> String {
+    let spec = req
+        .spec
+        .as_ref()
+        .map(|s| format!("{} (provider: {})", s.id, s.provider))
+        .unwrap_or_else(|| req.model.clone());
+    let budget = if req.policy.max_tool_calls == 0 {
+        "unlimited".to_string()
+    } else {
+        req.policy.max_tool_calls.to_string()
+    };
+    let time = if req.policy.time_budget_secs == 0 {
+        "unlimited".to_string()
+    } else {
+        format!("{}s", req.policy.time_budget_secs)
+    };
+    format!(
+        "Runtime facts for this turn (authoritative — do not re-derive them):\n\
+         - backend: {} (the runtime executing this turn)\n\
+         - model: {spec}\n\
+         - sandbox: {}\n\
+         - tool budget: {budget} calls / {time}\n\
+         - workspace: {}\n\
+         - skills available: {}",
+        kind.as_str(),
+        req.policy.sandbox.as_codex_str(),
+        req.cwd,
+        req.policy
+            .skills_directive
+            .as_ref()
+            .map(|d| if d.is_empty() { "0" } else { "see skill list below" })
+            .unwrap_or("0"),
+    )
+}
+
+/// Everything machine-generated for this turn *except* the user's own words:
+/// runtime facts, the persona directive and the skills directive. Backends with
+/// a non-user channel (codex `thread/inject_items`, `developerInstructions`)
+/// send this out separately, so the transcript shows only what the user typed.
+pub fn runtime_overlay(req: &TurnRequest, kind: BackendKind) -> String {
+    let mut out = runtime_facts(req, kind);
+    if let Some(directive) = req.policy.persona_directive.as_deref() {
+        if !directive.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(directive);
+        }
+    }
+    if let Some(directive) = req.policy.personal_directive.as_deref() {
+        if !directive.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(directive);
+        }
+    }
+    if let Some(directive) = req.policy.skills_directive.as_deref() {
+        if !directive.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(directive);
+        }
+    }
+    out
+}
+
+/// Composes the prompt for the one backend left with **no** per-turn non-user
+/// channel — pi (codex sends the overlay through `thread/inject_items` and the
+/// digest through `developer_instructions`, so nothing machine-made touches its
+/// user turn): runtime facts, the shared operating rules, the skills directive
+/// and the user prompt.
+pub fn prompt_for_backend(req: &TurnRequest, kind: BackendKind) -> String {
+    let mut out = runtime_facts(req, kind);
+    if let Some(directive) = req.policy.persona_directive.as_deref() {
+        if !directive.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(directive);
+        }
+    }
+    if let Some(directive) = req.policy.personal_directive.as_deref() {
+        if !directive.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(directive);
+        }
+    }
+    if kind != BackendKind::Codex {
+        // Only pi still reaches `prompt_for_backend` (codex moved to
+        // `thread/inject_items` + `developerInstructions`). The guard stays as a
+        // contract for any future codex caller: its rules ride the thread-level
+        // developer instructions, so pushing them here would duplicate them.
+        out.push_str("\n\n");
+        out.push_str(OPERATING_RULES);
+    }
+    if let Some(directive) = req.policy.skills_directive.as_deref() {
+        if !directive.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(directive);
+        }
+    }
+    out.push_str("\n\n---\n\n");
+    out.push_str(&req.prompt);
+    out
+}
+
+/// Everything one turn needs, independent of which backend runs it.
+#[derive(Clone)]
+pub struct TurnRequest {
+    pub session_id: String,
+    pub cwd: String,
+    pub prompt: String,
+    pub provider: String,
+    pub model: String,
+    /// The resolved model configuration — the single credential/provider
+    /// source (L1 model plane). External backends compile this into their
+    /// native format (pi `set_model` payload, codex `config.toml`) instead of
+    /// reading `~/.pi` / `~/.codex` credentials.
+    pub spec: Option<ModelConfig>,
+    /// Cross-backend safety/capability policy (sandbox, budgets, skills, MCP).
+    pub policy: TurnPolicy,
+    pub cancel: CancellationToken,
+    pub event_tx: broadcast::Sender<(String, Value)>,
+}
+
+impl TurnRequest {
+    /// `provider/model` when the provider is known, `model` otherwise.
+    pub fn model_label(&self) -> String {
+        if self.provider.is_empty() {
+            self.model.clone()
+        } else {
+            format!("{}/{}", self.provider, self.model)
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct TurnReport {
+    pub text: String,
+    pub aborted: bool,
+    pub usage: TurnUsage,
+}
+
+/// Uniform per-turn accounting. External backends each report usage in their
+/// own shape (`message_end.usage`, `turn/completed.turn.usage`); normalising
+/// here is what makes the usage panel comparable across backends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnUsage {
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub cache_read_tokens: usize,
+    pub cache_write_tokens: usize,
+    /// Tool invocations the backend actually executed this turn.
+    pub tool_calls: usize,
+    pub duration_ms: u64,
+    /// Model that actually served the turn, when the backend reports one.
+    pub model: Option<String>,
+}
+
+impl TurnUsage {
+    /// Accumulates another backend-shaped usage payload onto this record.
+    pub fn absorb(&mut self, message: &Value) {
+        let (input, output, cache_read, cache_write) = usage_counts(message);
+        self.input_tokens = self.input_tokens.max(input);
+        self.output_tokens = self.output_tokens.max(output);
+        self.cache_read_tokens = self.cache_read_tokens.max(cache_read);
+        self.cache_write_tokens = self.cache_write_tokens.max(cache_write);
+    }
+
+    /// Absorbs codex's out-of-band accounting (`thread/tokenUsage/updated`).
+    ///
+    /// `turn/completed`'s turn object carries **no** usage at all in the app
+    /// server protocol, and the numbers live in their own camelCase
+    /// notification (`tokenUsage.last.{inputTokens,cachedInputTokens,…}`), so
+    /// absorbing only the turn object billed every codex turn as zero tokens —
+    /// silently, since zeroes look like "backend didn't report".
+    ///
+    /// `last` is the turn that just finished; `total` is the whole thread, so
+    /// it is only a fallback (it would double-count across turns).
+    pub fn absorb_codex_token_usage(&mut self, params: &Value) {
+        let root = params.get("tokenUsage").unwrap_or(&Value::Null);
+        let window = root
+            .get("last")
+            .or_else(|| root.get("total"))
+            .unwrap_or(&Value::Null);
+        let read = |keys: [&str; 2]| -> usize {
+            keys.iter()
+                .find_map(|k| window.get(*k).and_then(Value::as_u64))
+                .unwrap_or(0) as usize
+        };
+        // codex `inputTokens` is the full prompt (cached portion included), the
+        // same convention the journal expects.
+        self.input_tokens = self.input_tokens.max(read(["inputTokens", "input_tokens"]));
+        self.output_tokens = self.output_tokens.max(read(["outputTokens", "output_tokens"]));
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .max(read(["cachedInputTokens", "cached_input_tokens"]));
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .max(read(["cacheWriteInputTokens", "cache_write_input_tokens"]));
+    }
+}
+
+pub enum BackendRun {
+    Completed(TurnReport),
+    /// The backend could not start at all (missing binary, immediate exit).
+    /// Nothing was executed, so the caller may safely fall back to the native
+    /// loop.
+    Unavailable(String),
+}
+
+/// The plug interface for external agent runtimes (L3 execution plane).
+/// Implementing this + registering in [`BackendRuntime`] is all a new backend
+/// needs — routing, policy enforcement, degradation and the desktop UI come
+/// for free.
+pub trait Backend: Send + Sync {
+    fn kind(&self) -> BackendKind;
+    /// What this backend can actually accept. Callers use it to disable UI
+    /// affordances instead of discovering the limit by failing a turn.
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::default()
+    }
+    fn run_turn<'a>(
+        &'a self,
+        req: &'a TurnRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BackendRun>> + Send + 'a>>;
+    fn abort<'a>(&'a self, session_id: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+}
+
+/// Declarative limits of one backend. Deliberately conservative: a capability
+/// that is merely *sometimes* available must be reported as unavailable, so the
+/// caller never promises what the backend may refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BackendCapabilities {
+    /// Accepts image/file attachments in the prompt.
+    pub attachments: bool,
+    /// Has a per-turn non-user channel (codex `thread/inject_items`), so the
+    /// handoff digest does not have to touch the user's message.
+    pub inject_channel: bool,
+    /// Keeps its own session store, i.e. a resume can skip the journal replay.
+    pub native_resume: bool,
+    /// Honours `TurnPolicy` tool/time budgets mid-turn.
+    pub budget_enforced: bool,
+}
+
+impl Backend for pi::PiRuntime {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Pi
+    }
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            attachments: true,
+            // pi has no per-turn developer channel: the overlay rides the prompt.
+            inject_channel: false,
+            native_resume: true,
+            budget_enforced: true,
+        }
+    }
+    fn run_turn<'a>(
+        &'a self,
+        req: &'a TurnRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BackendRun>> + Send + 'a>> {
+        Box::pin(pi::PiRuntime::run_turn(self, req))
+    }
+    fn abort<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(pi::PiRuntime::abort(self, session_id))
+    }
+}
+
+impl Backend for codex::CodexRuntime {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Codex
+    }
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            attachments: false,
+            inject_channel: true,
+            native_resume: true,
+            budget_enforced: true,
+        }
+    }
+    fn run_turn<'a>(
+        &'a self,
+        req: &'a TurnRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BackendRun>> + Send + 'a>> {
+        Box::pin(codex::CodexRuntime::run_turn(self, req))
+    }
+    fn abort<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(codex::CodexRuntime::abort(self, session_id))
+    }
+}
+
+pub struct BackendRuntime {
+    pi: pi::PiRuntime,
+    codex: codex::CodexRuntime,
+}
+
+impl Default for BackendRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackendRuntime {
+    pub fn new() -> Self {
+        Self {
+            pi: pi::PiRuntime::new(),
+            codex: codex::CodexRuntime::new(),
+        }
+    }
+
+    /// Dispatches through the [`Backend`] trait so future runtimes plug in
+    /// without touching this match.
+    fn backend(&self, kind: BackendKind) -> Option<&dyn Backend> {
+        match kind {
+            BackendKind::Pi => Some(&self.pi),
+            BackendKind::Codex => Some(&self.codex),
+            BackendKind::Native => None,
+        }
+    }
+
+    /// Runs one turn. `Err` means the turn started and then failed — the caller
+    /// must not replay the prompt, or the work would happen twice.
+    pub async fn run_turn(&self, kind: BackendKind, req: &TurnRequest) -> Result<BackendRun> {
+        match kind {
+            BackendKind::Pi => self.pi.run_turn(req).await,
+            BackendKind::Codex => self.codex.run_turn(req).await,
+            BackendKind::Native => Ok(BackendRun::Unavailable(
+                "native loop is not an external backend".to_string(),
+            )),
+        }
+    }
+
+    /// L4 policy plane: plans the degradation chain from `routing.json`,
+    /// tries each backend in order (applying the rule's policy overrides),
+    /// and returns the first [`BackendRun::Completed`]. An exhausted chain
+    /// yields the last `Unavailable` so the caller can fall back to native.
+    pub async fn run_turn_routed(
+        &self,
+        req: &TurnRequest,
+        configured: Option<&str>,
+    ) -> Result<(BackendKind, BackendRun)> {
+        let config = routing::RouteConfig::load(&crate::config::openpi_dir());
+        let steps = routing::plan(req, configured, &config);
+        let mut last_kind = steps
+            .first()
+            .map(|s| s.kind)
+            .unwrap_or(BackendKind::Native);
+        let mut last_reason = "no external backend configured".to_string();
+        for step in &steps {
+            let mut req = req.clone();
+            step.apply(&mut req.policy);
+            last_kind = step.kind;
+            let Some(backend) = self.backend(step.kind) else {
+                continue;
+            };
+            match backend.run_turn(&req).await {
+                Ok(BackendRun::Unavailable(reason)) => {
+                    warn!(
+                        "{} backend unavailable ({}); degrading down the chain",
+                        step.kind.as_str(),
+                        reason
+                    );
+                    last_reason = reason;
+                    continue;
+                }
+                Ok(run) => return Ok((step.kind, run)),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok((last_kind, BackendRun::Unavailable(last_reason)))
+    }
+
+    /// Best-effort interrupt for the conversation (pi `abort`, codex
+    /// `turn/interrupt`). Called in addition to cancelling the token.
+    pub async fn abort(&self, session_id: &str) {
+        self.pi.abort(session_id).await;
+        self.codex.abort(session_id).await;
+    }
+
+    pub async fn shutdown(&self) {
+        self.pi.shutdown().await;
+        self.codex.shutdown().await;
+    }
+}
+
+pub type SharedRuntime = Arc<BackendRuntime>;
+
+// ---------------------------------------------------------------------------
+// Helpers shared by the adapters
+// ---------------------------------------------------------------------------
+
+pub(crate) fn emit(req: &TurnRequest, event: Value) {
+    let _ = req.event_tx.send((req.session_id.clone(), event));
+}
+
+/// Journals an assistant message built from pi's message shape:
+/// `{content:[{type:"text"|"thinking"|"toolCall"}], usage:{...}, stopReason}`
+pub(crate) fn journal_pi_assistant(
+    journal: &mut SessionJournal,
+    req: &TurnRequest,
+    message: &Value,
+) {
+    let content = message
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut calls = Vec::new();
+    for block in &content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+            Some("thinking") => {
+                if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                    reasoning.push_str(t);
+                }
+            }
+            Some("toolCall") => {
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("call")
+                    .to_string();
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let args = block.get("arguments").cloned().unwrap_or(Value::Null);
+                calls.push(crate::protocol::ToolCall {
+                    id,
+                    r#type: "function".to_string(),
+                    function: crate::protocol::FunctionCall {
+                        name,
+                        arguments: args.to_string(),
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+    let (input, output, cache_read, cache_write) = usage_counts(message);
+    let stop = message
+        .get("stopReason")
+        .and_then(Value::as_str)
+        .unwrap_or("stop")
+        .to_string();
+    let _ = journal.append_assistant_message(
+        &text,
+        &reasoning,
+        &calls,
+        &req.provider,
+        &req.model,
+        input,
+        output,
+        cache_read,
+        cache_write,
+        &stop,
+    );
+}
+
+pub(crate) fn usage_counts(message: &Value) -> (usize, usize, usize, usize) {
+    let usage = message.get("usage").unwrap_or(&Value::Null);
+    let read = |key: &str| {
+        usage
+            .get(key)
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                usage
+                    .get("cost")
+                    .and_then(|c| c.get(key))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(0) as usize
+    };
+    (
+        read("input"),
+        read("output"),
+        read("cacheRead").max(read("cache_read")),
+        read("cacheWrite").max(read("cache_write")),
+    )
+}
+
+/// A compact transcript of the conversation so far, for a backend that joins an
+/// existing conversation (the user just switched backends, or a backend session
+/// binding was lost). Without it a switch silently drops all context.
+///
+/// Returns `None` for a fresh conversation, so the first turn is never polluted.
+pub(crate) fn context_digest(session_id: &str, max_chars: usize) -> Option<String> {
+    // `load_raw_history_messages`, not `load_history_messages`: the latter is
+    // the *native* context window (last 5 turns, already collapsed into a
+    // summary), so re-summarising it loses the user's own words twice over.
+    let history = SessionJournal::open(session_id).load_raw_history_messages();
+    build_digest(&history, max_chars)
+}
+
+/// How many user instructions the handoff carries. One instruction expands into
+/// dozens of journal entries, so this is a turn count, never a message count.
+const DIGEST_TURNS: usize = 4;
+/// Upper bound for one user instruction inside the digest.
+const DIGEST_USER_CHARS: usize = 1200;
+/// Upper bound for the assistant message that closed a turn.
+const DIGEST_ANSWER_CHARS: usize = 900;
+
+/// One user instruction plus whatever the assistant concluded while handling it.
+struct DigestTurn {
+    user: String,
+    /// Text of the last assistant message that actually carried prose — the
+    /// turn's conclusion, not the "let me run X" preamble before the last tool.
+    answer: Option<String>,
+    tool_results: usize,
+}
+
+/// Groups a journal history into user turns.
+///
+/// Sampling by message count is what broke the handoff: measured on a real
+/// session of 18 user / 269 assistant / 320 toolResult entries, "the last 8
+/// messages" is seven tool results plus one fragment of prose. The user's
+/// intent — the only part the next backend cannot re-derive — was dropped
+/// every single time, which is the amnesia reported after a backend switch.
+fn digest_turns(history: &[crate::protocol::ChatMessage]) -> Vec<DigestTurn> {
+    let mut turns: Vec<DigestTurn> = Vec::new();
+    for message in history {
+        match message.role.as_str() {
+            "user" => {
+                let Some(text) = message_text(message) else {
+                    continue;
+                };
+                let text = flatten(&text);
+                if text.is_empty() {
+                    continue;
+                }
+                turns.push(DigestTurn {
+                    user: text,
+                    answer: None,
+                    tool_results: 0,
+                });
+            }
+            "assistant" => {
+                let Some(turn) = turns.last_mut() else {
+                    continue;
+                };
+                if let Some(text) = message_text(message) {
+                    let text = flatten(&text);
+                    // Keep the newest non-empty prose: later messages in a turn
+                    // are the ones written after the final tool call.
+                    if !text.is_empty() {
+                        turn.answer = Some(text);
+                    }
+                }
+            }
+            "tool" | "toolResult" => {
+                if let Some(turn) = turns.last_mut() {
+                    turn.tool_results += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+fn flatten(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn build_digest(history: &[crate::protocol::ChatMessage], max_chars: usize) -> Option<String> {
+    let mut turns = digest_turns(history);
+    // The caller already appended the prompt we are about to send: a trailing
+    // turn with no answer and no tool activity is *this* turn, not history.
+    if turns
+        .last()
+        .map(|t| t.answer.is_none() && t.tool_results == 0)
+        == Some(true)
+    {
+        turns.pop();
+    }
+    if turns.is_empty() || !turns.iter().any(|t| t.answer.is_some()) {
+        return None;
+    }
+
+    let start = turns.len().saturating_sub(DIGEST_TURNS);
+    // Newest turns first: the instruction in flight matters more than history.
+    // The first block is added even when it alone exceeds the budget —
+    // truncating the newest instruction to nothing is exactly the failure this
+    // digest exists to prevent.
+    let mut blocks: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for turn in turns[start..].iter().rev() {
+        let block = render_digest_turn(turn);
+        let len = block.chars().count();
+        if !blocks.is_empty() && used + len > max_chars {
+            break;
+        }
+        used += len;
+        blocks.push(block);
+    }
+    blocks.reverse();
+
+    let mut body = String::new();
+    // The opening instruction is what defines the actual goal; a long session's
+    // tail reads as busywork without it. Added only when it does not eat the
+    // budget the newest instructions need.
+    if start > 0 {
+        let opening = format!("- 会话起点: {}\n", truncate_chars(&turns[0].user, 400));
+        if used + opening.chars().count() <= max_chars {
+            body.push_str(&opening);
+        }
+    }
+    for block in &blocks {
+        body.push_str(block);
+    }
+    Some(format!(
+        "[OpenPI 上下文接力] 以下是本对话已有的进展（此前的轮次由另一个执行底座完成）。直接接着用户的指令继续，不要重述、不要重复执行已完成的工作：\n{body}"
+    ))
+}
+
+fn render_digest_turn(turn: &DigestTurn) -> String {
+    let mut block = format!("- 用户: {}\n", truncate_chars(&turn.user, DIGEST_USER_CHARS));
+    if let Some(answer) = &turn.answer {
+        block.push_str(&format!(
+            "  助手结论: {}\n",
+            truncate_chars(answer, DIGEST_ANSWER_CHARS)
+        ));
+    }
+    if turn.tool_results > 0 {
+        block.push_str(&format!("  （本轮执行了 {} 次工具调用）\n", turn.tool_results));
+    }
+    block
+}
+
+fn message_text(message: &crate::protocol::ChatMessage) -> Option<String> {
+    use crate::protocol::ChatContent;
+    match message.content.as_ref()? {
+        ChatContent::Text(text) => Some(text.clone()),
+        ChatContent::Parts(parts) => {
+            let joined = parts
+                .iter()
+                .filter_map(|part| match part {
+                    crate::protocol::ChatContentPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(joined)
+        }
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// Tool result text for the journal from a pi `tool_execution_end` event.
+pub(crate) fn pi_tool_result_text(event: &Value) -> (String, bool) {
+    let is_error = event
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = event
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            event
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    (text, is_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_accepts_known_spellings() {
+        assert_eq!(BackendKind::parse("pi"), Some(BackendKind::Pi));
+        assert_eq!(BackendKind::parse(" PI "), Some(BackendKind::Pi));
+        assert_eq!(BackendKind::parse("codex"), Some(BackendKind::Codex));
+        assert_eq!(BackendKind::parse("native"), Some(BackendKind::Native));
+        assert_eq!(BackendKind::parse("gpt5"), None);
+        assert_eq!(BackendKind::parse(""), None);
+    }
+
+    #[test]
+    fn resolve_defaults_to_native_and_accepts_explicit_choices() {
+        // No env override in this test process; explicit choices win.
+        assert_eq!(BackendKind::resolve(Some("pi")), BackendKind::Pi);
+        assert_eq!(BackendKind::resolve(Some(" Codex ")), BackendKind::Codex);
+        assert_eq!(BackendKind::resolve(Some("native")), BackendKind::Native);
+        // An unset or unrecognised value must never silently move the runtime.
+        assert_eq!(BackendKind::resolve(None), BackendKind::Native);
+        assert_eq!(BackendKind::resolve(Some("gpt5")), BackendKind::Native);
+    }
+
+    #[test]
+    fn model_label_omits_unknown_provider() {
+        let (tx, _rx) = broadcast::channel(8);
+        let mut req = TurnRequest {
+            session_id: "s".into(),
+            cwd: ".".into(),
+            prompt: "hi".into(),
+            provider: "gateway".into(),
+            model: "m".into(),
+            spec: None,
+            policy: TurnPolicy::default(),
+            cancel: CancellationToken::new(),
+            event_tx: tx,
+        };
+        assert_eq!(req.model_label(), "gateway/m");
+        req.provider.clear();
+        assert_eq!(req.model_label(), "m");
+    }
+
+    #[test]
+    fn overlay_carries_runtime_facts_persona_personal_and_skills() {
+        let (tx, _rx) = broadcast::channel(8);
+        let policy = TurnPolicy {
+            persona_directive: Some("PERSONA-CONTRACT".into()),
+            personal_directive: Some("RETRIEVED-MEMORY".into()),
+            skills_directive: Some("SKILL-LIST".into()),
+            ..TurnPolicy::default()
+        };
+        let req = TurnRequest {
+            session_id: "s".into(),
+            cwd: ".".into(),
+            prompt: "hi".into(),
+            provider: "gateway".into(),
+            model: "m".into(),
+            spec: None,
+            policy,
+            cancel: CancellationToken::new(),
+            event_tx: tx,
+        };
+        let overlay = runtime_overlay(&req, BackendKind::Codex);
+        assert!(overlay.contains("Runtime facts for this turn"));
+        assert!(overlay.contains("PERSONA-CONTRACT"), "{overlay}");
+        // Retrieved memory is per-turn context: an external backend that never
+        // sees it runs the same conversation with none of the user's history.
+        assert!(overlay.contains("RETRIEVED-MEMORY"), "{overlay}");
+        assert!(overlay.contains("SKILL-LIST"), "{overlay}");
+        // The user's own words never enter the overlay.
+        assert!(!overlay.contains("\nhi"), "{overlay}");
+    }
+
+    #[test]
+    fn usage_reads_pi_shape() {
+        let msg = serde_json::json!({
+            "usage": {"input": 100, "output": 20, "cacheRead": 30, "cacheWrite": 5}
+        });
+        assert_eq!(usage_counts(&msg), (100, 20, 30, 5));
+        assert_eq!(usage_counts(&serde_json::json!({})), (0, 0, 0, 0));
+    }
+
+    fn msg(role: &str, text: &str) -> crate::protocol::ChatMessage {
+        let mut message = crate::protocol::ChatMessage::user(text);
+        message.role = role.to_string();
+        message
+    }
+
+    #[test]
+    fn usage_absorb_takes_the_max_across_backend_shapes() {
+        // pi nests usage under `usage`; codex nests its payload under `turn`.
+        let mut usage = TurnUsage::default();
+        usage.absorb(&serde_json::json!({
+            "usage": {"input": 100, "output": 20, "cacheRead": 30}
+        }));
+        usage.absorb(&serde_json::json!({
+            "usage": {"input": 120, "output": 15, "cost": {"cache_read": 40, "cache_write": 7}}
+        }));
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.cache_read_tokens, 40);
+        assert_eq!(usage.cache_write_tokens, 7);
+    }
+
+    #[test]
+    fn backends_declare_their_non_user_channel() {
+        // Only codex has a per-turn developer channel; pi keeps its overlay on
+        // the prompt. Getting this backwards would push machine text back into
+        // the user's own message.
+        assert!(codex::CodexRuntime::default().capabilities().inject_channel);
+        assert!(!pi::PiRuntime::default().capabilities().inject_channel);
+    }
+
+    #[test]
+    fn codex_token_usage_is_read_from_its_own_notification() {
+        // `thread/tokenUsage/updated` is codex's only accounting channel; the
+        // `turn/completed` turn object has no usage field, so absorbing just the
+        // turn left every codex turn at 0 tokens (and 0 in the journal).
+        let params = serde_json::json!({
+            "threadId": "t",
+            "turnId": "u",
+            "tokenUsage": {
+                "total": {"totalTokens": 99_000, "inputTokens": 99_000,
+                          "cachedInputTokens": 99_000, "outputTokens": 99_000},
+                // `last` wins: `total` is the whole thread and would
+                // double-count across turns.
+                "last": {"totalTokens": 1230, "inputTokens": 1200,
+                         "cachedInputTokens": 200, "cacheWriteInputTokens": 5,
+                         "outputTokens": 30},
+            },
+        });
+        let mut usage = TurnUsage::default();
+        usage.absorb_codex_token_usage(&params);
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens
+            ),
+            (1200, 30, 200, 5)
+        );
+
+        // A thread that only reports `total` still yields numbers instead of
+        // silently staying at zero.
+        let only_total = serde_json::json!({
+            "tokenUsage": {"total": {"inputTokens": 700, "outputTokens": 7}},
+        });
+        let mut usage = TurnUsage::default();
+        usage.absorb_codex_token_usage(&only_total);
+        assert_eq!((usage.input_tokens, usage.output_tokens), (700, 7));
+
+        // Unknown shapes must not panic or invent numbers.
+        let mut usage = TurnUsage::default();
+        usage.absorb_codex_token_usage(&serde_json::json!({}));
+        assert_eq!(usage, TurnUsage::default());
+    }
+
+    #[test]
+    fn digest_is_absent_until_the_assistant_has_replied() {
+        // First turn of a conversation: only the user prompt so far.
+        assert!(build_digest(&[msg("user", "hello")], 2000).is_none());
+        assert!(build_digest(&[], 2000).is_none());
+        // A turn that only produced tool output has no conclusion to hand over.
+        assert!(build_digest(
+            &[msg("user", "hello"), msg("toolResult", "ok")],
+            2000
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn digest_keeps_user_intent_through_tool_noise() {
+        // Regression: a real session measured 18 user / 269 assistant / 320
+        // toolResult entries. Sampling "the last 8 messages" therefore handed
+        // the next backend seven tool results and one fragment of prose — the
+        // user's instructions were silently dropped on every backend switch.
+        let mut history = Vec::new();
+        for turn in 1..=6 {
+            history.push(msg("user", &format!("第 {turn} 个需求：把索引改成增量更新")));
+            for step in 0..10 {
+                history.push(msg("assistant", &format!("第 {turn} 轮第 {step} 步，跑一下")));
+                history.push(msg("toolResult", &format!("tool output {step}")));
+            }
+            history.push(msg("assistant", &format!("第 {turn} 轮结论：改完了")));
+        }
+        let digest = build_digest(&history, 8000).unwrap();
+        // The four most recent turns survive, with the user's own words intact.
+        for turn in 3..=6 {
+            assert!(
+                digest.contains(&format!("第 {turn} 个需求")),
+                "turn {turn} lost from the handoff:\n{digest}"
+            );
+            assert!(digest.contains(&format!("第 {turn} 轮结论")));
+        }
+        assert!(!digest.contains("第 2 个需求"), "older turns should be dropped");
+        // ...but the opening instruction (the actual goal) is always kept.
+        assert!(
+            digest.contains("会话起点: 第 1 个需求"),
+            "the session's opening goal was dropped:\n{digest}"
+        );
+        // Tool activity is summarised, never echoed.
+        assert!(digest.contains("次工具调用"));
+        assert!(!digest.contains("tool output"));
+        // Assistant preambles lose to the turn's actual conclusion.
+        assert!(!digest.contains("第 6 轮第 0 步"));
+    }
+
+    #[test]
+    fn digest_ignores_the_prompt_that_is_about_to_be_sent() {
+        // agent_loop appends the user message before dispatching the turn, so
+        // the digest must not echo the prompt in flight back to the backend.
+        let history = vec![
+            msg("user", "第一轮问题"),
+            msg("assistant", "第一轮回答"),
+            msg("user", "第二轮问题"),
+        ];
+        let digest = build_digest(&history, 2000).unwrap();
+        assert!(digest.contains("第一轮问题"));
+        assert!(digest.contains("助手结论: 第一轮回答"));
+        assert!(!digest.contains("第二轮问题"), "prompt in flight was echoed");
+    }
+
+    #[test]
+    fn digest_respects_the_character_budget() {
+        let history: Vec<_> = (0..6)
+            .flat_map(|i| {
+                [
+                    msg("user", &format!("问题{i} {}", "a".repeat(300))),
+                    msg("assistant", &format!("回答{i} {}", "b".repeat(300))),
+                ]
+            })
+            .collect();
+        let digest = build_digest(&history, 200).unwrap();
+        assert!(digest.contains("上下文接力"));
+        // The newest instruction always survives — a turn truncated to nothing
+        // is the failure mode this digest exists to prevent.
+        assert!(digest.contains("- 用户: 问题5"));
+        // ...but a single oversized turn must not drag older ones in with it.
+        assert!(
+            !digest.contains("问题4") && !digest.contains("问题0"),
+            "older turns leaked past the budget:\n{digest}"
+        );
+        assert!(
+            digest.chars().count() < 700,
+            "digest was not bounded: len={} out={digest}",
+            digest.chars().count()
+        );
+    }
+
+    #[test]
+    fn tool_result_text_joins_blocks() {
+        let ev = serde_json::json!({
+            "result": {"content": [{"type":"text","text":"a"},{"type":"text","text":"b"}]},
+            "isError": true
+        });
+        assert_eq!(pi_tool_result_text(&ev), ("a\nb".to_string(), true));
+        assert_eq!(pi_tool_result_text(&serde_json::json!({})).0, "");
+    }
+}

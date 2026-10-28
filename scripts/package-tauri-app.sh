@@ -64,6 +64,43 @@ mkdir -p "$RUNTIME/bin"
 install -m 755 "$DAEMON" "$RUNTIME/bin/.openpi-daemon.tmp"
 mv -f "$RUNTIME/bin/.openpi-daemon.tmp" "$RUNTIME/bin/openpi-daemon"
 
+echo "🧠 3b. Embedding agent backends (pi, codex)..."
+if [[ "${OPENPI_SKIP_BACKENDS:-0}" == "1" ]]; then
+    echo "   ⚠️  skipped (OPENPI_SKIP_BACKENDS=1); this app cannot run turns"
+else
+    case "$ARCH" in
+        arm64)  BACKEND_PLATFORM="darwin-arm64" ;;
+        x86_64) BACKEND_PLATFORM="darwin-x64" ;;
+        *) echo "error: unsupported arch for backends: $ARCH" >&2; exit 1 ;;
+    esac
+    bash "$DIR/scripts/vendor-backends.sh" \
+        --platform "$BACKEND_PLATFORM" \
+        ${CARGO_TARGET:+--codex-target "$CARGO_TARGET"}
+
+    BACKENDS="$DIR/target/backends"
+    # pi resolves theme/, assets/, export-html/ and native/ prebuilds relative to
+    # its own executable, so the whole directory has to land in the bundle — a
+    # lone binary starts and then dies looking for its assets.
+    rm -rf "$RUNTIME/bin/pi"
+    ditto "$BACKENDS/pi" "$RUNTIME/bin/pi"
+    # 代码护栏：**必须是源码构建版**（codex-main HEAD）。
+    # 官方预编译 0.160 的 `app-server --listen` 是「委托给共享常驻 daemon」语义，
+    # 与我们引擎的「本进程直绑 WebSocket」协议不同源；混进去会出现
+    # 「能连上但行为诡异」的会话串扰，且无法用集成测试发现。
+    codex_version="$("$BACKENDS/codex" --version 2>/dev/null | head -1)"
+    if [[ "$codex_version" == *"0.160"* ]]; then
+        echo "error: bundled codex is the upstream 0.160 release binary (protocol mismatch)." >&2
+        echo "       build it from source: scripts/vendor-backends.sh (OPENPI_CODEX_SRC=~/codex-main/codex-rs)" >&2
+        exit 1
+    fi
+    install -m 755 "$BACKENDS/codex" "$RUNTIME/bin/.codex.tmp"
+    mv -f "$RUNTIME/bin/.codex.tmp" "$RUNTIME/bin/codex"
+    cp -R "$BACKENDS/licenses" "$RUNTIME/licenses"
+    cp "$BACKENDS/versions.json" "$RUNTIME/versions.json"
+    echo "   pi:    $("$RUNTIME/bin/pi/pi" --version 2>/dev/null | head -1)"
+    echo "   codex: $("$RUNTIME/bin/codex" --version 2>/dev/null | head -1)"
+fi
+
 echo "📝 4. Generating daemon launcher..."
 cat > "$APP_BUNDLE/Contents/MacOS/openpi-daemon" <<'LAUNCHER'
 #!/bin/bash
@@ -92,6 +129,23 @@ fi
 # Nested code first, bundle last. --deep does not reach Resources/openpi/bin, which
 # is why the daemon used to ship unsigned (and unsigned code cannot hold a grant).
 codesign "${SIGN[@]}" "$RUNTIME/bin/openpi-daemon"
+
+if [[ -d "$RUNTIME/bin/pi" || -f "$RUNTIME/bin/codex" ]]; then
+    # pi ships prebuilt native addons (native/<platform>/prebuilds/**/*.node) that
+    # load inside its process; the bundle seal covers them only if each one is
+    # signed, so sign every Mach-O we find instead of just the entrypoints.
+    signed=0
+    while IFS= read -r -d '' candidate; do
+        if file -b "$candidate" | grep -q 'Mach-O'; then
+            codesign "${SIGN[@]}" "$candidate"
+            signed=$((signed + 1))
+        fi
+    done < <(find "$RUNTIME/bin" -type f \
+        \( -perm -u+x -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) \
+        -print0)
+    echo "   signed $signed Mach-O files under Resources/openpi/bin"
+fi
+
 codesign "${SIGN[@]}" "$APP_BUNDLE/Contents/MacOS/openpi-daemon"
 codesign "${SIGN[@]}" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
@@ -110,6 +164,14 @@ for entry in 'Contents/MacOS/openpi-daemon' 'Contents/Resources/openpi/bin/openp
     }
 done
 
+if [[ "${OPENPI_SKIP_BACKENDS:-0}" != "1" ]]; then
+    for entry in 'Contents/Resources/openpi/bin/pi/pi' 'Contents/Resources/openpi/bin/codex'; do
+        unzip -Z1 "$ZIP" | grep -Fx "OpenPI.app/$entry" >/dev/null || {
+            echo "error: release archive is missing $entry" >&2
+            exit 1
+        }
+    done
+fi
+
 echo "🎉 Success! Packaged pure native macOS Tauri app: $ZIP"
-du -sh "$APP_BUNDLE"
-ls -lh "$ZIP"
+du -sh "$APP_BUNDLE"ls -lh "$ZIP"

@@ -1,0 +1,10 @@
+# Pinned agent backends bundled into OpenPI.app (Contents/Resources/openpi/bin).
+#
+# pi ships official bun-compiled binaries, so the packager downloads them and the
+# hash is what we actually trust. codex is built from source in this machine's
+# checkout, so only the source location is pinned (OPENPI_CODEX_SRC overrides it).
+#
+# Refresh the pi hashes with: scripts/vendor-backends.sh --update-lock
+PI_VERSION=1.4.0
+PI_SHA256_darwin_arm64=79d9979d76a2a5adb7c28e27e9b44629928ccd0dc9fbb6ae7217860bd5e8be5d
+PI_SHA256_darwin_x64=1bdefc9e1074c1de458ea9f2e43e6013ce49cd05326009b3de144037036585e2

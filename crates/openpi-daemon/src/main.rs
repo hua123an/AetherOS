@@ -20,7 +20,22 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| state_dir.join("openpi.db").to_string_lossy().into_owned());
     let engine_mode = "native-rust";
 
-    let pi_cli_path = std::env::var("OPENPI_PI_CLI_PATH").unwrap_or_default();
+    // Bundled backends live beside the daemon binary (Resources/openpi/bin).
+    // Resolving them here keeps every consumer (scheduler, codex bridge) on the
+    // same paths instead of each doing its own env-var read.
+    let backends = openpi_engine::BackendPaths::resolve();
+    info!("Backends: {}", backends.describe());
+    if backends.codex_bin.is_none() {
+        tracing::warn!(
+            "codex backend missing: turns that bridge into codex will fail until \
+             Resources/openpi/bin/codex or OPENPI_CODEX_BIN is present"
+        );
+    }
+    let pi_cli_path = backends
+        .pi_bin
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
     info!("Starting OpenPI Daemon (Rust Native)");
     info!("Engine Mode: {}", engine_mode);

@@ -129,6 +129,9 @@ pub struct EngineConfig {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub default_thinking_level: Option<String>,
+    /// Which agent runtime executes turns: `pi`, `codex`, or `native`.
+    /// `None` means "pick the first installed backend" (see `BackendKind::resolve`).
+    pub backend: Option<String>,
     pub reviewer: ReviewerConfig,
     pub max_steps: usize,
     pub models: HashMap<String, ModelConfig>,
@@ -241,6 +244,12 @@ impl EngineConfig {
             }
         }
 
+        // `settings.json` is the shared pi-compatible settings file; the desktop
+        // app also writes its own runtime switches (LAN, backend…) to
+        // `app_settings.json`. Accept the backend from either, settings first.
+        let backend = read_backend_setting(&settings_path)
+            .or_else(|| read_backend_setting(&app_settings_path));
+
         let mut models = HashMap::new();
         let mut providers_map = HashMap::new();
 
@@ -330,6 +339,7 @@ impl EngineConfig {
             default_provider,
             default_model,
             default_thinking_level,
+            backend,
             reviewer,
             max_steps,
             models,
@@ -615,6 +625,22 @@ impl PersonaConfig {
             sections.join("\n")
         )
     }
+}
+
+/// Reads the `backend` switch out of a settings JSON file.
+///
+/// Accepts `"backend": "pi"` at the top level and inside a `"runtime"`
+/// object, so either settings file can carry it without a migration.
+fn read_backend_setting(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    let pick = |v: &Value| {
+        v.get("backend")
+            .and_then(|b| b.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    pick(&value).or_else(|| value.get("runtime").and_then(pick))
 }
 
 /// Validates whether a directory is forbidden from being used as a project/workspace root

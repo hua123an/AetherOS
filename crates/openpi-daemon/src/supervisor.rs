@@ -162,6 +162,7 @@ impl Supervisor {
                 default_provider: None,
                 default_model: None,
                 default_thinking_level: None,
+                backend: None,
                 reviewer: openpi_engine::ReviewerConfig::default(),
                 max_steps: 200,
                 models: HashMap::new(),

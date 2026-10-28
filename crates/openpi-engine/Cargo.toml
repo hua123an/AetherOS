@@ -22,3 +22,9 @@ chrono.workspace = true
 uuid.workspace = true
 futures-util.workspace = true
 reqwest = { version = "0.12", features = ["json", "stream"] }
+tokio-tungstenite = "0.24"
+
+[dev-dependencies]
+rusqlite.workspace = true
+# 用于断言生成的 CODEX_HOME/config.toml 是合法 TOML（写坏一个引号，codex 就起不来）。
+toml = "0.9"

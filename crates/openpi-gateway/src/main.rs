@@ -26,6 +26,8 @@ use hyper::service::service_fn;
 use hyper::{header, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Map, Value};
+
+mod responses;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
@@ -274,6 +276,7 @@ async fn handle(req: Request<Incoming>, cfg: Arc<Cfg>) -> Result<Response<Body>,
                 match (&method, path.as_str()) {
                     (&Method::GET, "/v1/models") => models_resp(&cfg).await,
                     (&Method::POST, "/v1/chat/completions") => chat(req, cfg).await,
+                    (&Method::POST, "/v1/responses") => responses_entry(req, cfg).await,
                     _ => err_resp(StatusCode::NOT_FOUND, "not found"),
                 }
             }
@@ -371,6 +374,129 @@ async fn chat(req: Request<Incoming>, cfg: Arc<Cfg>) -> Response<Body> {
         .unwrap_or("")
         .to_string();
     let stream = reqv.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    chat_value(reqv, model, stream, cfg).await
+}
+
+/// POST /v1/responses — codex 专用入口（Responses API → chat → Responses）。
+async fn responses_entry(req: Request<Incoming>, cfg: Arc<Cfg>) -> Response<Body> {
+    let raw = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, &format!("读取请求体失败: {e}")),
+    };
+    let reqv: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, &format!("非法 JSON: {e}")),
+    };
+    let wants_stream = reqv.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let model = reqv
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if model.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "缺少 model 字段");
+    }
+
+    let chat_reqv = responses::responses_to_chat(&reqv);
+
+    if !wants_stream {
+        let upstream = chat_value(chat_reqv, model, false, cfg).await;
+        let (parts, body) = upstream.into_parts();
+        let bytes = match body.collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &format!("上游失败: {e}")),
+        };
+        if !parts.status.is_success() {
+            return Response::from_parts(parts, BodyExt::boxed(BodyExt::map_err(Full::new(bytes), std::io::Error::other)));
+        }
+        let chat_json: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &format!("上游 JSON 异常: {e}")),
+        };
+        return json_resp(responses::chat_json_to_responses(&chat_json));
+    }
+
+    // 流式：内部强制 stream=true 拿 chat SSE，再翻译成 Responses SSE。
+    let upstream = chat_value(chat_reqv, model, true, cfg).await;
+    let (parts, body) = upstream.into_parts();
+    if !parts.status.is_success() {
+        let bytes = body.collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+        return Response::from_parts(parts, BodyExt::boxed(BodyExt::map_err(Full::new(bytes), std::io::Error::other)));
+    }
+
+    // 事件队列模式：一个 chat chunk 会翻译出多个 Responses 事件，unfold 每次
+    // 只出队一帧；直接在 for 里 return 会把剩余事件丢掉（首测踩过）。
+    let st = stream::unfold(
+        (
+            body,
+            responses::ResponsesStreamState::default(),
+            String::new(),
+            std::collections::VecDeque::<Bytes>::new(),
+            false,
+            false,
+        ),
+        move |(mut up, mut state, mut buf, mut pending, mut eof, mut finished)| async move {
+            loop {
+                if let Some(ev) = pending.pop_front() {
+                    return Some((
+                        Ok(Frame::data(ev)),
+                        (up, state, buf, pending, eof, finished),
+                    ));
+                }
+                if finished {
+                    return None;
+                }
+                if eof {
+                    let rest = std::mem::take(&mut buf);
+                    if !rest.trim().is_empty() {
+                        if let Ok(chunk) = serde_json::from_str::<Value>(
+                            rest.trim().strip_prefix("data:").unwrap_or("").trim(),
+                        ) {
+                            pending.extend(responses::translate_chat_chunk(
+                                &chunk,
+                                &mut state,
+                            ));
+                        }
+                    }
+                    pending.extend(responses::finish_events(&mut state, None, true));
+                    finished = true;
+                    continue;
+                }
+                if let Some(pos) = buf.find('\n') {
+                    let line: String = buf.drain(..=pos).collect();
+                    let lt = line.trim();
+                    if lt == "data: [DONE]" {
+                        continue; // Responses 流以 response.completed 收尾，无 [DONE]
+                    }
+                    if let Ok(chunk) = serde_json::from_str::<Value>(
+                        lt.strip_prefix("data:").unwrap_or("").trim(),
+                    ) {
+                        pending.extend(responses::translate_chat_chunk(&chunk, &mut state));
+                    }
+                    continue;
+                }
+                match BodyExt::frame(&mut up).await {
+                    Some(Ok(frame)) => {
+                        if let Some(c) = frame.data_ref() {
+                            buf.push_str(&String::from_utf8_lossy(c));
+                        }
+                    }
+                    Some(Err(_)) => eof = true,
+                    None => eof = true,
+                }
+            }
+        },
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .body(BodyExt::boxed(StreamBody::new(st)))
+        .unwrap()
+}
+
+async fn chat_value(reqv: Value, model: String, stream: bool, cfg: Arc<Cfg>) -> Response<Body> {
     match route(&model, &cfg).await {
         Upstream::Cline => chat_cline(reqv, stream, cfg).await,
         Upstream::CommandCode => chat_commandcode(reqv, model, stream, cfg).await,
@@ -440,6 +566,12 @@ async fn chat_cline(reqv: Value, stream: bool, cfg: Arc<Cfg>) -> Response<Body> 
     let has_mt = body.get("max_tokens").is_some() || body.get("max_completion_tokens").is_some();
     if !has_mt {
         body["max_tokens"] = json!(4096);
+    }
+    // 流式必须显式要 usage：上游默认**不在 SSE 里回 usage**，不开口子的话
+    // 下游（codex / native 的用量面板）token 账恒为 0，连缓存命中都看不见——
+    // codex 因此无法据此做上下文压缩决策。
+    if stream && body.get("stream_options").is_none() {
+        body["stream_options"] = json!({ "include_usage": true });
     }
     let sent = cfg
         .http

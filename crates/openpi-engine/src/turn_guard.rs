@@ -20,6 +20,24 @@ use std::collections::HashMap;
 
 /// 默认硬顶：一轮最多执行多少次工具调用。
 pub const DEFAULT_TOOL_BUDGET: usize = 160;
+/// 默认墙钟上限：一轮最多跑多少秒。
+///
+/// 工具预算管不住「少量调用但每次都很慢」的轮次：真机出现过 `sleep 40` 轮询，
+/// 40 多次调用就跑了 8 分钟以上。时间闸和工具闸互补，任一先到都转入收尾。
+pub const DEFAULT_TIME_BUDGET_SECS: u64 = 600;
+/// 外部底座（pi/codex）一轮的默认工具硬顶。
+///
+/// 与 native 的 160 不同：native 有 soft/firm/hard 三层软着陆，外部底座只有
+/// 一道硬中断，160 等于没有护栏——真机出现过「问一句『现在用哪个底座』跑了 40
+/// 次命令」的情况。这里按问题形态再细分（见 [`budget_for_prompt`]）。
+pub const EXTERNAL_TOOL_BUDGET: usize = 60;
+/// 外部底座一轮的默认墙钟上限（秒）。
+pub const EXTERNAL_TIME_BUDGET_SECS: u64 = 480;
+/// 状态/查询类问题的工具硬顶：这类问题本就该 ≤3 次调用回答。
+pub const LOOKUP_TOOL_BUDGET: usize = 6;
+/// 状态/查询类问题的墙钟上限（秒）。
+pub const LOOKUP_TIME_BUDGET_SECS: u64 = 120;
+
 /// 同一条命令**连续**重复这么多次 → 判定原地打转。
 pub const REPEAT_STREAK: usize = 3;
 /// 同一条命令在本轮**累计**出现这么多次 → 判定原地打转。
@@ -117,6 +135,8 @@ fn push_normalized(value: &serde_json::Value, out: &mut String) {
 #[derive(Debug)]
 pub struct TurnGuard {
     budget: usize,
+    time_budget: std::time::Duration,
+    started: std::time::Instant,
     calls: usize,
     last_fingerprint: Option<String>,
     streak: usize,
@@ -135,9 +155,15 @@ impl Default for TurnGuard {
 
 impl TurnGuard {
     pub fn new(budget: usize) -> Self {
+        Self::with_time_budget(budget, std::time::Duration::from_secs(DEFAULT_TIME_BUDGET_SECS))
+    }
+
+    pub fn with_time_budget(budget: usize, time_budget: std::time::Duration) -> Self {
         Self {
             // 预算至少留 8 次，避免配置成 0 时第一轮就被硬顶掐掉。
             budget: budget.max(8),
+            time_budget,
+            started: std::time::Instant::now(),
             calls: 0,
             last_fingerprint: None,
             streak: 0,
@@ -154,7 +180,24 @@ impl TurnGuard {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(DEFAULT_TOOL_BUDGET);
-        Self::new(budget)
+        let seconds = std::env::var("OPENPI_TURN_TIME_BUDGET_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_TIME_BUDGET_SECS);
+        Self::with_time_budget(budget, std::time::Duration::from_secs(seconds.max(30)))
+    }
+
+    /// 墙钟是否已超时。调用方在**执行新工具之前**检查，超时就转入最终总结。
+    pub fn time_exhausted(&self) -> bool {
+        self.started.elapsed() >= self.time_budget
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    pub fn time_budget_secs(&self) -> u64 {
+        self.time_budget.as_secs()
     }
 
     pub fn budget(&self) -> usize {
@@ -363,5 +406,155 @@ mod tests {
         let guard = TurnGuard::new(0);
         assert_eq!(guard.budget(), 8);
         assert!(!guard.budget_exhausted());
+    }
+}
+
+#[cfg(test)]
+mod time_budget_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn fresh_guard_is_not_time_exhausted() {
+        let guard = TurnGuard::with_time_budget(160, Duration::from_secs(600));
+        assert!(!guard.time_exhausted());
+        assert_eq!(guard.time_budget_secs(), 600);
+    }
+
+    #[test]
+    fn guard_reports_exhaustion_once_the_clock_passes_the_budget() {
+        let guard = TurnGuard::with_time_budget(160, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(guard.time_exhausted());
+    }
+
+    #[test]
+    fn time_budget_never_drops_below_thirty_seconds() {
+        std::env::set_var("OPENPI_TURN_TIME_BUDGET_SECS", "1");
+        let guard = TurnGuard::from_env();
+        std::env::remove_var("OPENPI_TURN_TIME_BUDGET_SECS");
+        assert!(guard.time_budget_secs() >= 30);
+    }
+
+    #[test]
+    fn tool_budget_and_time_budget_are_independent() {
+        let guard = TurnGuard::with_time_budget(8, Duration::from_secs(600));
+        assert_eq!(guard.budget(), 8);
+        assert!(!guard.budget_exhausted());
+        assert!(!guard.time_exhausted());
+    }
+}
+
+/// 按问题形态给出（工具预算, 时间预算），供外部底座（pi/codex）的 `TurnPolicy`
+/// 使用。
+///
+/// 状态类问题（"现在用的是哪个底座"、"配置是什么"）不该探索：模型手里已经有
+/// 运行时事实，再给它 60 次工具预算只会鼓励它去考古。这里给一个小硬顶，让
+/// 绕圈在变成 40 次调用之前就被掐住。
+///
+/// 环境变量（`OPENPI_TURN_TOOL_BUDGET` / `OPENPI_TURN_TIME_BUDGET_SECS`）仍然
+/// 生效，但只会**收紧**查询类问题的预算，不会放宽——放宽请走 routing.json 的
+/// 规则覆写。
+pub fn budget_for_prompt(prompt: &str) -> (usize, u64) {
+    budget_for_prompt_with(
+        prompt,
+        std::env::var("OPENPI_TURN_TOOL_BUDGET")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok()),
+        std::env::var("OPENPI_TURN_TIME_BUDGET_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok()),
+    )
+}
+
+/// 纯函数版本：环境变量由调用方传入，测试因此不受同进程其他用例改环境变量影响。
+fn budget_for_prompt_with(
+    prompt: &str,
+    env_budget: Option<usize>,
+    env_time: Option<u64>,
+) -> (usize, u64) {
+    if is_lookup_question(prompt) {
+        let budget = env_budget
+            .map(|b| b.min(LOOKUP_TOOL_BUDGET))
+            .unwrap_or(LOOKUP_TOOL_BUDGET);
+        let secs = env_time
+            .map(|t| t.min(LOOKUP_TIME_BUDGET_SECS))
+            .unwrap_or(LOOKUP_TIME_BUDGET_SECS);
+        return (budget, secs);
+    }
+    (
+        env_budget.unwrap_or(EXTERNAL_TOOL_BUDGET),
+        env_time.unwrap_or(EXTERNAL_TIME_BUDGET_SECS),
+    )
+}
+
+/// 判断这是不是一道「查一下就行」的问题：短、疑问句、且不带任何改动动作。
+///
+/// 宁可漏判（落到 60 次预算）也不要误判：把真活儿当查询会把预算掐死在半路，
+/// 所以任何动作词、代码围栏、路径出现就直接返回 `false`。
+pub fn is_lookup_question(prompt: &str) -> bool {
+    let p = prompt.trim();
+    if p.is_empty() || p.chars().count() > 80 {
+        return false;
+    }
+    let lower = p.to_lowercase();
+    const ACTION_MARKERS: &[&str] = &[
+        "改", "修", "写", "实现", "重构", "新增", "添加", "删除", "移除", "跑", "执行", "测试", "部署",
+        "优化", "迁移", "接入", "生成", "创建",
+        "fix", "refactor", "implement", "write", "add ", "remove", "delete", "run ", "deploy",
+    ];
+    if ACTION_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    // 代码围栏 / 路径 / 扩展名 → 需要真去看文件。
+    if p.contains("```") || p.contains('/') || p.contains(".rs") || p.contains(".ts") || p.contains(".json")
+    {
+        return false;
+    }
+    const QUESTION_MARKERS: &[&str] = &[
+        "吗", "?", "？", "什么", "哪个", "哪些", "是不是", "有没有", "多少", "为什么", "怎么", "如何",
+    ];
+    QUESTION_MARKERS.iter().any(|q| p.contains(q))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn status_questions_get_a_tight_budget() {
+        for prompt in [
+            "现在是用codex底座吗",
+            "当前配置的是哪个模型？",
+            "MCP 有几个是不是没生效",
+        ] {
+            assert!(is_lookup_question(prompt), "should be a lookup: {prompt}");
+            let (budget, secs) = budget_for_prompt_with(prompt, None, None);
+            assert_eq!(budget, LOOKUP_TOOL_BUDGET, "{prompt}");
+            assert_eq!(secs, LOOKUP_TIME_BUDGET_SECS, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn work_requests_keep_the_normal_budget() {
+        for prompt in [
+            "帮我重构 backend 模块",
+            "修一下 codex 的沙箱配置",
+            "why does cargo build fail",
+            "把这个文件里的写法改掉，然后跑测试",
+        ] {
+            assert!(!is_lookup_question(prompt), "must not be a lookup: {prompt}");
+            let (budget, secs) = budget_for_prompt_with(prompt, None, None);
+            assert_eq!(budget, EXTERNAL_TOOL_BUDGET, "{prompt}");
+            assert_eq!(secs, EXTERNAL_TIME_BUDGET_SECS, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn long_or_code_referencing_questions_are_not_lookups() {
+        assert!(!is_lookup_question(
+            "现在用的是哪个底座？另外我想确认一下 openpi-engine 里 backend/mod.rs 的路由逻辑是不是走 routing.json"
+        ));
+        assert!(!is_lookup_question("看下 ~/.openpi 下有哪些文件？"));
     }
 }

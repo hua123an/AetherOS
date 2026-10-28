@@ -47,6 +47,22 @@ else
     SIGN=(--force --sign -)
 fi
 codesign "${SIGN[@]}" /Applications/OpenPI.app/Contents/Resources/openpi/bin/openpi-daemon
+
+BUNDLED_BIN=/Applications/OpenPI.app/Contents/Resources/openpi/bin
+if [[ -d "$BUNDLED_BIN/pi" || -f "$BUNDLED_BIN/codex" ]]; then
+    # Backends carry prebuilt native addons; sign every Mach-O so the seal holds
+    # after reinstalling over a previously signed app.
+    while IFS= read -r -d '' candidate; do
+        if file -b "$candidate" | grep -q 'Mach-O'; then
+            codesign "${SIGN[@]}" "$candidate"
+        fi
+    done < <(find "$BUNDLED_BIN" -type f \
+        \( -perm -u+x -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) \
+        -print0)
+else
+    echo "   ⚠️  app has no bundled pi/codex backends (packaged with OPENPI_SKIP_BACKENDS=1?)"
+fi
+
 codesign "${SIGN[@]}" /Applications/OpenPI.app/Contents/MacOS/openpi-daemon
 codesign "${SIGN[@]}" /Applications/OpenPI.app
 codesign --verify --deep --strict /Applications/OpenPI.app
@@ -74,3 +90,9 @@ echo "   - Identifier: $(defaults read /Applications/OpenPI.app/Contents/Info CF
 echo "   - App Size: $(du -sh /Applications/OpenPI.app | awk '{print $1}')"
 echo "   - Contents:"
 ls -la /Applications/OpenPI.app/Contents/MacOS/
+for backend in pi/pi codex; do
+    path="/Applications/OpenPI.app/Contents/Resources/openpi/bin/$backend"
+    if [[ -x "$path" ]]; then
+        echo "   - ${backend}: $("$path" --version 2>/dev/null | head -1)"
+    fi
+done
