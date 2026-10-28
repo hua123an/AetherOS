@@ -1,6 +1,7 @@
 use openpi_daemon::{run_ipc_server, Supervisor};
 use openpi_scheduler::Scheduler;
 use openpi_storage::Storage;
+use std::path::Path;
 use tracing::info;
 
 #[tokio::main]
@@ -41,6 +42,19 @@ async fn main() -> anyhow::Result<()> {
     info!("Engine Mode: {}", engine_mode);
     info!("Socket: {}", socket_path);
     info!("Database: {}", db_path);
+
+    // D5: one daemon per data directory. Taken before `Storage::open` and before
+    // the IPC listener binds, because both halves of the observed duplicate were
+    // damage: a second SQLite writer, and a second process owning an engine plus
+    // `pi --mode rpc` children behind an endpoint nobody could reach. The lock
+    // lives on the fd, so a crash or `kill -9` releases it with the process.
+    let instance_lock = openpi_daemon::single_instance::InstanceLock::acquire(Path::new(&db_path))
+        .inspect_err(|err| tracing::error!("{err}"))?;
+    info!(
+        "Single-instance lock: {} (pid {})",
+        instance_lock.path().display(),
+        instance_lock.pid()
+    );
 
     let storage = Storage::open(&db_path)?;
     storage.recover_interrupted_action_cards(&chrono::Utc::now().to_rfc3339())?;

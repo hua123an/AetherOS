@@ -12,6 +12,7 @@ pub mod lan;
 pub mod proactive;
 pub mod proactive_loop;
 pub mod prompt_images;
+pub mod single_instance;
 pub mod supervisor;
 pub mod task_runner;
 
