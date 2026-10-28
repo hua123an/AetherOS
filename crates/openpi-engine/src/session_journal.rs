@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::fs::{create_dir_all, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use tracing::warn;
+use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::backend::TurnImage;
@@ -495,6 +495,358 @@ pub struct ConversationContext {
     pub messages: Vec<ChatMessage>,
     pub usage: UsageSummary,
     pub entry_count: usize,
+}
+
+// ── B3: one schema, three writers, validated at the one write boundary ────
+//
+// Three writers funnel into one file: codex (`codex.rs::journal_turn_items`),
+// pi (`backend/mod.rs::journal_pi_assistant`) and the native loop
+// (`agent_loop.rs`). All of them end in [`SessionJournal::append_entry`], which
+// used to serialize whatever it was handed. A line written with the wrong
+// `type`, a missing `role`, a `content` block without `type`, an assistant turn
+// with no text, a numeric `timestamp` or an image block without `data` was
+// therefore **written happily** — and only discovered by `replay()` /
+// `load_history_messages()` on some *later* turn, where it surfaced as a
+// mysterious empty or garbage context with the culprit long gone from the logs.
+// A corrupt line is also permanent: every future turn of that session replays
+// it. Refusing at write time and naming the field is strictly cheaper than
+// debugging the symptom later.
+//
+// The contract below is *derived from the readers*, not invented:
+//
+// - [`SessionJournal::entry_to_message`] — which entries become chat messages,
+//   and what each block type must carry. An entry it returns `None` for is a
+//   turn the model will never see again.
+// - `image_block_to_data_url` — an image block without a mime type or without a
+//   payload silently disappears from replay.
+// - `last_entry_id_tail` — `id`, the parent chain of the next entry.
+// - [`SessionJournal::replay`] — `message.usage`, read with `unwrap_or(0)` per
+//   key, so a non-integer token count is silently billed as zero.
+// - The transcript readers outside this module (`openpi-daemon::supervisor`,
+//   `cloud_sync`) parse the top-level `timestamp` with `as_str()`.
+//
+// Anything the readers merely tolerate is deliberately **not** rejected: a
+// refusal is only worth it when the reader would drop, blank out, or mis-bill
+// the line.
+
+/// Entry kinds a writer may persist.
+///
+/// `message` is the transcript; the other two are bookkeeping the transcript
+/// readers skip (the daemon reads `model_change` for the session's model
+/// label). An unknown kind is invisible to every reader, so it is rejected
+/// rather than written as a line nobody will ever interpret.
+const ENTRY_KINDS: [&str; 3] = ["message", "model_change", "thinking_level_change"];
+
+/// Exactly the three arms of `entry_to_message`'s role match. Any other role
+/// falls through to `None`: the turn vanishes from the history.
+const MESSAGE_ROLES: [&str; 3] = ["user", "assistant", "toolResult"];
+
+/// Numeric keys of `message.usage`, as `replay()` reads them.
+const USAGE_KEYS: [&str; 5] = [
+    "input",
+    "output",
+    "cacheRead",
+    "cacheWrite",
+    "totalTokens",
+];
+
+/// Why an entry was refused: the dotted path of the offending field, and what
+/// the readers would have done with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EntryRejection {
+    /// e.g. `message.content[1].data`.
+    pub field: String,
+    /// Phrased as the consequence, so the log line explains why it matters.
+    pub detail: String,
+}
+
+impl EntryRejection {
+    fn new(field: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for EntryRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.field, self.detail)
+    }
+}
+
+/// A string field; empty is allowed (the readers accept `""` and the writers
+/// use it for "no reasoning" / "no output").
+fn entry_str<'a>(container: &'a Value, key: &str, field: &str) -> Result<&'a str, EntryRejection> {
+    match container.get(key) {
+        Some(Value::String(s)) => Ok(s),
+        Some(_) => Err(EntryRejection::new(
+            field,
+            "must be a string; the readers use `as_str()` and silently drop anything else",
+        )),
+        None => Err(EntryRejection::new(
+            field,
+            "is missing; every reader needs it to interpret the entry",
+        )),
+    }
+}
+
+/// A string field the readers cannot do without (they fall back to `""`, which
+/// breaks the thing the field identifies).
+fn entry_non_empty_str<'a>(
+    container: &'a Value,
+    key: &str,
+    field: &str,
+) -> Result<&'a str, EntryRejection> {
+    let raw = entry_str(container, key, field)?;
+    if raw.trim().is_empty() {
+        return Err(EntryRejection::new(
+            field,
+            "must not be empty; the reader falls back to \"\" and the entry loses its identity",
+        ));
+    }
+    Ok(raw)
+}
+
+/// The write-boundary contract: `Ok(())` means every reader in this module (and
+/// the transcript readers in the daemon) can interpret the entry.
+pub(crate) fn validate_entry(entry: &Value) -> Result<(), EntryRejection> {
+    if !entry.is_object() {
+        return Err(EntryRejection::new(
+            "entry",
+            "must be a JSON object; a journal line is one entry, and a bare value parses to nothing",
+        ));
+    }
+
+    let kind = entry_non_empty_str(entry, "type", "type")?;
+    if !ENTRY_KINDS.contains(&kind) {
+        return Err(EntryRejection::new(
+            "type",
+            format!(
+                "is `{kind}`, which no reader knows (expected one of {ENTRY_KINDS:?}); \
+                 the line would be written and then ignored forever"
+            ),
+        ));
+    }
+
+    // `last_entry_id_tail` chains the next entry's `parentId` off this.
+    entry_non_empty_str(entry, "id", "id")?;
+    // `supervisor` / `cloud_sync` order transcripts by this string.
+    entry_str(entry, "timestamp", "timestamp")?;
+
+    match kind {
+        "message" => validate_message(entry.get("message")),
+        "model_change" => {
+            // The daemon shows this record as the session's model.
+            entry_non_empty_str(entry, "provider", "provider")?;
+            entry_non_empty_str(entry, "modelId", "modelId")?;
+            entry_str(entry, "name", "name")?;
+            Ok(())
+        }
+        "thinking_level_change" => {
+            entry_non_empty_str(entry, "thinkingLevel", "thinkingLevel")?;
+            Ok(())
+        }
+        _ => unreachable!("knocked out by the ENTRY_KINDS check above"),
+    }
+}
+
+fn validate_message(message: Option<&Value>) -> Result<(), EntryRejection> {
+    let message = message.ok_or_else(|| {
+        EntryRejection::new(
+            "message",
+            "is missing; a `message` entry without it is skipped by every reader",
+        )
+    })?;
+    if !message.is_object() {
+        return Err(EntryRejection::new("message", "must be a JSON object"));
+    }
+
+    let role = entry_non_empty_str(message, "role", "message.role")?;
+    if !MESSAGE_ROLES.contains(&role) {
+        return Err(EntryRejection::new(
+            "message.role",
+            format!(
+                "is `{role}`, which `entry_to_message` does not handle (expected one of \
+                 {MESSAGE_ROLES:?}); the turn would vanish from the history"
+            ),
+        ));
+    }
+
+    let content = match message.get("content") {
+        Some(Value::Array(blocks)) => blocks,
+        Some(_) => {
+            return Err(EntryRejection::new(
+                "message.content",
+                "must be an array of blocks; every reader walks it with `as_array()` and \
+                 treats anything else as \"no content\"",
+            ))
+        }
+        None => {
+            return Err(EntryRejection::new(
+                "message.content",
+                "is missing; `entry_to_message` treats the turn as empty",
+            ))
+        }
+    };
+
+    for (index, block) in content.iter().enumerate() {
+        validate_block(role, index, block)?;
+    }
+
+    match role {
+        "user" => require_something_to_replay(
+            content,
+            |block| block_type(block) == Some("text"),
+            |block| block_type(block) == Some("image"),
+            "message.content",
+            "carries neither a `text` nor an `image` block, so `entry_to_message` returns None \
+             and the user's instruction disappears from the context",
+        ),
+        "assistant" => require_something_to_replay(
+            content,
+            |block| {
+                block_type(block) == Some("text")
+                    && block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+            },
+            |block| block_type(block) == Some("toolCall"),
+            "message.content",
+            "replays as an assistant turn with no text and no tool call; the provider rejects \
+             that empty step and every later turn inherits it",
+        ),
+        "toolResult" => {
+            // `entry_to_message` defaults this to `""`, and a tool result that
+            // matches no tool call id makes the next request invalid.
+            entry_non_empty_str(message, "toolCallId", "message.toolCallId")?;
+            Ok(())
+        }
+        _ => unreachable!("role was checked against MESSAGE_ROLES above"),
+    }?;
+
+    validate_usage(message)
+}
+
+/// The block that makes the entry replayable at all must be present.
+fn require_something_to_replay<F, G>(
+    content: &[Value],
+    first: F,
+    second: G,
+    field: &str,
+    detail: &str,
+) -> Result<(), EntryRejection>
+where
+    F: Fn(&Value) -> bool,
+    G: Fn(&Value) -> bool,
+{
+    if content.iter().any(|block| first(block) || second(block)) {
+        Ok(())
+    } else {
+        Err(EntryRejection::new(field, detail))
+    }
+}
+
+fn block_type(block: &Value) -> Option<&str> {
+    block.get("type").and_then(Value::as_str)
+}
+
+/// Per-role block shapes, i.e. exactly what `entry_to_message` reads back.
+fn validate_block(role: &str, index: usize, block: &Value) -> Result<(), EntryRejection> {
+    let path = |suffix: &str| format!("message.content[{index}]{suffix}");
+
+    if !block.is_object() {
+        return Err(EntryRejection::new(
+            path(""),
+            "must be a JSON object; a bare value has no `type` and is skipped",
+        ));
+    }
+    let kind = match block_type(block) {
+        Some(kind) => kind,
+        None => {
+            return Err(EntryRejection::new(
+                path(".type"),
+                "is missing or not a string; readers dispatch on `type`, so the block is \
+                 invisible",
+            ))
+        }
+    };
+
+    match (role, kind) {
+        ("user", "text") | ("assistant", "text") | ("toolResult", "text") => {
+            // Empty text is legitimate: a tool that printed nothing, or an
+            // assistant turn whose payload is a tool call.
+            entry_str(block, "text", &path(".text"))?;
+        }
+        ("user", "image") => {
+            // `image_block_to_data_url` needs both, or the picture is dropped
+            // from replay while the turn reads back as text-only.
+            entry_non_empty_str(block, "mimeType", &path(".mimeType"))?;
+            entry_non_empty_str(block, "data", &path(".data"))?;
+        }
+        ("assistant", "thinking") => {
+            entry_str(block, "thinking", &path(".thinking"))?;
+        }
+        ("assistant", "toolCall") => {
+            entry_non_empty_str(block, "id", &path(".id"))?;
+            entry_non_empty_str(block, "name", &path(".name"))?;
+            match block.get("arguments") {
+                Some(Value::Object(_)) | Some(Value::String(_)) => {}
+                Some(_) => {
+                    return Err(EntryRejection::new(
+                        path(".arguments"),
+                        "must be an object or a JSON string; `entry_to_message` re-serializes it \
+                         into the tool call's arguments",
+                    ))
+                }
+                None => {
+                    return Err(EntryRejection::new(
+                        path(".arguments"),
+                        "is missing; the replayed tool call would have no arguments",
+                    ))
+                }
+            }
+        }
+        _ => {
+            return Err(EntryRejection::new(
+                path(".type"),
+                format!(
+                    "is `{kind}`, which no `{role}` reader handles; the block (and possibly the \
+                     whole turn) would be dropped"
+                ),
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// `replay()` reads every usage key with `unwrap_or(0)`: a string or a float
+/// token count is not an error there, it is silently reported as zero tokens.
+fn validate_usage(message: &Value) -> Result<(), EntryRejection> {
+    let usage = match message.get("usage") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(EntryRejection::new(
+                "message.usage",
+                "must be a JSON object; `replay()` reads it with `get()`, so this would be \
+                 billed as zero tokens",
+            ))
+        }
+    };
+    for key in USAGE_KEYS {
+        if let Some(value) = usage.get(key) {
+            if !value.is_null() && value.as_u64().is_none() {
+                return Err(EntryRejection::new(
+                    format!("message.usage.{key}"),
+                    "must be a non-negative integer; `replay()` falls back to 0 and the usage \
+                     panel silently under-reports the turn",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct SessionJournal {
@@ -1022,7 +1374,35 @@ impl SessionJournal {
         ctx
     }
 
+    /// The one line-writing core every writer funnels through.
+    ///
+    /// Prefer [`Self::append_entry`]; callers inside this module name
+    /// themselves in `writer` so a refusal log says *who* tried to write a
+    /// malformed entry (see the B3 note above).
     pub fn append_entry(&mut self, entry: &Value) -> Result<()> {
+        self.append_entry_as("append_entry", entry)
+    }
+
+    fn append_entry_as(&mut self, writer: &'static str, entry: &Value) -> Result<()> {
+        if let Err(rejection) = validate_entry(entry) {
+            // Loud, and nothing is written: a line the readers cannot
+            // interpret would be replayed by every future turn of this
+            // session, so refusing beats persisting a permanently poisoned
+            // context.
+            error!(
+                session = %self.session_id,
+                writer,
+                field = %rejection.field,
+                "journal: refused a malformed entry ({}) — not writing it; it would be read \
+                 back as an empty or garbled turn on every later replay",
+                rejection.detail
+            );
+            return Err(anyhow::anyhow!(
+                "journal entry rejected by {writer} in session {}: {rejection}",
+                self.session_id
+            ));
+        }
+
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1096,7 +1476,7 @@ impl SessionJournal {
             }
         });
 
-        self.append_entry(&entry)?;
+        self.append_entry_as("append_user_message", &entry)?;
         Ok(entry_id)
     }
 
@@ -1229,7 +1609,7 @@ impl SessionJournal {
             }
         });
 
-        self.append_entry(&entry)?;
+        self.append_entry_as("append_assistant_message", &entry)?;
         Ok(entry_id)
     }
 
@@ -1260,7 +1640,7 @@ impl SessionJournal {
             }
         });
 
-        self.append_entry(&entry)?;
+        self.append_entry_as("append_tool_result", &entry)?;
         Ok(entry_id)
     }
 
@@ -1283,7 +1663,7 @@ impl SessionJournal {
             "name": model_name
         });
 
-        self.append_entry(&entry)?;
+        self.append_entry_as("append_model_change", &entry)?;
         Ok(entry_id)
     }
 
@@ -1299,7 +1679,7 @@ impl SessionJournal {
             "thinkingLevel": level
         });
 
-        self.append_entry(&entry)?;
+        self.append_entry_as("append_thinking_level_change", &entry)?;
         Ok(entry_id)
     }
 }
@@ -2130,3 +2510,400 @@ mod replay_tests {
         assert_eq!(ctx.usage, UsageSummary::default());
     }
 }
+
+/// B3: the write boundary (`append_entry` / `append_entry_as`) is the one place
+/// the three writers funnel through, so it is where the schema is enforced.
+///
+/// These tests build their entries by **asking the writers**, not by hand: the
+/// point of the contract is that codex, pi and native keep producing entries
+/// the readers can interpret, so a future writer change that breaks one of them
+/// fails here (at the write, with a named field) instead of three turns later
+/// as a mysteriously empty context.
+#[cfg(test)]
+mod write_boundary_tests {
+    use super::*;
+
+    fn temp_journal(name: &str) -> SessionJournal {
+        let dir = std::env::temp_dir().join(format!("openpi-write-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        SessionJournal {
+            session_id: name.to_string(),
+            file_path: dir.join(format!("{}.jsonl", name)),
+            last_entry_id: None,
+        }
+    }
+
+    fn cleanup(journal: &SessionJournal) {
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    fn lines(journal: &SessionJournal) -> Vec<Value> {
+        std::fs::read_to_string(&journal.file_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    }
+
+    fn png(data: &str) -> TurnImage {
+        TurnImage {
+            media_type: "image/png".to_string(),
+            data_base64: data.to_string(),
+        }
+    }
+
+    fn tool_call() -> ToolCall {
+        ToolCall {
+            id: "call_1".to_string(),
+            r#type: "function".to_string(),
+            function: FunctionCall {
+                name: "bash".to_string(),
+                arguments: "{\"command\":\"ls\"}".to_string(),
+            },
+        }
+    }
+
+    /// One entry of every shape the three writers really produce, written
+    /// through the public API (so nothing here can drift from the writers).
+    fn write_one_of_each(journal: &mut SessionJournal) -> Vec<Value> {
+        // native: the loop's user turn, text-only and with an attachment.
+        journal.append_user_message("跑一下 ls").unwrap();
+        journal
+            .append_user_message_with_images("这张截图里第二行是什么？", &[png("QUJD")])
+            .unwrap();
+        // native: a tool-use step — no text, only a tool call.
+        journal
+            .append_assistant_message(
+                "",
+                "",
+                &[tool_call()],
+                "自建",
+                "gemini-3.8-flash-high",
+                10,
+                5,
+                0,
+                0,
+                "toolUse",
+            )
+            .unwrap();
+        // native / codex: the answer itself.
+        journal
+            .append_assistant_message(
+                "已执行",
+                "",
+                &[],
+                "自建",
+                "gemini-3.8-flash-high",
+                10,
+                5,
+                2,
+                1,
+                "stop",
+            )
+            .unwrap();
+        // native / codex / pi: a tool result, here with empty output.
+        journal
+            .append_tool_result("call_1", "bash", "", false)
+            .unwrap();
+        // pi: thinking + text arriving in one `message_end`.
+        journal
+            .append_assistant_message("hi there", "plan", &[], "自建", "m", 11, 3, 2, 0, "stop")
+            .unwrap();
+        // bookkeeping the daemon writes.
+        journal
+            .append_model_change("自建", "gemini-3.8-flash-high", "Gemini")
+            .unwrap();
+        journal.append_thinking_level_change("high").unwrap();
+        lines(journal)
+    }
+
+    #[test]
+    fn entries_from_every_writer_shape_pass_the_contract() {
+        let mut journal = temp_journal("valid");
+        let written = write_one_of_each(&mut journal);
+        assert_eq!(
+            written.len(),
+            8,
+            "a real writer produced an entry that was refused: {written:#?}"
+        );
+        for (index, entry) in written.iter().enumerate() {
+            validate_entry(entry).unwrap_or_else(|rejection| {
+                panic!("entry {index} written by a real writer is invalid: {rejection}")
+            });
+        }
+        // The readers confirm it: nothing the writers produce is dropped.
+        let ctx = journal.replay();
+        assert_eq!(ctx.entry_count, 8);
+        assert_eq!(ctx.usage.user_messages, 2);
+        assert_eq!(ctx.usage.assistant_messages, 3);
+        assert_eq!(ctx.usage.tool_results, 1);
+        assert_eq!(ctx.messages.len(), 6, "the two bookkeeping lines are not turns");
+        cleanup(&journal);
+    }
+
+    #[test]
+    fn each_malformed_shape_is_refused_with_the_offending_field_named() {
+        let mut journal = temp_journal("malformed");
+        let written = write_one_of_each(&mut journal);
+        let user = written[0].clone();
+        let with_image = written[1].clone();
+        let answer = written[3].clone();
+        let tool_result = written[4].clone();
+
+        let mut cases: Vec<(&str, Value, &str)> = Vec::new();
+
+        let mut wrong_type = user.clone();
+        wrong_type["type"] = json!("mesage");
+        cases.push(("a typo'd `type`", wrong_type, "type"));
+
+        let mut no_id = user.clone();
+        no_id.as_object_mut().unwrap().remove("id");
+        cases.push(("an entry without `id`", no_id, "id"));
+
+        let mut numeric_timestamp = user.clone();
+        numeric_timestamp["timestamp"] = json!(1767225600000i64);
+        cases.push(("a non-string timestamp", numeric_timestamp, "timestamp"));
+
+        let mut no_role = user.clone();
+        no_role["message"].as_object_mut().unwrap().remove("role");
+        cases.push(("a message without `role`", no_role, "message.role"));
+
+        let mut foreign_role = user.clone();
+        foreign_role["message"]["role"] = json!("system");
+        cases.push((
+            "a role no reader handles",
+            foreign_role,
+            "message.role",
+        ));
+
+        let mut string_content = user.clone();
+        string_content["message"]["content"] = json!("跑一下 ls");
+        cases.push((
+            "a `content` that is not an array of blocks",
+            string_content,
+            "message.content",
+        ));
+
+        let mut block_without_type = user.clone();
+        block_without_type["message"]["content"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("type");
+        cases.push((
+            "a content block without `type`",
+            block_without_type,
+            "message.content[0].type",
+        ));
+
+        let mut nothing_to_replay = user.clone();
+        nothing_to_replay["message"]["content"] = json!([]);
+        cases.push((
+            "a user turn with nothing to replay",
+            nothing_to_replay,
+            "message.content",
+        ));
+
+        let mut image_without_data = with_image.clone();
+        image_without_data["message"]["content"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("data");
+        cases.push((
+            "an image block without `data`",
+            image_without_data,
+            "message.content[0].data",
+        ));
+
+        let mut image_without_mime = with_image.clone();
+        image_without_mime["message"]["content"][0]["mimeType"] = json!("");
+        cases.push((
+            "an image block without a mime type",
+            image_without_mime,
+            "message.content[0].mimeType",
+        ));
+
+        let mut empty_assistant = answer.clone();
+        empty_assistant["message"]["content"] = json!([]);
+        cases.push((
+            "an assistant entry with no text",
+            empty_assistant,
+            "message.content",
+        ));
+
+        let mut reasoning_only = answer.clone();
+        reasoning_only["message"]["content"] =
+            json!([{ "type": "thinking", "thinking": "只想了，没回答" }]);
+        cases.push((
+            "an assistant entry that only reasoned",
+            reasoning_only,
+            "message.content",
+        ));
+
+        let mut string_tokens = answer.clone();
+        string_tokens["message"]["usage"]["output"] = json!("25");
+        cases.push((
+            "a token count that is a string",
+            string_tokens,
+            "message.usage.output",
+        ));
+
+        let mut no_call_id = tool_result.clone();
+        no_call_id["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("toolCallId");
+        cases.push((
+            "a tool result without a toolCallId",
+            no_call_id,
+            "message.toolCallId",
+        ));
+
+        for (label, entry, field) in cases {
+            let rejection = match validate_entry(&entry) {
+                Ok(()) => panic!("`{label}` must be refused"),
+                Err(rejection) => rejection,
+            };
+            assert_eq!(
+                rejection.field, field,
+                "`{label}` must name the field `{field}`, got: {rejection}"
+            );
+            assert!(
+                rejection.detail.len() > 20,
+                "`{label}` must say what the readers would do: {rejection}"
+            );
+
+            let error = match journal.append_entry(&entry) {
+                Ok(()) => panic!("`{label}` must not be written"),
+                Err(error) => error,
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains(field) && message.contains(&journal.session_id),
+                "`{label}`: the error must name the field and the session: {message}"
+            );
+        }
+
+        assert_eq!(
+            lines(&journal).len(),
+            written.len(),
+            "a refused entry must never reach the file"
+        );
+        cleanup(&journal);
+    }
+    #[test]
+    fn a_refusal_is_an_error_that_names_the_writer_and_leaves_the_file_untouched() {
+        let mut journal = temp_journal("refusal");
+        journal.append_user_message("先写一条正常的一轮").unwrap();
+        let before = std::fs::read_to_string(&journal.file_path).unwrap();
+        let chained_to = journal.last_entry_id.clone();
+
+        let malformed = json!({
+            "type": "message",
+            "id": "bad00001",
+            "parentId": journal.last_entry_id,
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "message": { "role": "assistant", "content": [] }
+        });
+        let error = journal.append_entry(&malformed).unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("append_entry"),
+            "the refusal must name the writer: {message}"
+        );
+        assert!(
+            message.contains(&journal.session_id),
+            "the refusal must name the session: {message}"
+        );
+        assert!(
+            message.contains("message.content"),
+            "the refusal must name the field: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&journal.file_path).unwrap(),
+            before,
+            "a refused entry must not be appended, not even partially"
+        );
+        assert_eq!(
+            journal.last_entry_id, chained_to,
+            "a refused entry must not advance the parent chain"
+        );
+        cleanup(&journal);
+    }
+
+    #[test]
+    fn a_journal_with_legacy_or_bad_lines_still_replays_the_good_ones() {
+        // Validation is a *write*-side gate. Journals already on disk contain
+        // lines no writer would produce today (an imported `session_info`
+        // header, a role nobody handles, a torn write). Refusing to append such
+        // lines must never retro-break reading them: the good turns around them
+        // keep replaying, and new turns keep appending after them.
+        let mut journal = temp_journal("legacy-bad");
+        let legacy = [
+            json!({ "type": "session_info", "id": "legacy00", "name": "旧会话" }),
+            json!({
+                "type": "message",
+                "id": "legacy01",
+                "parentId": Value::Null,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "message": { "role": "system", "content": [{ "type": "text", "text": "旧写者" }] }
+            }),
+            json!({
+                "type": "message",
+                "id": "legacy02",
+                "parentId": "legacy01",
+                "timestamp": "2026-01-01T00:00:01+00:00",
+                "message": {
+                    "role": "user",
+                    "content": [{ "type": "text", "text": "旧会话里的纯文本问题" }],
+                    "timestamp": 1767225601000i64
+                }
+            }),
+        ];
+        let mut raw = String::new();
+        for entry in &legacy {
+            raw.push_str(&serde_json::to_string(entry).unwrap());
+            raw.push('\n');
+        }
+        // …and a line whose write was torn off mid-JSON.
+        raw.push_str("{\"type\":\"message\",\"id\":\"legacy03\",\"mess\n");
+        std::fs::write(&journal.file_path, raw).unwrap();
+
+        // Two of the three would be refused today, which is the whole point:
+        // the gate is for new writes, not for the history that already exists.
+        assert!(validate_entry(&legacy[0]).is_err());
+        assert!(validate_entry(&legacy[1]).is_err());
+        assert!(validate_entry(&legacy[2]).is_ok());
+
+        journal.append_user_message("新的问题").unwrap();
+        journal
+            .append_assistant_message("新的回答", "", &[], "自建", "m", 7, 3, 0, 0, "stop")
+            .unwrap();
+
+        let ctx = journal.replay();
+        let texts: Vec<String> = ctx
+            .messages
+            .iter()
+            .filter_map(|msg| match &msg.content {
+                Some(crate::protocol::ChatContent::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "旧会话里的纯文本问题".to_string(),
+                "新的问题".to_string(),
+                "新的回答".to_string()
+            ],
+            "the good legacy turn and both new turns must replay; the torn line is skipped"
+        );
+        assert_eq!(ctx.usage.user_messages, 2);
+        assert_eq!(ctx.usage.assistant_messages, 1);
+        assert_eq!(journal.load_history_messages().len(), 3);
+        assert_eq!(journal.count_user_turns(), 2);
+        cleanup(&journal);
+    }
+}
+
+
