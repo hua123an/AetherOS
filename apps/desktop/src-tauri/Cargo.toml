@@ -1,6 +1,6 @@
 [package]
 name = "openpi-desktop"
-version = "1.1.1"
+version = "1.2.0"
 description = "OpenPI Desktop application powered by Tauri v2 and native Rust backend"
 authors = ["OpenPI Contributors"]
 edition = "2021"
