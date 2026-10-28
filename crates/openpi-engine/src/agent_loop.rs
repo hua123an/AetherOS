@@ -477,7 +477,11 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
         let turn_number = journal.count_user_turns() as u64 + 1;
 
         // 2. Append current user prompt to journal
-        journal.append_user_message(user_prompt)?;
+        // Images go with it (docs/backend-abstraction-gaps.md D1c): the journal is
+        // the authoritative context, so a turn's screenshots have to survive a
+        // restart the way they survive the request. Text-only turns write exactly
+        // the same entry they always did.
+        journal.append_user_message_with_images(user_prompt, images)?;
 
         let user_now = chrono::Utc::now().timestamp_millis();
         let _ = self.event_tx.send((
@@ -556,11 +560,9 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
 
         active_messages.push(ChatMessage::system(system_prompt));
         active_messages.extend(history);
-        // Multimodal turn: images ride the user message as `image_url` parts.
-        // They are *not* journaled (`append_user_message` above is text-only),
-        // so a replay after a restart keeps the text but loses the pictures —
-        // recorded as the remaining half of D1b in
-        // docs/backend-abstraction-gaps.md.
+        // Multimodal turn: images ride the user message as `image_url` parts, in
+        // the same order the journal stored them, so `replay()` after a restart
+        // rebuilds this exact message (D1c).
         active_messages.push(if images.is_empty() {
             ChatMessage::user(user_prompt)
         } else {
