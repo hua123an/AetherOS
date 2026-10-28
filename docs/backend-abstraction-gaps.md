@@ -48,14 +48,45 @@
 
 ## B. 结构性问题：重复写 + 竞争写
 
-### B1. codex developer 通道有两个写者（已缓解，风险仍在）
-- `config.toml` 的 `developer_instructions`（`codex.rs:1005`，来自 `provider_config_toml()`）
-- `thread/start` 的 `developerInstructions` 参数（`codex.rs:300`），**整体替换**前者。
-- 当前策略：覆盖路径显式带上 `OPERATING_RULES + digest`（`codex.rs:307`），persona 走
-  `thread/inject_items` 另一条通道，因此不会丢。
-- 残留风险：persona 与 rules 分居两条通道，**顺序不保证**；若将来把 persona 挪进
-  `developerInstructions` 而忘记同步，会静默丢失。已有测试只覆盖 rules+digest。
-- 同类前科：`aarch64` 分支因本地不编译而骗过全部检查。
+### B1. codex developer 通道：单写者 + 固定顺序（已修，2026-10-29）
+
+原来有两个写者：
+- `config.toml` 的 `developer_instructions`（`provider_config_toml()`）
+- `thread/start` 的 `developerInstructions`（整体**替换**前者）
+
+现在不再依赖“记得两边一起改”，而是把不变式写进代码：
+
+- `codex.rs::thread_developer_instructions(digest: Option<&str>)` 是 thread 级 developer
+  载荷的**唯一**构造点，`start_thread()` **无条件**写 `developerInstructions`：
+  - `None`（新开会话，没有可接力历史）→ 只有 `OPERATING_RULES`；
+  - `Some(digest)`（中途切成 codex）→ `OPERATING_RULES` + `\n\n` + digest；
+  - 空 digest 也回落到只有守则，永远不会产出“没有守则”的载荷。
+  → `OPERATING_RULES` 没有能漏掉的分支：两条路径共用同一段代码。
+- 每轮都变的 runtime facts / persona / skills **不进**这个函数，仍走
+  `thread/inject_items`（`role: developer`），并且必须在 `turn/start` **之前**被接收；
+  顺序是 `thread/start` → `thread/inject_items` → `turn/start`，`run_turn()` 里有
+  “ORDER IS LOAD-BEARING” 注释说明为什么不能挪。
+- `config.toml` 里那份守则**保留**，它服务另一条路径：`thread/resume` 成功时不发
+  `developerInstructions`，此时 codex 自己的配置就是写者。于是每条路径都只有一个写者。
+
+钉住它的测试：
+- 单元 `backend::codex::tests::thread_developer_instructions_always_carry_the_operating_rules`
+  —— 三种输入（`None` / 有 digest / 空 digest）都必须含守则，digest 只能出现在守则之后。
+- 集成 `codex_backend_speaks_websocket_and_honours_policy_planes` 的
+  “B1: one developer channel, written in a fixed order” 段 —— 对 fake app-server 的
+  RPC 日志断言一条新会话的线上顺序**恰好**是
+  `thread/start` → `thread/inject_items` → `turn/start`；并断言**没有 digest** 的
+  `thread/start.developerInstructions` 仍含 `OPERATING_RULES`、不含 persona
+  （persona 只允许出现在 inject_items 里），且 `turn/start` 的文本就是用户原话。
+
+仍然存在的风险（刻意留下）：
+- 顺序由**测试**钉住，运行期没有互斥：若将来并发地向同一 thread 发 inject + turn，
+  codex 侧仍假设请求按发送顺序被接受。测试会红的是“代码把它写错”，不是“运行时乱序”。
+- `OPERATING_RULES` 现在有**两份文本渲染**：`config.toml`（TOML 转义，只有单元测试校验
+  转义正确）与 `thread/start`（运行时字符串）。内容同源（同一个常量），但若给守则加
+  反斜杠/三引号，必须同步改 TOML 那一侧。
+- `thread/inject_items` 失败的降级路径（拼回用户消息 + `warn!`）不变：用户会看到一条
+  带机器文本的消息。它只在协议不兼容时出现，且优于静默丢事实；本轮没有改动它。
 
 ### B2. native 的 5 条原则硬编码
 - `agent_loop.rs` 的 `format!` 内联文本，与 `backend/mod.rs:221` 的 `OPERATING_RULES` 内容重叠但不共享。
@@ -311,12 +342,12 @@
 ## 建议排期（按风险/收益）
 
 > 复核后本表**部分失效**：B2 / C1 / A3（预算）/ D1（capabilities 接口 + 生产消费方）/
-> D1b（images 透传到模型）已完成，见上文「复核」。按当前实况，收益最高的是 **B1 的顺序保证**，
-> 其次 **D1c 图片进 journal**（后半条）、C2 / D2。
+> D1b（images 透传到模型）已完成，见上文「复核」；B1（单写者 + 顺序测试）也已完成，见 B1 节。
+> 按当前实况，收益最高的是 **D1c 图片进 journal**（后半条），其次 C2 / D2。
 
 | 优先级 | 缺口 | 理由 | 改动面 |
 |---|---|---|---|
-| ~~P0~~ | ~~B1 codex developer 通道合并~~ | 已缓解：rules+digest 覆盖、persona 走 inject_items | — |
+| ~~P0~~ | ~~B1 codex developer 通道合并~~ | 已修：唯一构造点 `thread_developer_instructions()`，`OPERATING_RULES` 无条件；顺序由集成测试钉住 | — |
 | ~~P1~~ | ~~A2 个人上下文进 TurnPolicy~~ | ✅ 2026-10-28 完成 | `mod.rs` + `agent_loop.rs` |
 | **P1** | B2 native 原则与 OPERATING_RULES 同源 | 低风险，消除漂移 | `agent_loop.rs` |
 | **P2** | C1 TurnReport 扩用量字段 | 可观测性，低风险 | `mod.rs` + 三底座 |

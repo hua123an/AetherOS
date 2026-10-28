@@ -156,6 +156,13 @@ impl CodexRuntime {
         // the handoff digest goes out from `start_thread` as developer
         // instructions. Nothing machine-generated is appended to what the user
         // typed.
+        //
+        // ORDER IS LOAD-BEARING: `thread/start` (rules + digest) →
+        // `thread/inject_items` (this turn's overlay) → `turn/start` (the user's
+        // text). The injected item has to be admitted *before* the turn it
+        // belongs to and after the thread exists, so nothing but the `injected`
+        // bookkeeping below may move in between; the fallback path keeps the
+        // same order by folding the overlay into the prompt instead.
         let overlay = super::runtime_overlay(req, BackendKind::Codex);
         let mut prompt = req.prompt.clone();
         let mut injected = false;
@@ -292,24 +299,29 @@ impl CodexRuntime {
             "approvalPolicy": "never",
             "sandbox": req.policy.sandbox.as_codex_str(),
         });
-        if let Some(digest) =
-            context_digest(&req.session_id, req.policy.digest_budget_chars)
-        {
-            // The handoff belongs on the developer channel. codex injects
-            // `developerInstructions` as a *separate developer message*, so the
-            // user's own turn stays exactly what the user typed — prepending the
-            // digest to the prompt instead made every handoff read as if the
-            // user had said all that machine text themselves.
-            //
-            // This override *replaces* whatever `CODEX_HOME/config.toml` holds,
-            // so the shared operating rules have to ride along or codex loses
-            // them the moment it joins an existing conversation.
-            params["developerInstructions"] = json!(format!("{OPERATING_RULES}\n\n{digest}"));
-            info!(
+        // The handoff belongs on the developer channel. codex injects
+        // `developerInstructions` as a *separate developer message*, so the
+        // user's own turn stays exactly what the user typed — prepending the
+        // digest to the prompt instead made every handoff read as if the user
+        // had said all that machine text themselves.
+        //
+        // This parameter *replaces* whatever `CODEX_HOME/config.toml` holds, so
+        // it is set unconditionally through the one builder that always carries
+        // the operating rules. Setting it only when a digest exists left the
+        // channel with two writers and made "do the rules arrive?" depend on
+        // which of them ran.
+        let digest = context_digest(&req.session_id, req.policy.digest_budget_chars);
+        params["developerInstructions"] = json!(thread_developer_instructions(digest.as_deref()));
+        match digest.as_deref() {
+            Some(digest) => info!(
                 "codex joins session {} with a {} char digest on the developer channel",
                 req.session_id,
                 digest.chars().count()
-            );
+            ),
+            None => info!(
+                "codex starts a fresh thread for {} with the operating rules on the developer channel",
+                req.session_id
+            ),
         }
         let response = conn.request("thread/start", params).await?;
         let id = response
@@ -1054,10 +1066,38 @@ fn provider_signature(spec: Option<&ModelConfig>, policy: &super::TurnPolicy) ->
     for server in &policy.mcp_servers {
         sig.push_str(&format!("\u{1}{}|{}|{:?}", server.name, server.command, server.args));
     }
-    // The operating rules live in config.toml; if they change, the running
-    // app-server must be restarted so the new developer instructions apply.
+    // The operating rules are written into config.toml (the `thread/resume`
+    // path reads them from there); if they change, the running app-server must
+    // be restarted so its config is regenerated.
     sig.push_str(&format!("\u{1}rules:{}", super::OPERATING_RULES.len()));
     sig
+}
+
+/// The **single** writer of codex's thread-level developer channel.
+///
+/// codex treats `thread/start.developerInstructions` as an override: when the
+/// parameter is present it replaces `CODEX_HOME/config.toml`'s
+/// `developer_instructions` wholesale (verified against real codex — the
+/// config.toml copy stops appearing in the rollout). Two writers on one channel
+/// is exactly how the operating rules got dropped, so every `thread/start`
+/// routes through here and the rules are unconditional:
+///
+/// * fresh thread (nothing to hand over) → the rules alone,
+/// * backend switch mid-conversation → the rules followed by the digest.
+///
+/// Prose that changes every turn — runtime facts, persona, skills — must NOT be
+/// added here: `run_turn` sends it as its own `thread/inject_items` developer
+/// message immediately before `turn/start`, and folding it into this string
+/// would both freeze it at thread-start time and duplicate it.
+///
+/// `config.toml` keeps its copy of the rules for the *other* path: a successful
+/// `thread/resume` never sets `developerInstructions`, so there codex's own
+/// config is the writer, and it must stay in place.
+fn thread_developer_instructions(digest: Option<&str>) -> String {
+    match digest {
+        Some(digest) if !digest.is_empty() => format!("{OPERATING_RULES}\n\n{digest}"),
+        _ => OPERATING_RULES.to_string(),
+    }
 }
 
 /// Generates the isolated `CODEX_HOME/config.toml` from the ModelSpec (L1
@@ -1213,6 +1253,28 @@ mod tests {
             sampling_params_by_thinking_level: None,
             prompt_cache: crate::config::PromptCacheMode::Auto,
         }
+    }
+
+    /// B1: one builder, and the operating rules are unconditional. A fresh
+    /// thread has no digest — it must still arrive with OPERATING_RULES on the
+    /// developer channel, because `developerInstructions` *replaces* codex's
+    /// config.toml copy and a second writer is how the rules went missing.
+    #[test]
+    fn thread_developer_instructions_always_carry_the_operating_rules() {
+        let fresh = thread_developer_instructions(None);
+        assert_eq!(fresh, OPERATING_RULES);
+        assert!(fresh.contains("Answer the question that was asked, first."));
+
+        let digest = "[OpenPI 上下文接力]\n用户: 帮我把索引改成增量更新";
+        let handoff = thread_developer_instructions(Some(digest));
+        assert!(
+            handoff.starts_with(OPERATING_RULES),
+            "the rules must stay the prefix of the payload: {handoff}"
+        );
+        assert!(handoff.ends_with(digest));
+
+        // An empty digest must not produce a rules-free payload either.
+        assert_eq!(thread_developer_instructions(Some("")), OPERATING_RULES);
     }
 
     /// 生成的 config.toml 必须是**合法 TOML**：写坏一个引号，codex 直接起不来，

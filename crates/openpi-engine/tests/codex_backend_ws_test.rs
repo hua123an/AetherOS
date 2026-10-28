@@ -680,6 +680,114 @@ async fn codex_backend_speaks_websocket_and_honours_policy_planes() {
         }
     }
 
+    // --- B1: one developer channel, written in a fixed order -----------------
+    // codex has exactly three writes on this channel, and each one has broken
+    // something at some point:
+    //   1. `thread/start.developerInstructions` — operating rules (+ digest).
+    //   2. `thread/inject_items` — this turn's runtime facts / persona / skills.
+    //   3. `turn/start` — the user's own text and nothing else.
+    // 1 must precede 2 (the thread has to exist), 2 must be admitted before 3
+    // (the injected message belongs to the turn that follows it), and the rules
+    // must arrive on 1 even when there is no digest to hand over — otherwise
+    // which writer supplies them depends on the code path.
+    let mark = std::fs::read_to_string(&rpc_log)
+        .map(|log| log.lines().count())
+        .unwrap_or(0);
+    let fresh_policy = TurnPolicy {
+        sandbox: SandboxLevel::DangerFullAccess,
+        max_tool_calls: 0,
+        time_budget_secs: 0,
+        skills_directive: Some("SKILLS: fresh thread".to_string()),
+        persona_directive: Some("PERSONA: be brief".to_string()),
+        personal_directive: None,
+        digest_budget_chars: openpi_engine::backend::DEFAULT_DIGEST_BUDGET,
+        mcp_servers: Vec::new(),
+    };
+    // No journal exists for this session, so `context_digest` has nothing to
+    // hand over: this is the plain "fresh thread" path.
+    let fresh = make_request(
+        "codex-ws-fresh-devchannel",
+        "SKILLS: fresh thread",
+        fresh_policy,
+    );
+    let (used_kind, run) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        runtime.run_turn_routed(&fresh, Some("codex")),
+    )
+    .await
+    .expect("the fresh-thread turn must settle")
+    .expect("the fresh-thread turn must not error");
+    assert_eq!(used_kind, BackendKind::Codex, "a fresh thread must still run");
+    assert!(matches!(run, BackendRun::Completed(_)));
+
+    let log = std::fs::read_to_string(&rpc_log).unwrap();
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .skip(mark)
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["thread/start", "thread/inject_items", "turn/start"],
+        "the developer channel must be written in exactly this order: \
+         thread/start (rules, +digest) → thread/inject_items (this turn's overlay) → \
+         turn/start (the user's text)"
+    );
+
+    let fresh_rules = events
+        .iter()
+        .find(|event| event["kind"] == "thread/start")
+        .and_then(|event| event["data"]["developerInstructions"].as_str())
+        .expect("a fresh thread must still send developerInstructions");
+    assert!(
+        fresh_rules.contains("Answer the question that was asked, first."),
+        "a thread with no digest must still carry OPERATING_RULES on the developer \
+         channel — leaning on config.toml here is the second writer this test exists to \
+         prevent: {fresh_rules}"
+    );
+    assert!(
+        !fresh_rules.contains("[OpenPI 上下文接力]"),
+        "a fresh thread has nothing to hand over: {fresh_rules}"
+    );
+    assert!(
+        !fresh_rules.contains("PERSONA: be brief"),
+        "per-turn prose must not be frozen into the thread-level payload: {fresh_rules}"
+    );
+
+    let injected = events
+        .iter()
+        .find(|event| event["kind"] == "thread/inject_items")
+        .expect("the per-turn overlay must be injected before the turn");
+    assert_eq!(
+        injected["data"]["role"].as_str(),
+        Some("developer"),
+        "the overlay must ride the developer channel, not the user's message"
+    );
+    let overlay_text = injected["data"]["text"].as_str().unwrap_or("");
+    assert!(
+        overlay_text.contains("Runtime facts for this turn"),
+        "the overlay must carry the runtime facts: {overlay_text}"
+    );
+    assert!(
+        overlay_text.contains("PERSONA: be brief"),
+        "the persona belongs to the per-turn channel: {overlay_text}"
+    );
+
+    let fresh_turn = events
+        .iter()
+        .find(|event| event["kind"] == "turn/start")
+        .and_then(|event| event["data"]["text"].as_str())
+        .unwrap_or("");
+    assert_eq!(
+        fresh_turn.trim(),
+        "SKILLS: fresh thread",
+        "the user's message must be exactly what they typed"
+    );
+
     // --- Sweep: no user turn in the whole run carries machine text -----------
     // The overlay rides `thread/inject_items` and the digest rides
     // `developerInstructions`; neither may ever show up inside a turn's input,
