@@ -1583,6 +1583,18 @@ pub async fn handle_app_op(
             ))
         }
 
+        // Agent backend switch (pi / codex / native)
+        "agent_backend_status" => Ok(ServerMessage::ok(id, crate::agent_backend::status())),
+        "agent_backend_set" => {
+            let choice = op
+                .get("backend")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let status = crate::agent_backend::set(&choice)?;
+            Ok(ServerMessage::ok(id, status))
+        }
+
         // LAN link — the phone's pairing flow
         "lan_status" => Ok(ServerMessage::ok(id, crate::lan::pairing_status(storage))),
         "lan_begin_pairing" => {

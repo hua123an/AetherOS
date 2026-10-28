@@ -1,3 +1,4 @@
+pub mod agent_backend;
 pub mod app_ops;
 pub mod cloud_sync;
 pub mod decision;
