@@ -13,6 +13,14 @@
 `"prompt"` 分支只读 `message`，`images` 全仓无人消费，任何底座下附加的图片都被静默丢弃。
 这一轮把链路打通，并把「做不到」改成**说出来**：
 
+- **端到端验收（新 `scripts/smoke-images.sh` / `yarn smoke:images`）**：隔离 HOME + 隔离 socket +
+  本机假上游（`python http.server` 记下每次 `POST /v1/chat/completions` 的 body，按 SSE 回一句话），
+  于是断言的是**模型真会收到的字节流**：一轮带图对话的 user 消息 `parts = [image_url, text]`
+  （图在前、文本最后），base64 与发出的**逐字节一致**（96 字符），纯文本轮次里没有任何 `image_url`。
+  这类洞单测看不出来 —— `agent_loop` 的单测直接构造 `ChatMessage`、`llm_client` 的单测直接调
+  `build_request_body`，"daemon 收到 `images` 之后到底发没发出去"只有跑真二进制才看得见。
+  顺带发现 **native 轮次从不发 `turn_usage`**（详见 `docs/backend-abstraction-gaps.md` C1）。
+
 - **daemon 解析**（新 `crates/openpi-daemon/src/prompt_images.rs`）：`parse_images()` 吃三种常见
   形状（桌面 `ImageContent`、agent-SDK 的 `source:{media_type,data}`、`{dataBase64,mediaType}`），
   剥 `data:` 前缀、以其中的 mime 为准；跳过 document / 非 `image/*` / 空 / >8MB / 超出 8 张的部分。

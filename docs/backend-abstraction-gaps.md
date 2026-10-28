@@ -81,6 +81,15 @@
 - 丢失：token 用量、工具调用次数、缓存命中率、模型实际 id、耗时。
 - codex 的 `pump_turn` 内部统计了 `tool_calls`（仅用于预算判断），不外报。
 - 影响：用量/成本面板对三个底座的口径不可比。
+- **2026-10-29 实测新证据（比上面更刺眼）**：`turn_usage` 事件只在
+  `agent_loop.rs:596` 那条「路由到外部底座」的 `BackendRun::Completed` 分支里发；native 在
+  `backend/mod.rs:688` 是 `BackendRun::Unavailable`，它的轮次根本不进那条分支，**所以 native 从不发
+  `turn_usage`** —— 而 native 是默认底座。用量并非没有：native 每步都写进 journal
+  （`append_assistant_message(..., in_tok, out_tok, cache_read, ...)`，`agent_loop.rs:842`），
+  只是没往事件通道上抬。证据是 `scripts/smoke-images.sh` 的隔离探针：一轮带图对话收齐了
+  `rpc_ready / message_start / message_update / message_end / turn_end / agent_settled`，
+  唯独没有 `turn_usage`（codex 冒烟能收到，因为 codex 走的是外部分支）。
+  → 修法：native 侧按步累加后在收尾处发同一形状的 `turn_usage`，与外部底座共用一处构造。
 
 ### C2. 事件词汇表不统一
 - codex：`tool_execution_start` / `message_update` + `assistantMessageEvent` 嵌套
