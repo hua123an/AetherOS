@@ -209,11 +209,11 @@ import { TurnProgressRow } from "./turn-progress-row";
 import { ContextInspector } from "../inspector/context-inspector";
 import { WorkspacePanelControls, supportsContextInspector, supportsMainNavigation } from "./panel-controls";
 import { ComposerPredictions } from "./composer-predictions";
+import "../crew/crew.css";
+import { expandMentions, mentionCandidates as buildMentionCandidates } from "../../../lib/mentions";
+import { collapseDuplicateUserTurns, withOptimisticMessage } from "../../../lib/feed-dedupe";
 import { ChatStatusBar } from "./chat-status-bar";
 import {
-		AgentWorkingActivityCard,
-		AgentDecisionPromptCard,
-	AgentExecutionOverviewCard,
 	AgentOutcomeCard,
 	parseAgentOutcome,
 	AnswerBriefCard,
@@ -633,6 +633,10 @@ export function ReferenceWorkspacePreview({
 const [contextPickerOpen, setContextPickerOpen] = useState(false);
 	const [modelMenuOpen, setModelMenuOpen] = useState(false);
 	const [slashOpen, setSlashOpen] = useState(false);
+	// 对话内多 agent 调度：@ 单个 / @所有人
+	const [mentions, setMentions] = useState<{ label: string; model: string }[]>([]);
+	const [mentionQuery, setMentionQuery] = useState<{ query: string; start: number } | null>(null);
+	const [mentionIndex, setMentionIndex] = useState(0);
 
 	useEffect(() => {
 		if (!modelMenuOpen) return;
@@ -782,7 +786,10 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 			? instanceTitle(selectedInstance, conversationTitles[selectedInstance.id])
 			: "新对话";
 	const storedMessages = conversation?.messages ?? [];
-	const messages = optimisticMessage ? [...storedMessages, optimisticMessage] : storedMessages;
+	// 乐观消息只在日志尚未落盘时显示；重复投递的用户消息也只保留一条。
+	const messages = collapseDuplicateUserTurns(
+		withOptimisticMessage(storedMessages, optimisticMessage),
+	);
 	const isWorking = Boolean(conversation?.state?.isStreaming || sending || optimisticMessage || runningTools.length > 0);
 
 	const currentModelName = conversation?.state?.model?.name || conversation?.state?.model?.id;
@@ -945,12 +952,15 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 							: message;
 				pendingRecalled = undefined;
 
+				// 只有真的「有内容」的 assistant 消息才渲染成气泡。
+				// 只带工具调用的中间消息由下面的 action chain 表达；空文本 + 空推理的
+				// 消息如果也渲染，就只剩一个「OpenPI Personal Agent」空壳气泡。
 				if (
 					text ||
 					reasoning ||
 					contentImages(message.content).length > 0 ||
 					message.errorMessage ||
-					(isWorking && isLastAssistantMessage && toolCallBlocks.length === 0)
+					(message.recalledMemories?.length ?? 0) > 0
 				) {
 					flushActions();
 					items.push({
@@ -1775,6 +1785,27 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 		draftInput.current?.focus();
 	}
 
+	const mentionCandidates = useMemo(
+		() => buildMentionCandidates(modelOptions, mentionQuery?.query ?? ""),
+		[mentionQuery, modelOptions],
+	);
+
+	const applyMention = (candidate: { label: string; model: string; all: boolean }): void => {
+		const active = mentionQuery;
+		if (!active) return;
+		const label = candidate.all ? "所有人" : candidate.label;
+		setDraft(`${draft.slice(0, active.start)}@${label} `);
+		setMentionQuery(null);
+		setMentionIndex(0);
+		setMentions((previous) =>
+			expandMentions(
+				[...previous.map((item) => ({ ...item, all: false })), candidate],
+				modelOptions,
+			),
+		);
+		requestAnimationFrame(() => draftInput.current?.focus());
+	};
+
 	const sendComposer = async (
 		sender: (message: string, images: ImageContent[], documents: DocumentAttachment[]) => Promise<void> | void,
 	): Promise<void> => {
@@ -1819,6 +1850,26 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 		const message = draft.trim();
 		if ((!message && attachments.length === 0 && documents.length === 0) || isWorking) return;
 		const activeKey = selectedInstanceId ?? "__new_draft__";
+		// @ 了 agent：这条消息不进单 agent 的 turn，而是分发给被 @ 的模型，
+		// 它们的回答由 daemon 写回本对话的会话日志。
+		if (mentions.length > 0) {
+			if (!selectedInstanceId) {
+				setAttachmentNotice("先选择或新建一个对话，再 @ agent。");
+				return;
+			}
+			const targets = mentions;
+			setDraft("");
+			setMentions([]);
+			setMentionQuery(null);
+			draftStore.clearDraft(activeKey);
+			try {
+				await desktopApi.conversationDispatch(selectedInstanceId, message, targets);
+			} catch (caught) {
+				setDraft(message);
+				setAttachmentNotice(`调度失败，草稿已保留：${caught instanceof Error ? caught.message : String(caught)}`);
+			}
+			return;
+		}
 		if (message.startsWith("/") && attachments.length === 0 && documents.length === 0 && (await handleLocalSlash(message))) {
 			draftStore.clearDraft(activeKey);
 			setDraft("");
@@ -1868,12 +1919,9 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 			>
 
 				<aside id="workspace-sidebar" className="pa-sidebar" inert={!mainNavigationOpen} aria-hidden={!mainNavigationOpen}>
-					{/* macOS Window Controls */}
-					{isMacOS && <div className="pa-window-controls">
-						<span className="pa-dot red" />
-					<span className="pa-dot yellow" />
-					<span className="pa-dot green" />
-				</div>}
+					{/* macOS: spacer under the NATIVE traffic lights (titleBarStyle Overlay
+					    renders the real controls); never draw fake ones here. */}
+					{isMacOS && <div className="pa-window-controls" aria-hidden="true" />}
 
 				{/* Brand Header */}
                 {onToggleSidebar && (
@@ -2278,18 +2326,6 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 								return (
 									<div className="reference-message-row actions" key={item.id}>
 										<div className="reference-activity-chain-wrap">
-											{isWorking && isLastActions && (
-												<AgentWorkingActivityCard
-													goal={activeGoal.title}
-													intent="根据长程目标推演架构约束，调度受控执行网关"
-													decision="保持 Execution Core 零污染，通过统一安全网关分发执行"
-													activities={[
-														{ title: "检查网关预算与超时限额 (≤60s)", status: "completed" },
-														{ title: "执行代码分析与上下文巡检", status: runningTools.length > 0 ? "running" : "completed" },
-														{ title: "双盲质量评审与不变量校验", status: "pending" },
-													]}
-												/>
-											)}
 											{item.reasoning && (
 												<ReasoningBlock reasoning={item.reasoning} isWorking={isWorking && isLastActions} />
 											)}
@@ -2588,6 +2624,22 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 							))}
 						</div>
 					)}
+					{mentionQuery && mentionCandidates.length > 0 && (
+						<div className="reference-mention-menu" role="listbox" aria-label="选择 agent">
+							{mentionCandidates.map((candidate, index) => (
+								<button
+									type="button"
+									key={candidate.model}
+									className={index === mentionIndex ? "active" : ""}
+									onMouseEnter={() => setMentionIndex(index)}
+									onClick={() => applyMention(candidate)}
+								>
+									<span>{candidate.all ? "@所有人" : `@${candidate.label}`}</span>
+									<em>{candidate.all ? `全部 ${modelOptions.length} 个模型` : candidate.model}</em>
+								</button>
+							))}
+						</div>
+					)}
 					{slashOpen && slashItems.length > 0 && (
 						<div className="reference-slash-menu" role="listbox" aria-label="斜杠命令">
 							{slashItems.map((item, index) => (
@@ -2608,8 +2660,8 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 							threadId={conversation?.instance.id === selectedInstanceId ? selectedInstanceId : undefined}
 							sessionId={conversation?.instance.id === selectedInstanceId ? (conversation?.state?.sessionId || conversation?.instance.sessionId) : undefined}
 							messages={storedMessages}
-							provider={conversation?.state?.model?.provider}
-							modelId={conversation?.state?.model?.id}
+							provider={conversation?.state?.model?.provider || currentModel?.provider}
+							modelId={conversation?.state?.model?.id || currentModel?.id}
 							draft={draft}
 							blocked={isWorking || attachments.length > 0 || documents.length > 0 || slashOpen || activeView !== "chat"}
 							onAccept={(text) => { setDraft(text); draftInput.current?.focus(); }}
@@ -2619,9 +2671,43 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 							placeholder="有什么可以帮你的吗？"
 						rows={1}
 						value={draft ?? ""}
-						onChange={(event) => setDraft(event.target.value)}
+						onChange={(event) => {
+							const value = event.target.value;
+							setDraft(value);
+							// 行尾的 @xxx 触发 agent 选择菜单（中文名也认）。
+							const match = /(^|\s)@([^\s@]*)$/.exec(value);
+							if (match && modelOptions.length > 0) {
+								setMentionQuery({ query: match[2], start: value.length - match[2].length - 1 });
+								setMentionIndex(0);
+							} else if (mentionQuery) {
+								setMentionQuery(null);
+							}
+						}}
 						onPaste={handlePaste}
 						onKeyDown={(event) => {
+							if (mentionQuery && mentionCandidates.length > 0) {
+								if (event.key === "ArrowDown") {
+									event.preventDefault();
+									setMentionIndex((current) => (current + 1) % mentionCandidates.length);
+									return;
+								}
+								if (event.key === "ArrowUp") {
+									event.preventDefault();
+									setMentionIndex((current) => (current - 1 + mentionCandidates.length) % mentionCandidates.length);
+									return;
+								}
+								if (event.key === "Enter" || event.key === "Tab") {
+									event.preventDefault();
+									applyMention(mentionCandidates[mentionIndex] ?? mentionCandidates[0]);
+									return;
+								}
+								if (event.key === "Escape") {
+									event.preventDefault();
+									event.stopPropagation();
+									setMentionQuery(null);
+									return;
+								}
+							}
 							if (slashOpen && slashItems.length > 0) {
 								if (event.key === "ArrowDown") {
 									event.preventDefault();

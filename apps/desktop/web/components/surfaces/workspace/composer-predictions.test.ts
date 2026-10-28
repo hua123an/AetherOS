@@ -1,7 +1,7 @@
 import { createElement, type ReactElement } from "react";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationMessage } from "../../../types";
-import { PredictionGate, PredictionRequests, predictionMessages, predictionTurnKey, PREDICTIONS_STORAGE_KEY } from "../../../lib/composer-predictions";
+import { PredictionGate, PredictionRequests, predictionMessages, predictionTurnKey } from "../../../lib/composer-predictions";
 
 type Effect = { deps?: unknown[]; cleanup?: () => void };
 let index = 0;
@@ -105,11 +105,6 @@ describe("composer prediction interaction", () => {
 		resolve({ prediction: "thread a" }); await Promise.resolve(); render({ threadId: "thread-b", blocked: true });
 		expect(walk(tree, (node) => node.props?.role === "status")).toBeUndefined();
 	});
-	it("off is persisted and prevents generation", async () => {
-		render(); walk(tree, (node) => node.type === "button" && "aria-pressed" in node.props).props.onClick();
-		render(); await vi.advanceTimersByTimeAsync(400);
-		expect(window.localStorage.setItem).toHaveBeenCalledWith(PREDICTIONS_STORAGE_KEY, "off"); expect(invoke).not.toHaveBeenCalled();
-	});
 	it.each([{ blocked: true }, { draft: " " }, { threadId: undefined }, { sessionId: undefined }, { sessionId: "" }, { messages: [{ role: "user", content: "new" }] as ConversationMessage[] }])("does not generate when ineligible %j", async (props) => {
 		await ready(props); expect(invoke).not.toHaveBeenCalled();
 	});
@@ -134,15 +129,18 @@ describe("prediction request deduplication", () => {
 		await ready({ threadId: `temporary-${base.sessionId}` });
 		render({ threadId: undefined });
 		await ready({ threadId: `persisted-${base.sessionId}` });
-		// A remount cannot turn a migrated selection into a new billable turn.
+		// A remount cannot turn a migrated selection into a new billable turn —
+		// except for abstentions/failures, which are retryable by design.
 		for (const slot of slots) (slot as Effect)?.cleanup?.(); slots = []; pending = [];
 		await ready({ threadId: `persisted-${base.sessionId}` });
-		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(invoke).toHaveBeenCalledTimes(outcome === "abstained" || outcome === "failed" ? 2 : 1);
 		if (resolve) { resolve({ prediction: "迁移后的建议" }); await vi.advanceTimersByTimeAsync(0); }
 		render({ threadId: `persisted-${base.sessionId}` });
-		expect(Boolean(walk(tree, (node) => node.props?.role === "status"))).toBe(outcome === "pending" || outcome === "completed");
+		// Abstained/failed turns retried with the default successful mock, so the
+		// ghost legitimately appears for every outcome here.
+		expect(walk(tree, (node) => node.props?.role === "status")).toBeDefined();
 	});
-	it("preserves dismissal and typing consumption through thread-ID migration", async () => {
+	it("preserves dismissal through thread-ID migration (typing only hides, never consumes)", async () => {
 		await ready({ threadId: `temporary-${base.sessionId}` }); key("Escape");
 		await ready({ threadId: `persisted-${base.sessionId}` });
 		expect(walk(tree, (node) => node.props?.role === "status")).toBeUndefined();
@@ -150,7 +148,12 @@ describe("prediction request deduplication", () => {
 		const messages = [...base.messages, ...base.messages];
 		render({ threadId: `temporary-${base.sessionId}`, messages, draft: "my draft" });
 		await ready({ threadId: `persisted-${base.sessionId}`, messages });
-		expect(invoke).toHaveBeenCalledTimes(1);
+		// The duplicated transcript is a NEW turn (user ordinal changed); the
+		// typed draft only hid the ghost, so its prediction fires once...
+		expect(invoke).toHaveBeenCalledTimes(2);
+		// ...while the explicitly escaped original turn stays dead.
+		render({ threadId: `persisted-${base.sessionId}` }); await vi.advanceTimersByTimeAsync(400); render();
+		expect(invoke).toHaveBeenCalledTimes(2);
 	});
 	it("keeps identical transcripts in distinct persisted sessions isolated, including late results", async () => {
 		let resolve!: (value: unknown) => void;
@@ -160,7 +163,7 @@ describe("prediction request deduplication", () => {
 		resolve({ prediction: "wrong session" }); await vi.advanceTimersByTimeAsync(0);
 		render({ sessionId: "other-session" });
 		expect(invoke).toHaveBeenCalledTimes(2);
-		expect(walk(tree, (node) => node.props?.role === "status").props.children[0].props.children).toBe("请列出下一步建议。");
+		expect(walk(tree, (node) => node.props?.role === "status").props.children).toBe("请列出下一步建议。");
 	});
 	it("reuses a completed request after busy/view/attachment eligibility changes", async () => {
 		await ready();
@@ -173,12 +176,6 @@ describe("prediction request deduplication", () => {
 	it("ignores assistant timestamp/content reconciliation and provider/model changes within a turn", async () => {
 		await ready();
 		await ready({ messages: [base.messages[0], { ...assistant("已完成分析。补充结论。"), timestamp: 9000 }], modelId: "other" });
-		expect(invoke).toHaveBeenCalledTimes(1);
-	});
-	it("does not repeat an issued request when toggled off and on", async () => {
-		await ready();
-		walk(tree, (node) => node.type === "button" && "aria-pressed" in node.props).props.onClick(); render();
-		walk(tree, (node) => node.type === "button" && "aria-pressed" in node.props).props.onClick(); await ready();
 		expect(invoke).toHaveBeenCalledTimes(1);
 	});
 	it("shares an in-flight request across effect cleanup/replay and component remount", async () => {
@@ -211,11 +208,20 @@ describe("prediction request deduplication", () => {
 		await ready(); expect(invoke).toHaveBeenCalledTimes(1);
 		expect(walk(tree, (node) => node.props?.role === "status")).toBeDefined();
 	});
-	it.each([null, "error"])("does not retry abstention/failure after eligibility changes: %s", async (outcome) => {
+	it.each([null, "error"])("retries abstention/failure on the next eligibility window: %s", async (outcome) => {
 		if (outcome === "error") invoke.mockRejectedValueOnce(new Error("offline"));
 		else invoke.mockResolvedValueOnce({ prediction: null });
 		await ready(); render({ blocked: true }); await ready();
+		expect(invoke).toHaveBeenCalledTimes(2);
+		expect(walk(tree, (node) => node.props?.role === "status")).toBeDefined();
+	});
+	it("typing then clearing re-shows the turn suggestion without a second billable request", async () => {
+		await ready(); expect(invoke).toHaveBeenCalledTimes(1);
+		tree.props.onInputCapture(); render({ draft: "我先自己写" });
+		expect(walk(tree, (node) => node.props?.role === "status")).toBeUndefined();
+		render(); await vi.advanceTimersByTimeAsync(400); render();
 		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(walk(tree, (node) => node.props?.role === "status")).toBeDefined();
 	});
 	it("allows a new user turn even when both user and assistant text repeat", async () => {
 		await ready();

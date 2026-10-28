@@ -101,24 +101,14 @@ body,
 	color: var(--text) !important;
 }
 
-/* macOS Window Controls */
+/* macOS: reserves space under the NATIVE traffic lights (titleBarStyle Overlay)
+   and gives the top-left corner a drag region. The dots themselves come from
+   the system — do not draw fake ones. */
 .pa-window-controls {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	padding: 2px 4px 14px;
+	height: 28px;
+	flex-shrink: 0;
 	-webkit-app-region: drag;
 }
-
-.pa-dot {
-	width: 12px;
-	height: 12px;
-	border-radius: 50%;
-	display: inline-block;
-}
-.pa-dot.red { background: #ff5f56; border: 1px solid #e0443e; }
-.pa-dot.yellow { background: #ffbd2e; border: 1px solid #dea123; }
-.pa-dot.green { background: #27c93f; border: 1px solid #1aab29; }
 
 /* Brand Header */
 .pa-brand-header {

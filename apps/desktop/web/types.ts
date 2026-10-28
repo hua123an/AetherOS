@@ -407,16 +407,6 @@ export interface AvailableModel {
 	maxTokens?: number;
 }
 
-/** A single status-bar segment rendered by the desktop status bar / usage card. */
-export interface StatusSegment {
-	id: string;
-	label: string;
-	value: string;
-	hint?: string;
-	progress?: number;
-	tone?: "normal" | "warn" | "error";
-}
-
 /** Auth status for one provider, surfaced by get_provider_auth_status. */
 export interface ProviderAuthStatus {
 	provider: string;

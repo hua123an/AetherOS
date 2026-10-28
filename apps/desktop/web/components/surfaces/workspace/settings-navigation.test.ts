@@ -34,9 +34,10 @@ describe("settings exclusive navigation", () => {
     expect(html).toMatch(/<aside id="workspace-sidebar"[^>]*inert=""[^>]*aria-hidden="true"/);
     expect(html).not.toContain('class="pa-sidebar-restore-bar"');
     expect(html).not.toContain('aria-label="展开侧边栏"');
-    expect(html.match(/role="tab"/g)).toHaveLength(7);
+    expect(html.match(/role="tab"/g)).toHaveLength(8);
     expect(html).toContain("常规偏好");
     expect(html).toContain("安全与认证");
+    expect(html).toContain("执行底座");
   });
   it.each(["today", "chat", "projects", "git", "activity"])("preserves both main-navigation states on return to %s", view => {
     for (const sidebarOpen of [true, false]) {

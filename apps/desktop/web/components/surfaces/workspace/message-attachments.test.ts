@@ -16,9 +16,12 @@ const props: ComponentProps<typeof ReferenceWorkspacePreview> = {
 };
 
 describe("workspace message attachments", () => {
-	it("only renders decorative window controls on macOS", () => {
+	it("reserves space for native macOS traffic lights but never draws fake ones", () => {
 		const html = renderToStaticMarkup(createElement(ReferenceWorkspacePreview, props));
 		expect(html.includes('class="pa-window-controls"')).toBe(isMacOS);
+		expect(html.includes("pa-dot red")).toBe(false);
+		expect(html.includes("pa-dot yellow")).toBe(false);
+		expect(html.includes("pa-dot green")).toBe(false);
 	});
 
 	it("shows attachment-only pending documents in the actual chat feed without exposing their body", () => {

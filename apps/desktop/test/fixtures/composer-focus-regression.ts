@@ -1,12 +1,12 @@
 // Browser-only regression against the real workspace + ComposerPredictions.
 // Open composer-focus-regression.html on Vite. Native browser automation calls
-// prepare(width), clicks the textarea, Shift+Tabs to Predictions, Tabs back to
-// the textarea, Tabs to the toolbar, then clicks outside; verify each phase.
+// prepare(width), clicks the textarea, Tabs back to the textarea, Tabs to the
+// toolbar, then clicks outside; verify each phase.
 // Synthetic focus()/KeyboardEvents alone deliberately cannot pass this suite.
 const frame = document.querySelector<HTMLIFrameElement>("#viewport")!;
 const results = document.querySelector<HTMLPreElement>("#results")!;
 const widths = [800, 320] as const;
-const phases = ["normal", "mouse", "tab-predictions", "keyboard", "tab-control", "blurred"] as const;
+const phases = ["normal", "mouse", "keyboard", "tab-control", "blurred"] as const;
 type Phase = typeof phases[number];
 const records: { width: number; phase: Phase; passed: boolean; border: string; shadow: string; focusVisible: boolean; active: string; composerWidth: number }[] = [];
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 260));
@@ -75,9 +75,8 @@ async function initialize() {
       } else if (phase === "keyboard") {
         assert(modality === "keyboard" && tabTarget !== input && active === input && focusVisible, "必须由真实 Tab 进入输入框且显示焦点");
         assert(outer.borderTopColor !== color("--border"), "键盘焦点不能与普通状态相同");
-      } else if (phase === "tab-control" || phase === "tab-predictions") {
-        assert(modality === "keyboard" && active.tagName === "BUTTON" && composer.contains(active) && active.matches(":focus-visible"), "Tab 必须进入可见的真实按钮");
-        assert(phase === "tab-predictions" ? wrapper.contains(active) : !wrapper.contains(active), "Tab 顺序错误");
+      } else if (phase === "tab-control") {
+        assert(modality === "keyboard" && active.tagName === "BUTTON" && composer.contains(active) && !wrapper.contains(active) && active.matches(":focus-visible"), "Tab 必须进入工具栏的真实按钮");
         const style = win.getComputedStyle(active);
         assert(style.outlineStyle !== "none" && Number.parseFloat(style.outlineWidth) > 0, "按钮键盘焦点不可见");
       } else {

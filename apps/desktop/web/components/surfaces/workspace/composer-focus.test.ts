@@ -43,14 +43,14 @@ describe("composer focus chrome contract (native browser coverage in test/fixtur
     const wrapper = declarations(predictions, ".composer-predictions");
     expect(wrapper).toContain("min-width: 0");
     expect(wrapper).not.toMatch(/(?:border|outline|box-shadow)\s*:/);
-    expect(declarations(predictions, ".composer-predictions button:focus-visible")).toContain("outline: 2px solid var(--accent");
+    expect(declarations(predictions, ".composer-ghost")).toContain("pointer-events: none");
   });
   it("requires native mouse/Tab coverage on the real workspace at both widths", () => {
     const fixture = read("../../../../test/fixtures/chat-viewport.tsx");
     const regression = read("../../../../test/fixtures/composer-focus-regression.ts");
     expect(fixture).toContain("<ReferenceWorkspacePreview");
     expect(regression).toContain("[800, 320]");
-    expect(regression).toContain('["normal", "mouse", "tab-predictions", "keyboard", "tab-control", "blurred"]');
+    expect(regression).toContain('["normal", "mouse", "keyboard", "tab-control", "blurred"]');
     expect(regression).toContain("event.isTrusted");
     expect(regression).toContain('event.key === "Tab"');
     expect(regression).toContain('style.boxShadow === "none"');

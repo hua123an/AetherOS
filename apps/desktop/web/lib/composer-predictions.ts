@@ -1,7 +1,6 @@
 import type { ConversationMessage } from "../types";
 import { contentText, visibleMessageText } from "./helpers";
 
-export const PREDICTIONS_STORAGE_KEY = "openpi:composer-predictions";
 export interface PredictionMessage { role: "user" | "assistant"; content: string }
 export interface PredictionRequest { provider: string; modelId: string; messages: PredictionMessage[] }
 
@@ -39,9 +38,10 @@ export async function requestPrediction(request: PredictionRequest): Promise<str
 	return typeof text === "string" && text.trim() && [...text].length <= 500 ? text.trim() : null;
 }
 
-/** Renderer-session single flight, including completed/failed attempts. A local
- * effect cleanup must not permit another billable request for the same turn.
- * Keep pending entries pinned; bound only the settled history. No persistence. */
+/** Renderer-session single flight. Successful predictions are cached per turn
+ * (a remount cannot re-bill); an abstention/failure (null) is evicted on
+ * settle so a later eligibility window may retry instead of caching dead
+ * silence. Keep pending entries pinned. No persistence. */
 export class PredictionRequests {
 	private entries = new Map<string, { promise: Promise<string | null>; settled: boolean }>();
 	private send: typeof requestPrediction;
@@ -54,10 +54,15 @@ export class PredictionRequests {
 		const existing = this.entries.get(key);
 		if (existing) return existing.promise;
 		const entry = { promise: Promise.resolve(null) as Promise<string | null>, settled: false };
-		entry.promise = Promise.resolve().then(() => this.send(payload)).catch(() => null).finally(() => {
+		entry.promise = Promise.resolve().then(() => this.send(payload)).catch(() => null).then((text) => {
 			entry.settled = true;
+			if (!text) {
+				if (this.entries.get(key) === entry) this.entries.delete(key);
+				return null;
+			}
 			const settled = [...this.entries].filter(([, value]) => value.settled);
 			for (const [oldKey] of settled.slice(0, Math.max(0, settled.length - this.historyLimit))) this.entries.delete(oldKey);
+			return text;
 		});
 		this.entries.set(key, entry);
 		return entry.promise;

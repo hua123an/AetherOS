@@ -96,7 +96,7 @@ describe("settings information hierarchy", () => {
 	it("keeps every settings destination including security reachable and selected", () => {
 		for (const tab of ["general", "persona", "models", "extensions", "security", "lan", "about"] as SettingsTabId[]) {
 			const html = renderToStaticMarkup(createElement(SettingsSidebar, { activeTab: tab, onSelectTab: () => {} }));
-			expect(html.match(/role="tab"/g)).toHaveLength(7);
+			expect(html.match(/role="tab"/g)).toHaveLength(8);
 			expect(html.match(/aria-selected="true"/g)).toHaveLength(1);
 			expect(html).toContain("安全与认证");
 			expect(html).toContain("局域网遥控");

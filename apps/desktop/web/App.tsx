@@ -848,6 +848,14 @@ export function App() {
 				});
 				return;
 			}
+			// 对话内 @ 调度：每个被 @ 的 agent 的回答已经写进本对话的会话日志，
+			// 收到事件后重新拉取即可按原顺序显示（用户消息 → 各 agent 回答）。
+			if (eventType === "dispatch_member_done" || eventType === "dispatch_done") {
+				void desktopApi.getConversation(payload.instanceId).then((next) => {
+					if (selectedInstanceIdRef.current === payload.instanceId) setConversation(next);
+				});
+				return;
+			}
 			if (eventType === "rpc_ready") {
 				setStreamConnectedInstanceId(payload.instanceId);
 				return;
@@ -1469,6 +1477,8 @@ export function App() {
 	const conversationList = useMemo(() => {
 		const normalized = chatQuery.trim().toLowerCase();
 		const filtered = snapshot.instances.filter((instance) => {
+			// 群聊成员的独立会话只服务群线程，不该混进普通会话列表。
+			if (instance.id.startsWith("crew-session-")) return false;
 			return (
 				!normalized ||
 				`${instanceTitle(instance, conversationTitles[instance.id])} ${instance.cwd}`

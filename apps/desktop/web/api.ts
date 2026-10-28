@@ -41,7 +41,6 @@ import type {
 	ModelProviderConfig,
 	PortProcessInfo,
 	ProviderPingResult,
-	StatusSegment,
 	SystemTelemetryData,
 	TaskDefinition,
 	TaskRun,
@@ -211,9 +210,9 @@ export const desktopApi = {
 	getProviderBalance: (provider: string) =>
 		call<{ currency: string; totalBalance: number } | null>("get_provider_balance", { provider }),
 	getSessionTodo: (instanceId: string) => call<TodoState | null>("get_session_todo", { instanceId }),
-	getStatusSegments: (instanceId: string) => call<StatusSegment[]>("get_status_segments", { instanceId }),
+	// Real journal entries (last N), not a stub: each row is
+	// `{ seq, timestamp, type, role, summary, truncated }`.
 	getSessionEvents: (instanceId: string, limit = 20) => call<any[]>("get_session_events", { instanceId, limit }),
-	getSessionTaskState: (instanceId: string) => call<any>("get_session_task_state", { instanceId }),
 	getConversationModels: (instanceId: string) =>
 		call<ConversationModelOption[]>("get_conversation_models", { instanceId }),
 	getConversationCapabilities: (instanceId: string) =>
@@ -259,8 +258,6 @@ const res = isMacOS
 		call<boolean>("steer_conversation", { instanceId, message, images }),
 	followUpConversation: (instanceId: string, message: string, images: ImageContent[] = []) =>
 		call<boolean>("follow_up_conversation", { instanceId, message, images }),
-	clearConversationQueue: (instanceId: string) =>
-		call<{ steering: string[]; followUp: string[] }>("clear_conversation_queue", { instanceId }),
 	abortConversation: (instanceId: string, reason?: string) => call<boolean>("abort_conversation", { instanceId, reason }),
 	compactConversation: (instanceId: string, customInstructions?: string) =>
 		call<unknown>("compact_conversation", { instanceId, customInstructions }),
@@ -321,6 +318,11 @@ const res = isMacOS
 			call<{ success: boolean }>("dismiss_action_card", { id }),
 		executeActionCard: (id: string) =>
 			call<{ success: boolean; message: string; tokensUsed?: number; durationMs?: number }>("execute_action_card", { id }),
+
+	// 对话内多 agent 调度：@ 单个 / @所有人，回答写回当前对话的日志
+	conversationDispatch: (conversationId: string, text: string, mentions: { model: string; label: string }[]) =>
+		call<{ accepted: boolean }>("conversation_dispatch", { conversationId, text, mentions }),
+
 	// 让「个人层主动执行」真正穿透统一网关（受权限 / 预算 / 熔断约束）
 	executeThroughGateway: (context: string, action = "proactive:card", isReadOnly = true) =>
 		call<{ success: boolean; message: string; tokensUsed: number; durationMs: number }>(
@@ -648,6 +650,11 @@ const res = isMacOS
 	lanBeginPairing: () => call<{ code: string; expiresInSec: number }>("lan_begin_pairing"),
 	lanSetEnabled: (enabled: boolean) => call<LanStatus>("lan_set_enabled", { enabled }),
 	lanRevokeDevices: () => call<{ revoked: boolean }>("lan_revoke_devices"),
+
+	// ── Agent backend (pi / codex / native) ─────────────────────────────────
+	agentBackendStatus: () => call<AgentBackendStatus>("agent_backend_status"),
+	agentBackendSet: (backend: string) =>
+		call<AgentBackendStatus>("agent_backend_set", { backend }),
 
 	// ── Kernel Runtime Hot-Update & Diagnostics ──────────────────────────────
 	getRuntimeInfo: () => call<RuntimeInfo>("runtime_get_info"),

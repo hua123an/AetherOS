@@ -8,7 +8,15 @@ import {
 	UserRound,
 } from "../../../icons";
 
-export type SettingsTabId = "general" | "persona" | "models" | "extensions" | "security" | "lan" | "about";
+export type SettingsTabId =
+	| "general"
+	| "persona"
+	| "models"
+	| "extensions"
+	| "security"
+	| "backend"
+	| "lan"
+	| "about";
 
 interface SettingsSidebarProps {
 	activeTab: SettingsTabId;
@@ -87,6 +95,17 @@ export const SettingsSidebar = ({
 				</button>
 
 				<button
+				type="button"
+				role="tab"
+				aria-selected={activeTab === "backend"}
+				className={`settings-nav-item ${activeTab === "backend" ? "active" : ""}`}
+				onClick={() => onSelectTab("backend")}
+			>
+				<Cpu size={16} />
+				<span>执行底座</span>
+			</button>
+
+			<button
 				type="button"
 				role="tab"
 				aria-selected={activeTab === "lan"}

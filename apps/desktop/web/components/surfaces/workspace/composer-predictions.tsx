@@ -1,6 +1,6 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ConversationMessage } from "../../../types";
-import { PREDICTIONS_STORAGE_KEY, PredictionGate, predictionMessages, predictionRequests, predictionTurnKey } from "../../../lib/composer-predictions";
+import { PredictionGate, predictionMessages, predictionRequests, predictionTurnKey } from "../../../lib/composer-predictions";
 import "./composer-predictions.css";
 
 export interface ComposerPredictionsProps {
@@ -16,16 +16,16 @@ export interface ComposerPredictionsProps {
 	children: ReactNode;
 }
 
+/** Built-in inline prediction: a quiet ghost line rendered at the textarea's
+ * caret origin. No toggle, no card, no buttons — Tab accepts, Escape or
+ * typing dismisses. The machinery below only decides WHETHER a suggestion
+ * exists; the presentation is a single ghost element. */
 export function ComposerPredictions({ threadId, sessionId, messages, provider, modelId, draft, blocked, onAccept, children }: ComposerPredictionsProps) {
-	const [enabled, setEnabled] = useState(() => {
-		try { return window.localStorage.getItem(PREDICTIONS_STORAGE_KEY) !== "off"; } catch { return true; }
-	});
 	const [result, setResult] = useState<{ key: string; text: string } | null>(null);
 	const gate = useRef(new PredictionGate());
-	const descriptionId = useId();
 	const context = predictionMessages(messages);
 	const last = messages[messages.length - 1];
-	const eligible = Boolean(enabled && !blocked && draft.length === 0 && threadId && sessionId && provider && modelId &&
+	const eligible = Boolean(!blocked && draft.length === 0 && threadId && sessionId && provider && modelId &&
 		last?.role === "assistant" && !last.errorMessage && context.at(-1)?.role === "assistant");
 	const payload = JSON.stringify({ provider, modelId, messages: context });
 	const key = predictionTurnKey(sessionId, messages);
@@ -33,16 +33,10 @@ export function ComposerPredictions({ threadId, sessionId, messages, provider, m
 	latest.current = { key, eligible };
 
 	useEffect(() => {
-		const onStorage = (event: StorageEvent) => {
-			if (event.key === PREDICTIONS_STORAGE_KEY) setEnabled(event.newValue !== "off");
-		};
-		window.addEventListener("storage", onStorage);
-		return () => window.removeEventListener("storage", onStorage);
-	}, []);
-
-	useEffect(() => {
 		setResult(null);
-		if (draft.length > 0) gate.current.consume(key);
+		// Typing merely hides the ghost; it must NOT consume the turn (a typed-
+		// then-cleared draft would otherwise silence predictions for the whole
+		// reply). Only an explicit Escape or a Tab accept consumes.
 		if (!eligible) { gate.current.invalidate(); return; }
 		const version = gate.current.begin(key);
 		if (version === null) return;
@@ -64,29 +58,13 @@ export function ComposerPredictions({ threadId, sessionId, messages, provider, m
 		dismiss();
 		onAccept(suggestion); // This callback only fills the draft; never a send callback.
 	};
-	return <div className="composer-predictions" onInputCapture={dismiss} onKeyDownCapture={(event) => {
+	return <div className="composer-predictions" onInputCapture={() => setResult(null)} onKeyDownCapture={(event) => {
 		if (!suggestion || event.nativeEvent.isComposing || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
 			(event.target as HTMLElement).tagName !== "TEXTAREA") return;
 		if (event.key === "Tab") { event.preventDefault(); event.stopPropagation(); accept(); }
 		else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismiss(); }
 	}}>
-		<div className="composer-predictions-control">
-			<button type="button" aria-pressed={enabled} onClick={() => {
-				gate.current.invalidate(); setResult(null); setEnabled(!enabled);
-				try { window.localStorage.setItem(PREDICTIONS_STORAGE_KEY, enabled ? "off" : "on"); } catch { /* usable without storage */ }
-			}} title="仅使用当前对话，调用当前模型生成；不检索记忆或连接的应用。可随时关闭。">
-				下一条预测：{enabled ? "开" : "关"}
-			</button>
-			{enabled && <span>仅当前对话 · 不会自动发送</span>}
-		</div>
-		{suggestion && <div className="composer-prediction" id={descriptionId} role="status" aria-live="polite">
-			<p>{suggestion}</p>
-			<div className="composer-prediction-actions">
-				<button type="button" onClick={accept}>Tab 接受并编辑</button>
-				<button type="button" onClick={dismiss}>忽略</button>
-				<span>发送前请检查，也可直接输入自己的消息</span>
-			</div>
-		</div>}
+		{suggestion && <p className="composer-ghost" role="status">{suggestion}</p>}
 		{children}
 	</div>;
 }

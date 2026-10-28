@@ -434,6 +434,12 @@
 	color: var(--text);
 	font-size: 13px;
 }
+/* Text inputs match :focus-visible even after a mouse click; the generic
+   base.css ring would draw a second rectangle inside the bordered row.
+   Keep the focus cue single-layered on the outer .now-input-row (:focus-within). */
+.now-input-row input:focus-visible {
+	outline: none;
+}
 .now-input-row input::placeholder {
 	color: var(--text-tertiary);
 }
