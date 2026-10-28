@@ -31,9 +31,18 @@ codex_bin="${OPENPI_CODEX_BIN:-/Applications/OpenPI.app/Contents/Resources/openp
 [[ -f "$key_file" ]] || { echo "缺少网关 key：$key_file"; exit 2; }
 [[ -x "$codex_bin" ]] || { echo "缺少 codex 二进制：$codex_bin"; exit 2; }
 
-echo "==> 构建 daemon"
-cargo build -p openpi-daemon --manifest-path "$repo/Cargo.toml" >/tmp/openpi-smoke-build.log 2>&1 \
-  || { echo "构建失败，见 /tmp/openpi-smoke-build.log"; exit 1; }
+# 默认从源码构建并跑 target/debug；给 OPENPI_SMOKE_DAEMON 就能验「装好的那个二进制」
+# （打包后的二进制经过 codesign / 加固运行时，环境变量过滤行为可能不同，值得单独验）。
+if [[ -n "${OPENPI_SMOKE_DAEMON:-}" ]]; then
+  daemon_bin="$OPENPI_SMOKE_DAEMON"
+  [[ -x "$daemon_bin" ]] || { echo "OPENPI_SMOKE_DAEMON 不可执行：$daemon_bin"; exit 2; }
+  echo "==> 使用现成 daemon：$daemon_bin"
+else
+  echo "==> 构建 daemon"
+  cargo build -p openpi-daemon --manifest-path "${repo}/Cargo.toml" >/tmp/openpi-smoke-build.log 2>&1 \
+    || { echo "构建失败，见 /tmp/openpi-smoke-build.log"; exit 1; }
+  daemon_bin="${repo}/target/debug/openpi-daemon"
+fi
 
 # AF_UNIX 路径上限 104 字节 → 前缀必须短
 root="$(mktemp -d /tmp/ocs.XXXXXX)"
@@ -56,7 +65,7 @@ echo "==> 启动隔离 daemon（${root}）"
 env -i HOME="$root/home" PATH="$root/bin:/usr/bin:/bin:/usr/sbin" \
   OPENPI_DIR="$root/openpi" OPENPI_SOCKET_PATH="$sock" OPENPI_DB_PATH="$root/openpi.db" \
   OPENPI_CODEX_BIN="$codex_bin" OPENPI_TURN_TOOL_BUDGET=6 RUST_LOG=info \
-  "$repo/target/debug/openpi-daemon" >"$root/daemon.log" 2>&1 &
+  "$daemon_bin" >"$root/daemon.log" 2>&1 &
 daemon_pid=$!
 cleanup() { kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true; }
 trap cleanup EXIT

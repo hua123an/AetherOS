@@ -626,3 +626,25 @@ daemon 日志同时确认：`turn goes to the codex backend`、`codex thread ...
 2. **`sock.makefile()` 超时后就永久废了**：读超时一次，之后每次 `readline` 都抛
    `OSError: cannot read from timed out object`。冒烟客户端必须自己维护 `buf` + `recv`。
 
+### 连真机产物也验了一遍（2026-10-28 20:08）
+
+源码编译出来的 `target/debug/openpi-daemon` 和**装进 app 的**那个（`scripts/install-daemon.sh`
+装机 + codesign 重签）不是一回事：加固运行时会过滤环境变量、路径要落到 `Resources/openpi/bin`。
+所以脚本加了 `OPENPI_SMOKE_DAEMON=<path>`（给了就跳过 cargo build，直接用现成二进制），
+用装好的二进制跑了一遍，同样 PASS：
+
+```
+==> 使用现成 daemon：/Applications/OpenPI.app/Contents/Resources/openpi/bin/openpi-daemon
+CACHE turn1=5772 turn2=0
+usage: {"cacheRead": 5772, "input": 945,  "output": 3,  "totalTokens": 6720}
+usage: {"cacheRead": 0,    "input": 6951, "output": 10, "totalTokens": 6961}
+SMOKE PASS
+```
+
+这次 turn2 的 cacheRead 正好是 0，journal 的 input 就是 6951 —— 17 行前那个「不拿命中当门槛」
+的决定在这里救了场：不变量（`input == 事件 input − cacheRead`）成立，命中与否都不影响结论。
+
+装完之后 `agent_backend_status` 也直接问过真 daemon，三个底座都 `available: true`：
+`{"configured":"pi","effective":"pi","available":{"codex":true,"native":true,"pi":true},
+"paths":{"bundledDir":"/Applications/OpenPI.app/Contents/Resources/openpi/bin",…}}`。
+
