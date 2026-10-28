@@ -121,7 +121,7 @@ for _ in $(seq 1 40); do [[ -S "$sock" ]] && break; sleep 0.5; done
 
 echo "==> 一轮带图片 + 一轮纯文本"
 set +e
-python3 - "$sock" "$root/wd" <<'PY'
+python3 - "$sock" "$root/wd" <<'PY' 2>&1 | tee "$root/client1.log"
 import base64, json, socket, sys, time
 
 sock, cwd = sys.argv[1:3]
@@ -188,11 +188,93 @@ print("TURN1 =", one, "TURN2 =", two)
 print("SENT_B64_LEN =", len(b64))
 sys.exit(0 if one and two else 1)
 PY
-client_rc=$?
+client_rc=${PIPESTATUS[0]}
 set -e
 
 [[ $client_rc -eq 0 ]] || { echo "客户端轮次失败"; tail -30 "$root/daemon.log"; exit 1; }
+# 重启阶段要复用同一个会话，所以第一阶段的 sid 必须带回来（D1c 验的是
+# 同一会话在进程重开之后还能回放出图片）。
+sid="$(sed -n 's/^SESSION=//p' "$root/client1.log" | tail -1)"
+[[ -n "$sid" ]] || { echo "第一阶段没打印 SESSION=，拿不到会话 id"; exit 1; }
 [[ -f "$root/requests.jsonl" ]] || { echo "上游一条请求都没收到"; tail -30 "$root/daemon.log"; exit 1; }
+
+# ── D1c 验收：重启之后，那张图还在不在上下文里 ─────────────────────────────
+# 重启前记下上游已经收到几行，重启后新进来的行才是"replay 出来的"。
+before_restart="$(wc -l <"$root/requests.jsonl" | tr -d ' ')"
+echo "==> 重启 daemon（journal 是权威上下文：图片必须从 journal 回放出来）"
+kill "$daemon_pid" 2>/dev/null || true
+wait "$daemon_pid" 2>/dev/null || true
+daemon_pid=""
+env -i HOME="$root/home" PATH="/usr/bin:/bin:/usr/sbin" \
+  OPENPI_DIR="$root/openpi" OPENPI_SOCKET_PATH="$sock" OPENPI_DB_PATH="$root/openpi.db" \
+  OPENPI_TURN_TOOL_BUDGET=4 RUST_LOG=info \
+  "$daemon_bin" >>"$root/daemon.log" 2>&1 &
+daemon_pid=$!
+# 老 socket 文件会留在原地（进程被 kill 掉了），transport 的 stale 检测会换掉它。
+# 能连上才算真的起来了：连一个没有 listener 的 socket 文件是 ECONNREFUSED。
+probe='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])'
+for _ in $(seq 1 40); do python3 -c "$probe" "$sock" 2>/dev/null && break; sleep 0.25; done
+python3 -c "$probe" "$sock" 2>/dev/null || { echo "重启后的 daemon 没起来"; tail -20 "$root/daemon.log"; exit 1; }
+
+set +e
+python3 - "$sock" "$root/wd" "$sid" <<'PY'
+import json, socket, sys, time
+
+sock, cwd, sid = sys.argv[1:4]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+s.connect(sock)
+buf = b""
+
+def send(o):
+    s.sendall((json.dumps(o) + "\n").encode())
+
+def read(timeout):
+    global buf
+    end = time.time() + timeout
+    while b"\n" not in buf:
+        remaining = end - time.time()
+        if remaining <= 0:
+            return None
+        s.settimeout(remaining)
+        try:
+            chunk = s.recv(65536)
+        except socket.timeout:
+            return None
+        if not chunk:
+            return "EOF"
+        buf += chunk
+    line, _, buf = buf.partition(b"\n")
+    return json.loads(line)
+
+send({"type": "subscribe", "id": "s2", "sessionId": sid})
+read(5)
+send({"type": "rpc", "id": "p3", "sessionId": sid,
+      "command": {"type": "prompt", "message": "重启之后，那张图里第二行是什么"}})
+deadline = time.time() + 60
+seen = None
+while time.time() < deadline:
+    m = read(3)
+    if not isinstance(m, dict):
+        continue
+    ev = m.get("event") or {}
+    if ev.get("type") in ("turn_end", "agent_settled"):
+        seen = ev.get("status") or "done"
+        break
+    if ev.get("type") == "error":
+        print("EVENT_ERROR", json.dumps(ev, ensure_ascii=False)[:300])
+        break
+print("RESTART_TURN =", seen)
+sys.exit(0 if seen else 1)
+PY
+restart_rc=$?
+set -e
+[[ $restart_rc -eq 0 ]] || { echo "重启后的轮次失败"; tail -30 "$root/daemon.log"; exit 1; }
+echo "$before_restart" >"$root/restart-offset"
+echo "重启前上游已收到 $(wc -l <"$root/requests.jsonl" | tr -d ' ') 行（其中 $before_restart 行属于重启前）"
+
 
 echo "==> 校验上游真实请求体"
 python3 - "$root/requests.jsonl" <<'PY'
@@ -259,3 +341,57 @@ else:
 print("IMAGES SMOKE", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)
 PY
+
+# ── D1c：重启之后的请求体里，那张图必须还在（来自 journal replay）──────────
+echo "==> 校验重启后的请求体（journal replay 必须把图带回来）"
+python3 - "$root/requests.jsonl" "$root/restart-offset" <<'PY'
+import base64, json, sys
+
+path, offset_file = sys.argv[1:3]
+offset = int(open(offset_file).read().strip())
+rows = [json.loads(l) for l in open(path) if l.strip()]
+post = [r for r in rows[offset:] if r["body"].get("messages")]
+print(f"重启后上游收到 {len(post)} 个带 messages 的请求")
+
+ok = True
+if not post:
+    print("FAIL: 重启后的轮次一个请求都没发出去")
+    sys.exit(1)
+
+def parts(msg):
+    c = msg.get("content")
+    return c if isinstance(c, list) else []
+
+with_img = [r for r in post
+            if any(p.get("type") == "image_url"
+                   for m in r["body"]["messages"] for p in parts(m))]
+if not with_img:
+    print("FAIL: 重启后的请求里没有 image_url —— 图片没进 journal，replay 丢了")
+    sys.exit(1)
+
+users = [m for m in with_img[0]["body"]["messages"] if m.get("role") == "user"]
+urls = [p["image_url"]["url"] for m in users for p in parts(m) if p.get("type") == "image_url"]
+print("replay 回来的 image_url 数 =", len(urls))
+sent = base64.b64encode(base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")).decode()
+if len(urls) != 1:
+    print("FAIL: 期望恰好 1 张图被回放，实际", len(urls)); ok = False
+if urls and urls[0].split(",", 1)[-1] != sent:
+    print("FAIL: 回放出来的 base64 与发出的不一致"); ok = False
+elif urls:
+    print(f"回放图片逐字节一致（{len(sent)} chars base64），且只回放了一次")
+
+# 顺序：回放出来的那轮 user 消息里图在前、文本在后，和实时请求同一形状
+img_user = next((m for m in users
+                 if any(p.get("type") == "image_url" for p in parts(m))), None)
+kinds = [p.get("type") for p in parts(img_user)] if img_user else []
+if kinds != ["image_url", "text"]:
+    print("FAIL: 回放的 user 消息形状应为 ['image_url', 'text']，实际", kinds)
+    ok = False
+else:
+    print("回放消息形状 =", kinds)
+
+print("REPLAY SMOKE", "PASS" if ok else "FAIL")
+sys.exit(0 if ok else 1)
+PY
+
