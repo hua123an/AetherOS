@@ -1,0 +1,250 @@
+# 三底座抽象缺口清单（Gap Audit）
+
+> 2026-10-28 审计。范围：`crates/openpi-engine/src/backend/*`（3134 行）+ `agent_loop.rs` 的注入面。
+> 配套设计稿：`docs/unified-abstraction-plan.md`。本文件只记录**已确认的缺口与证据**，
+> 不做方案争论；每条都带代码位置，便于直接排期。
+
+## 结论一句话
+
+抽象只做到了「数据能传进去」，没做到「行为对齐」。
+三个底座真正共享的只有 `TurnRequest` + `TurnPolicy` + `BackendRun` + `prompt_for_backend()`
+一个函数；其余注入面、输出面、生命周期面全是各写一套。
+
+---
+
+## A. 输入面：喂给模型的东西
+
+### A1. persona 契约曾完全缺失 —— ✅ 已修 2026-10-28
+- 证据：`TurnPolicy` 原无 persona 字段；`agent_loop.rs:441` 只在 native 局部组装。
+- 现状：`TurnPolicy.persona_directive` → `runtime_overlay()`（codex 走 `thread/inject_items`
+  developer 通道）与 `prompt_for_backend()`（pi）双路注入。
+- 备注：早期判断"codex 走 prompt 拼接"是错的——`runtime_overlay()` 已存在且走非用户通道。
+
+### A2. 个人上下文（记忆库 / 项目上下文）外部底座收不到 —— ✅ 已修 2026-10-28
+- 证据：`build_personal_context_directive()` 仅被 `agent_loop.rs:446` 调用，进 native system_prompt。
+- 影响：codex / pi 轮次拿不到记忆库检索结果与项目上下文，跨底座切换等于换了个"失忆"的助手。
+- 修复：`TurnPolicy.personal_directive` + `runtime_overlay()` / `prompt_for_backend()` 双注入。
+- 钉住：`backend::tests::overlay_carries_runtime_facts_persona_personal_and_skills`。
+- 运行时验证：临时 bin 调 `runtime_overlay()`，codex/pi 两个 kind 的 overlay 均含
+  `Sakurana` 与 `[OpenPI Personal Memory Context]`，且不含用户原话。
+
+### A3. journal 交接摘要：三套预算、三套通道、三套触发条件
+- codex：`CODEX_DIGEST_BUDGET` + `thread/start` 的 `developerInstructions`（`codex.rs:257-268`）
+- pi：`PI_DIGEST_BUDGET` + `--append-system-prompt`（`pi.rs:177-179`）
+- native：`replay()` 全量回放
+- 影响：同一会话换底座，前情详略程度不一致；预算是魔法数字散落两处。
+
+### A4. 模型能力元数据消费不一致
+- `req.spec` 有 `context_window` / `max_tokens` / `reasoning`。
+- native：用于压缩阈值等；pi：只用 `max_tokens`（`pi.rs:377`）；codex：完全不用（`codex.rs:1128` 是测试硬编码）。
+- 影响：同一模型在不同底座下的截断/预算行为不同。
+
+### A5. 内置工具集未统一
+- native 用 `tool_registry.stable_definitions()`；codex 用自己 config.toml 里的 MCP；pi 用内置工具。
+- `TurnPolicy.mcp_servers` 只统一了 MCP 一层，**内置工具集不在抽象内**。
+- 影响："native 能做、codex 做不到"的操作差异长期存在，且不可枚举。
+
+---
+
+## B. 结构性问题：重复写 + 竞争写
+
+### B1. codex developer 通道有两个写者（已缓解，风险仍在）
+- `config.toml` 的 `developer_instructions`（`codex.rs:1005`，来自 `provider_config_toml()`）
+- `thread/start` 的 `developerInstructions` 参数（`codex.rs:300`），**整体替换**前者。
+- 当前策略：覆盖路径显式带上 `OPERATING_RULES + digest`（`codex.rs:307`），persona 走
+  `thread/inject_items` 另一条通道，因此不会丢。
+- 残留风险：persona 与 rules 分居两条通道，**顺序不保证**；若将来把 persona 挪进
+  `developerInstructions` 而忘记同步，会静默丢失。已有测试只覆盖 rules+digest。
+- 同类前科：`aarch64` 分支因本地不编译而骗过全部检查。
+
+### B2. native 的 5 条原则硬编码
+- `agent_loop.rs` 的 `format!` 内联文本，与 `backend/mod.rs:221` 的 `OPERATING_RULES` 内容重叠但不共享。
+- 后果：改一处不影响另一处，文案漂移无人发现。
+
+### B3. journal 三个写者，一个 schema，无校验
+- codex：`journal_turn_items()`（`codex.rs:517`）
+- pi：`journal_pi_assistant()`（`mod.rs:504`）
+- native：会话循环内另一条路径
+- 无 schema 校验：写歪了只能靠 `replay()` 时才发现。
+
+### B4. 拼装方式靠隐式顺序
+- `prompt_for_backend()` 是字符串顺序拼接 + `if kind != Codex` 分支。
+- 每加一个注入面，要在三处分别想「这个底座要不要、放哪、谁覆盖谁」。
+- 前科：skills 漏过一次，persona 漏过一次。
+
+---
+
+## C. 输出面：拿回来的东西
+
+### C1. `TurnReport` 只带 text + aborted
+- 定义：`mod.rs:336`。
+- 丢失：token 用量、工具调用次数、缓存命中率、模型实际 id、耗时。
+- codex 的 `pump_turn` 内部统计了 `tool_calls`（仅用于预算判断），不外报。
+- 影响：用量/成本面板对三个底座的口径不可比。
+
+### C2. 事件词汇表不统一
+- codex：`tool_execution_start` / `message_update` + `assistantMessageEvent` 嵌套
+- pi：`prompt` / `set_model` / `toolCall`
+- 影响：UI 必须为每个底座写一套映射；新增底座=新增一份 UI 适配。
+
+---
+
+## D. 生命周期面
+
+### D1. `Backend` trait 只有 3 个方法
+- `kind()` / `run_turn()` / `abort()`（`mod.rs:353`）。
+- 缺：`health()`、`shutdown()`、`capabilities()`。
+- 后果：降级链只能靠 `Unavailable(String)` 一个自由文本猜原因；UI 无法声明式禁用不支持的输入（如图片）。
+
+### D2. 进程常驻模型各不相同
+- codex：app-server 常驻 + 断线重连
+- pi：`sessions` 缓存复用 or 重新 spawn（`pi.rs:80`）
+- native：进程内
+- 后果：内存/启动延迟/僵尸进程三种行为，无统一回收语义。
+
+---
+
+## E. 风险面
+
+### E1. 预算语义同名字不同义
+- native：`TurnGuard` 三层软着陆（160 次 + soft/firm/hard）
+- 外部底座：`pump_turn` 裸计数，超限即断
+- `budget_for_prompt()` 给外部 6 次/120s 的小硬顶。
+- 这是**有意设计**（防外部模型代码考古），但实现散在两个 if 里，不是抽象出来的策略。
+
+---
+
+## 复核（2026-10-28 18:2x，逐条对代码实况）
+
+> 本清单是 **17:36 的快照**，而 `backend/{mod,pi,codex}.rs` 在 **18:03** 又被改过一轮。
+> 结果是：**行号整体偏移 48–76 行**（继续照抄会点名到错的地方），且有 4 条「待办」在
+> 那轮已经修掉了。下面按「已失效 / 证据错 / 仍然成立 / 清单漏了」四类重排。
+
+### 已经失效（清单说待办，代码已修）
+
+| 清单条目 | 实况 | 证据（当前行号） |
+|---|---|---|
+| **B2** native 5 条原则硬编码（P1 首推） | **已修**：native 的 system prompt 直接引用 `OPERATING_RULES` | `agent_loop.rs:448-454`（`format!` 里 `crate::backend::OPERATING_RULES,`） |
+| **C1** `TurnReport` 只有 text + aborted（P2） | **已修**：新增 `TurnUsage`，并已在运行链路里消费 | `mod.rs:384-400`、`agent_loop.rs:568-574`（input/output/cacheRead/cacheWrite/toolCalls/durationMs/model） |
+| **D1** 缺 `capabilities()` | **已修（半）**：trait 默认方法 + `BackendCapabilities{attachments, inject_channel, native_resume, budget_enforced}` | `mod.rs:429-457` |
+| **A3** 「三套预算、散落两处魔法数字」 | **预算已统一**：`TurnPolicy.digest_budget_chars`（默认 `DEFAULT_DIGEST_BUDGET = 8000`），两个底座共用 | `mod.rs:159/172/232`、`pi.rs:173`、`codex.rs:296` |
+
+**D1 的真正残留**（比清单原话更准）：`capabilities()` 目前**只有单测在调**
+（`mod.rs:1023-1024`），daemon / desktop 的生产路径没有任何消费方 —— 也就是说
+「UI 声明式禁用」这件事**还没发生**，只是接口就位了。
+
+### 证据本身是错的（别照着改）
+
+- **`CODEX_DIGEST_BUDGET` / `PI_DIGEST_BUDGET` 这两个常量不存在**（A3）。全文搜 `DIGEST`
+  只有 `DEFAULT_DIGEST_BUDGET` 和 `session_journal.rs` 里那套 `DIGEST_*`。
+- **`codex.rs:1128` 不是「测试硬编码」**（A4）：那一片是 `config.toml` 写入 + 权限 0600。
+  codex 真正无视 spec 元数据是对的，但**证据应引 `codex.rs:1191-1193`**（`context_window: 1_000_000` /
+  `max_tokens: 8192` / `reasoning: true`，测试 fixture）。
+- **A4 的 pi 半边也过期了**：现在 `pi.rs:378-379` 同时发 `contextWindow` 和 `maxTokens`，
+  不是「只用 max_tokens（pi.rs:377）」。
+- **E1 的数字只对一半**：`6 次 / 120s` 现在是**查询类问题专属**
+  （`turn_guard.rs:37-39`），其余走 `60 次 / 480s`（`turn_guard.rs:33-35`）。语义分档本身
+  是对的，但「外部底座 = 小硬顶」这句话会把维护者带偏。
+
+### 仍然成立（原样保留）
+
+- **B1** developer 通道两个写者（`config.toml` 的 `developer_instructions` vs `thread/start`
+  的 `developerInstructions` 整体替换）—— 现状靠「覆盖时带 `OPERATING_RULES + digest`、
+  persona 走 `inject_items`」缓解，顺序无保证。
+- **B3** journal 三个写者、无 schema 校验：`codex.rs:588 journal_turn_items`、
+  `mod.rs:618 journal_pi_assistant`（+ `pi.rs:589`）、native `agent_loop.rs:392` 起。
+- **C2** 事件词汇表未归一：codex 发 `message_update` / `tool_execution_start`
+  （`codex.rs:445-478/561/645`），pi 一套自己的。
+- **D2** pi 会话常驻语义：`pi.rs:74-92` 缓存复用 / 失效重 spawn。
+- **A5** 内置工具集不在抽象内（`TurnPolicy.mcp_servers` 只统一 MCP 一层）。
+- **A4（codex 半边）**：codex 整轮不消费 `context_window/max_tokens/reasoning`。
+
+### 清单漏掉的（本轮新增，建议并入）
+
+1. **`prompt_for_backend()` 已成 pi 专用**：codex 上一轮改走 `inject_items`，
+   所以 `mod.rs:338` 的 `if kind != BackendKind::Codex` 现在**恒真**（仅有 pi 调用方，
+   `pi.rs:404`）。已加注释把它定位成「防未来 codex 调用方」的契约，但它确实是死分支。
+2. **codex overlay 的降级路径**：`thread/inject_items` 失败时会把 overlay 拼回用户消息并
+   `warn!` —— 这是「用户消息被污染」唯一残留的触发条件（协议变更 / 老版本 codex）。
+   清单要求「用户消息干净」，却没记这条例外，排期时会误判成本。
+3. **`inject_items` 与 `turn/start` 的耦合**：两者必须紧邻、一起落盘。若 inject 成功但
+   `turn/start` 失败，items 留在内存里，下一轮会**重复注入**同一份 overlay（内容幂等性弱）。
+   这条属于 B 类「结构性问题」，清单没收录。
+4. **`sessions.json` 不存在是正常的**：session ↔ thread 绑定只有
+   `~/.openpi/backends/codex/threads.json`（`codex.rs::bindings_path`）。曾按「文件缺失」排查过一轮。
+
+### 复核时的验证
+
+`cargo test -p openpi-engine --lib` → **115 passed / 0 failed**（比上一轮 112 多 3 个，
+即 A2 新增的 overlay / capabilities / usage 用例），说明 18:03 那轮改动没有破坏既有行为。
+
+### 追补：C1 的 codex 半边当时是**空的**（19:40 已修）
+
+上面把 C1 记为「已修」只对了一半。`TurnReport.usage` 字段确实有了，但 codex 侧填不进去：
+
+- `pump_turn` 只在 `turn/completed` 上调 `usage.absorb(turn)`，而 **v2 的 `Turn` 结构体根本没有
+  `usage` 字段**（`app-server-protocol/src/protocol/v2/thread_data.rs:386`）；
+- codex 的真实用量走**独立通知** `thread/tokenUsage/updated`
+  （`thread.rs:1940`，camelCase：`tokenUsage.last.{inputTokens,cachedInputTokens,cacheWriteInputTokens,outputTokens}`）；
+- 而 `usage_counts()` 只认 pi 的 `input`/`cacheRead` 键 → 两条路都不通，**codex 每轮恒定 0 token**，
+  且 `journal_turn_items` 还把 `0,0,0,0` 硬写进 journal，用量面板/成本统计对 codex 完全失效。
+
+修法与证据：
+
+| 改动 | 位置 |
+|---|---|
+| `TurnUsage::absorb_codex_token_usage()`（读 `tokenUsage.last`，`total` 仅兜底；camel/snake 双键） | `mod.rs:430-451` |
+| `pump_turn` 处理 `thread/tokenUsage/updated` | `codex.rs:421-424` |
+| journal 不再写死 0：turn 级用量挂在**收尾那条** assistant 消息上（多 `agentMessage` 不重复计费） | `codex.rs:598-657` |
+| 单测：`last` 优先于 `total`、未知形状不 panic | `mod.rs:1065` |
+
+验证：fake peer 测试断言 `(1200, 30, 200)` 且 journal 落地 `input = 1000`（1200 − 200 cached）；
+**真 codex** 跑出 `input_tokens: 11482 / output: 552 / cache_read: 11044`（修前为 0）。
+
+### 结论修正
+
+「C1 已修」应读作「接口已修、codex 未接线」，现已接线。这条也说明本清单的价值：
+**只对静态字段打勾会漏掉「字段有了但永远是 0」这种沉默失败**。
+
+## 建议排期（按风险/收益）
+
+> 复核后本表**部分失效**：B2 / C1 / A3（预算）/ D1（capabilities 接口）已在 18:03 那轮完成，
+> 见上文「复核」。按当前实况，收益最高的是 **D1 的生产消费方**（把 `capabilities()` 接进
+> daemon → desktop，让 UI 真的禁用不支持的能力）与 **B1 的顺序保证**，其次才是 C2 / D2。
+
+| 优先级 | 缺口 | 理由 | 改动面 |
+|---|---|---|---|
+| ~~P0~~ | ~~B1 codex developer 通道合并~~ | 已缓解：rules+digest 覆盖、persona 走 inject_items | — |
+| ~~P1~~ | ~~A2 个人上下文进 TurnPolicy~~ | ✅ 2026-10-28 完成 | `mod.rs` + `agent_loop.rs` |
+| **P1** | B2 native 原则与 OPERATING_RULES 同源 | 低风险，消除漂移 | `agent_loop.rs` |
+| **P2** | C1 TurnReport 扩用量字段 | 可观测性，低风险 | `mod.rs` + 三底座 |
+| **P2** | A3 digest 预算/通道收敛 | 减少魔法数字 | `mod.rs` |
+| **P3** | C2 事件词汇表归一 | 收益大但要点 UI | 全链路，单独一轮 |
+| **P3** | D1/D2 能力声明 + 生命周期 | 架构级，需设计 | 新建 trait 方法 |
+| **P4** | A4/A5/E1 元数据与工具集统一 | 依赖上层设计 | 大 |
+
+## 验证纪律（针对本类缺口）
+
+B1 这类「分支覆盖盲区」必须用**故障注入式测试**钉住：
+构造"续接已有会话"的路径（存在 digest），断言 `developerInstructions` 同时包含
+OPERATING_RULES 与 persona —— 而不是只测"新开会话"那条常见路径。
+
+> **已落地（2026-10-28 20:00）**：`tests/codex_backend_ws_test.rs` 末尾的 "B1 blind spot" 段
+> 复制一份已有历史的 journal（含真实 user 轮 + assistant 轮）到新 session id，制造出
+> 「用户中途切到 codex」这一唯一会走 `thread/start` 的路径，然后断言 fake peer 记下的
+> `developerInstructions` 里 **同时** 有 OPERATING_RULES 与 digest（且 digest 带着上一条用户指令）。
+> 注意：只复制 journal 不够——只有 assistant 消息时 `build_digest` 刻意返回 `None`，
+> 测试必须像 daemon 那样先落一条 user 指令，否则这条路径根本没被覆盖。
+
+### 三层验证，缺一层就会漏（codex 用量 = 0 就是这么漏的）
+
+| 层 | 入口 | 能发现什么 |
+|---|---|---|
+| 单元 | `cargo test -p openpi-engine --lib` | 解析逻辑错（键名、`last`/`total` 选择） |
+| 引擎集成 | `codex_backend_ws_test`（fake peer）/ `codex_real_handoff_test`（真 codex 子进程 + 真网关） | 协议接线错、事件漏监听 |
+| **产品冒烟** | `scripts/smoke-codex-daemon.sh`（真 daemon 二进制 → IPC → codex → journal） | daemon 层没接、事件没转发、journal 写死值 |
+
+第三层是最容易被跳过、也最容易长期骗过前两层的一层。冒烟脚本验收的是**非零真值**：
+`turn_usage.inputTokens > 0`，且 journal 的 `input` 必须等于「事件 input − cacheRead」
+（否则缓存命中率会被算成 >100%），另外还钉住「journal 里的 user 消息只有用户原话」。
+provider 侧缓存是否命中**不作门槛**（可能整轮 miss），只打印 `CACHE_HIT` / `CACHE_COLD`。
