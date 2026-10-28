@@ -5,7 +5,9 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::backend::{BackendKind, BackendRun, BackendRuntime, TurnImage, TurnRequest};
+use crate::backend::{
+    BackendKind, BackendRun, BackendRuntime, TurnImage, TurnRequest, TurnUsage,
+};
 use crate::config::{EngineConfig, ModelConfig};
 use crate::llm_client::{tool_calls_may_execute, LlmClient, StreamEventHandler};
 use crate::protocol::ChatMessage;
@@ -21,6 +23,79 @@ const BACKGROUND_TURN_INTERVAL: u64 = 3;
 /// In-flight folding is conservative: these messages belong to the turn that is
 /// still running, so only clearly oversized payloads are folded.
 const INFLIGHT_ARG_STRING_KEEP: usize = 2000;
+
+/// Per-native-turn usage accounting that emits exactly one `turn_usage` event
+/// when the turn ends, however it ends.
+///
+/// Why a guard instead of counters plus a `send` at the tail: the native loop
+/// leaves through a dozen doors — cancel token, tool/time budget, empty-streak
+/// abort, blocking-reviewer failure, provider error. A tail-only emitter misses
+/// every one of them, which is precisely what happened: `turn_usage` was only
+/// sent from the *external* routed branch, so the default backend's usage panel
+/// stayed empty while the journal recorded the tokens all along
+/// (docs/backend-abstraction-gaps.md C1). Dropping the guard (`Drop`) makes
+/// "exactly one event per native turn" a property of the type instead of
+/// something every future `return` has to remember.
+///
+/// Interior mutability (`RefCell`) so recording a step or a tool call needs only
+/// `&self`: the recording points sit inside branches that already borrow other
+/// locals mutably.
+struct NativeUsageGuard {
+    event_tx: broadcast::Sender<(String, Value)>,
+    session_id: String,
+    started: std::time::Instant,
+    usage: std::cell::RefCell<TurnUsage>,
+}
+
+impl NativeUsageGuard {
+    fn new(
+        event_tx: broadcast::Sender<(String, Value)>,
+        session_id: &str,
+        model: &str,
+    ) -> Self {
+        Self {
+            event_tx,
+            session_id: session_id.to_string(),
+            started: std::time::Instant::now(),
+            usage: std::cell::RefCell::new(TurnUsage {
+                // The native loop *is* the model that served the turn, so unlike
+                // an external backend it always knows the id.
+                model: Some(model.to_string()),
+                ..TurnUsage::default()
+            }),
+        }
+    }
+
+    /// Adds one upstream completion's token counts to the turn total.
+    fn record_step(&self, input: usize, output: usize, cache_read: usize, cache_write: usize) {
+        let mut usage = self.usage.borrow_mut();
+        usage.input_tokens += input;
+        usage.output_tokens += output;
+        usage.cache_read_tokens += cache_read;
+        usage.cache_write_tokens += cache_write;
+    }
+
+    /// Snapshots the turn guard's executed-tool count (it is the authority).
+    fn record_tool_calls(&self, total: usize) {
+        self.usage.borrow_mut().tool_calls = total;
+    }
+
+    fn snapshot(&self) -> TurnUsage {
+        let mut usage = self.usage.borrow().clone();
+        usage.duration_ms = self.started.elapsed().as_millis() as u64;
+        usage
+    }
+}
+
+impl Drop for NativeUsageGuard {
+    fn drop(&mut self) {
+        let usage = self.snapshot();
+        let _ = self.event_tx.send((
+            self.session_id.clone(),
+            crate::backend::turn_usage_event(BackendKind::Native, &usage),
+        ));
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ReviewResult {
@@ -466,20 +541,17 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
             },
         );
 
-        let system_prompt = format!(
-            "You are OpenPI, an autonomous AI software engineer running on the native Rust engine (openpi-engine).\n\
-             Workspace: {}\n\
-             {}\n\
-             {}\n\
-             [Dream-RSI Prior ({}, Beta* = {:.2})]: Focus strictly on solving the assigned task with low churn and high precision.{}{}{}",
+        // Composed in `backend::native_system_prompt` from the shared
+        // `OPERATING_RULES`, so the native loop and codex cannot drift into two
+        // different policies (docs/backend-abstraction-gaps.md B2).
+        let system_prompt = crate::backend::native_system_prompt(
             cwd,
-            runtime_facts,
-            crate::backend::OPERATING_RULES,
+            &runtime_facts,
             ctx_label,
             beta,
-            persona_directive,
-            skills_directive,
-            personal_directive
+            &persona_directive,
+            &skills_directive,
+            &personal_directive,
         );
 
         active_messages.push(ChatMessage::system(system_prompt));
@@ -595,20 +667,11 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                         info!("Session {}: {} backend turn aborted", session_id, used_kind.as_str());
                     }
                     // Uniform accounting: the usage panel reads one shape no
-                    // matter which backend served the turn.
+                    // matter which backend served the turn. Built by the same
+                    // helper the native loop's guard uses.
                     let _ = self.event_tx.send((
                         session_id.to_string(),
-                        serde_json::json!({
-                            "type": "turn_usage",
-                            "backend": used_kind.as_str(),
-                            "inputTokens": report.usage.input_tokens,
-                            "outputTokens": report.usage.output_tokens,
-                            "cacheReadTokens": report.usage.cache_read_tokens,
-                            "cacheWriteTokens": report.usage.cache_write_tokens,
-                            "toolCalls": report.usage.tool_calls,
-                            "durationMs": report.usage.duration_ms,
-                            "model": report.usage.model,
-                        }),
+                        crate::backend::turn_usage_event(used_kind, &report.usage),
                     ));
                     self.spawn_background_learning(
                         session_id,
@@ -645,6 +708,16 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                 }
             }
         }
+
+        // Usage accounting for the turn that is about to run natively. Created
+        // here (after the external branch has either returned or fallen back) so
+        // it scopes exactly the native turn; it emits its single `turn_usage`
+        // event on drop, including on the error/cancel exits below.
+        let native_usage = NativeUsageGuard::new(
+            self.event_tx.clone(),
+            session_id,
+            &model_cfg.id,
+        );
 
         let bridge = Arc::new(DesktopStreamBridge {
             session_id: session_id.to_string(),
@@ -855,6 +928,9 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                 .as_ref()
                 .map(|u| u.cache_creation_tokens())
                 .unwrap_or(0);
+            // Same numbers the journal just recorded, accumulated for the
+            // turn-level `turn_usage` event emitted when this turn ends.
+            native_usage.record_step(in_tok, out_tok, cache_read_tok, cache_write_tok);
 
             if !llm_res.tool_calls.is_empty() {
                 empty_streak = 0;
@@ -936,6 +1012,11 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                             }
                         }
                     };
+                    // The TurnGuard is the authority on how many tools actually
+                    // ran (it also enforces the budget); mirror it into the
+                    // turn's usage record so a turn that bails mid-batch still
+                    // reports the calls it made.
+                    native_usage.record_tool_calls(turn_guard.tool_calls());
 
                     // Emit tool_execution_end
                     let _ = self.event_tx.send((
@@ -1437,6 +1518,9 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
                         .as_ref()
                         .map(|u| u.cache_creation_tokens())
                         .unwrap_or(0);
+                    // The final synthesis is a real completion too: it is billed
+                    // and journaled, so it must count in the turn total.
+                    native_usage.record_step(in_tok, out_tok, cache_read_tok, cache_write_tok);
 
                     let _ = journal.append_assistant_message(
                         &synth_text,
@@ -1691,6 +1775,46 @@ mod tests {
                 assert_eq!(t.chars().count(), 5000);
             }
         }
+    }
+
+    #[test]
+    fn native_usage_guard_emits_exactly_one_turn_usage_event() {
+        let (tx, mut rx) = broadcast::channel(8);
+        {
+            let guard = NativeUsageGuard::new(tx.clone(), "s1", "gpt-5");
+            guard.record_step(10, 2, 3, 4);
+            guard.record_step(5, 1, 0, 2);
+            guard.record_tool_calls(7);
+            // Nothing is emitted while the turn is still running.
+            assert!(rx.try_recv().is_err(), "turn_usage must not be sent mid-turn");
+        }
+
+        let (session, event) = rx.try_recv().unwrap();
+        assert_eq!(session, "s1");
+        assert_eq!(event["type"], json!("turn_usage"));
+        assert_eq!(event["backend"], json!("native"));
+        // Every completion in the turn adds up: native never overwrites the count.
+        assert_eq!(event["inputTokens"], json!(15));
+        assert_eq!(event["outputTokens"], json!(3));
+        assert_eq!(event["cacheReadTokens"], json!(3));
+        assert_eq!(event["cacheWriteTokens"], json!(6));
+        assert_eq!(event["toolCalls"], json!(7));
+        assert_eq!(event["model"], json!("gpt-5"));
+        assert!(event["durationMs"].as_u64().is_some());
+        assert!(
+            rx.try_recv().is_err(),
+            "a native turn must emit exactly one turn_usage event"
+        );
+
+        // An early return (error / cancel / budget bail-out) is just another
+        // drop: the turn that consumed nothing still reports honestly instead of
+        // leaving the panel with a stale previous turn.
+        drop(NativeUsageGuard::new(tx, "s2", "m"));
+        let (session, event) = rx.try_recv().unwrap();
+        assert_eq!(session, "s2");
+        assert_eq!(event["backend"], json!("native"));
+        assert_eq!(event["inputTokens"], json!(0));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

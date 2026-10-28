@@ -223,14 +223,26 @@ pub fn load_mcp_servers(openpi_dir: &Path) -> Vec<McpServerSpec> {
         .collect()
 }
 
-/// The operating rules every backend shares (native inlines the same points in
-/// its system prompt). Without them an external backend treats a status
-/// question — "which backend am I on?" — as a code-archaeology task and burns
-/// dozens of tool calls re-deriving facts the runtime already handed it.
-/// Default character budget for a cross-backend handoff digest. Sized so the
-/// previous few user instructions survive but a huge tool transcript does not.
+/// Default character budget for a cross-backend handoff digest (see
+/// [`context_digest`]). Sized so the previous few user instructions survive but
+/// a huge tool transcript does not.
+///
+/// Trade-off: a digest is re-sent on *every* turn that a joined backend runs,
+/// so its size is not a one-off cost. 8k chars is roughly 2–3k tokens, which is
+/// enough for [`DIGEST_TURNS`] instructions plus their conclusions at their
+/// per-turn caps ([`DIGEST_USER_CHARS`] + [`DIGEST_ANSWER_CHARS`] ≈ 2.1k each);
+/// the sum of those caps slightly overshoots this budget on purpose, so the
+/// budget — not the per-turn caps — is the binding limit and it trims the
+/// *oldest* turn first. Raising it buys older history at a per-request cost;
+/// lowering it starts dropping user intent, the one thing the next backend
+/// cannot re-derive.
 pub const DEFAULT_DIGEST_BUDGET: usize = 8000;
 
+/// The operating rules every backend shares (native composes its system prompt
+/// from this same text through [`native_system_prompt`]). Without them an
+/// external backend treats a status question — "which backend am I on?" — as a
+/// code-archaeology task and burns dozens of tool calls re-deriving facts the
+/// runtime already handed it.
 pub const OPERATING_RULES: &str = "\
 OpenPI operating rules — they override your default exploration habits:
 
@@ -376,6 +388,52 @@ pub fn prompt_for_backend(req: &TurnRequest, kind: BackendKind) -> String {
     out
 }
 
+/// The one instruction block that is *native only*, appended after
+/// [`OPERATING_RULES`] rather than merged into it.
+///
+/// Kept separate on purpose: everything above it is policy all three backends
+/// share (codex gets it as `developerInstructions`, pi as
+/// `--append-system-prompt`), so a reader must be able to tell at a glance which
+/// lines only exist because the built-in loop is the one carrying the RSI prior.
+pub const NATIVE_ONLY_ADDENDUM: &str =
+    "Focus strictly on solving the assigned task with low churn and high precision.";
+
+/// The native loop's system prompt, composed **from** [`OPERATING_RULES`].
+///
+/// Why this lives here instead of inline in `agent_loop`: the native loop used
+/// to phrase its own version of the operating rules, so the text codex received
+/// and the text the default backend received drifted apart with no test to
+/// notice (docs/backend-abstraction-gaps.md B2). Composing from the shared
+/// constant makes one edit change every backend, and
+/// `native_system_prompt_is_built_from_the_shared_operating_rules` fails if a
+/// future rewrite drops it.
+pub fn native_system_prompt(
+    cwd: &str,
+    runtime_facts: &str,
+    ctx_label: &str,
+    beta: f64,
+    persona_directive: &str,
+    skills_directive: &str,
+    personal_directive: &str,
+) -> String {
+    let mut out = format!(
+        "You are OpenPI, an autonomous AI software engineer running on the native Rust engine (openpi-engine).\n\
+         Workspace: {cwd}\n\
+         {runtime_facts}\n\
+         {OPERATING_RULES}\n\
+         [Dream-RSI Prior ({ctx_label}, Beta* = {beta:.2})]: {NATIVE_ONLY_ADDENDUM}"
+    );
+    // Per-turn overlays last: they are the most specific instruction, and they
+    // are the parts that change every turn (so they must not sit in the shared
+    // prefix that prompt caching keys on).
+    for directive in [persona_directive, skills_directive, personal_directive] {
+        if !directive.is_empty() {
+            out.push_str(directive);
+        }
+    }
+    out
+}
+
 /// One image the user attached to a turn.
 ///
 /// Kept as base64 rather than a path so a turn stays self-contained: the
@@ -504,6 +562,28 @@ impl TurnUsage {
             .cache_write_tokens
             .max(read(["cacheWriteInputTokens", "cache_write_input_tokens"]));
     }
+}
+
+/// The single construction point for the `turn_usage` event.
+///
+/// Both paths that can finish a turn call this: the routed external branch in
+/// `agent_loop` and the native loop's own accounting guard. Building the JSON in
+/// two places is how the panel went blind — the native path (the *default*
+/// backend) simply had no emitter at all, so the journal recorded tokens while
+/// the usage panel saw nothing (docs/backend-abstraction-gaps.md C1). One
+/// helper means the two shapes cannot drift again.
+pub fn turn_usage_event(kind: BackendKind, usage: &TurnUsage) -> Value {
+    json!({
+        "type": "turn_usage",
+        "backend": kind.as_str(),
+        "inputTokens": usage.input_tokens,
+        "outputTokens": usage.output_tokens,
+        "cacheReadTokens": usage.cache_read_tokens,
+        "cacheWriteTokens": usage.cache_write_tokens,
+        "toolCalls": usage.tool_calls,
+        "durationMs": usage.duration_ms,
+        "model": usage.model,
+    })
 }
 
 pub enum BackendRun {
@@ -913,11 +993,31 @@ pub(crate) fn context_digest(session_id: &str, max_chars: usize) -> Option<Strin
 
 /// How many user instructions the handoff carries. One instruction expands into
 /// dozens of journal entries, so this is a turn count, never a message count.
+///
+/// Trade-off: each turn costs its instruction plus its conclusion
+/// ([`DIGEST_USER_CHARS`] + [`DIGEST_ANSWER_CHARS`]), so this is the main lever
+/// on digest size. Four is where a backend that just took over still sees the
+/// line of work without the digest growing past
+/// [`DEFAULT_DIGEST_BUDGET`].
 const DIGEST_TURNS: usize = 4;
 /// Upper bound for one user instruction inside the digest.
+///
+/// Trade-off: a user message can be a pasted log of tens of KB. Cutting at 1200
+/// chars keeps the *intent* (which is stated in the first lines) and drops the
+/// pasted body — the part the previous backend already acted on.
 const DIGEST_USER_CHARS: usize = 1200;
 /// Upper bound for the assistant message that closed a turn.
+///
+/// Trade-off: the conclusion is what stops the next backend from redoing the
+/// work, but the conclusion is also where the model rambles. 900 chars keeps a
+/// verdict plus a few bullets.
 const DIGEST_ANSWER_CHARS: usize = 900;
+/// Upper bound for the one-line reminder of the session's opening instruction.
+///
+/// Trade-off: the opening instruction defines the goal, yet it is history, so it
+/// gets a quarter of a normal instruction's budget and is dropped outright when
+/// it would eat the room the newest turns need.
+const DIGEST_OPENING_CHARS: usize = 400;
 
 /// One user instruction plus whatever the assistant concluded while handling it.
 struct DigestTurn {
@@ -1019,7 +1119,10 @@ fn build_digest(history: &[crate::protocol::ChatMessage], max_chars: usize) -> O
     // tail reads as busywork without it. Added only when it does not eat the
     // budget the newest instructions need.
     if start > 0 {
-        let opening = format!("- 会话起点: {}\n", truncate_chars(&turns[0].user, 400));
+        let opening = format!(
+            "- 会话起点: {}\n",
+            truncate_chars(&turns[0].user, DIGEST_OPENING_CHARS)
+        );
         if used + opening.chars().count() <= max_chars {
             body.push_str(&opening);
         }
@@ -1415,7 +1518,7 @@ mod tests {
             }
             history.push(msg("assistant", &format!("第 {turn} 轮结论：改完了")));
         }
-        let digest = build_digest(&history, 8000).unwrap();
+        let digest = build_digest(&history, DEFAULT_DIGEST_BUDGET).unwrap();
         // The four most recent turns survive, with the user's own words intact.
         for turn in 3..=6 {
             assert!(
@@ -1477,6 +1580,121 @@ mod tests {
             "digest was not bounded: len={} out={digest}",
             digest.chars().count()
         );
+    }
+
+    #[test]
+    fn digest_respects_the_default_budget() {
+        // Pinned to the *exported* constant: every backend's handoff is paid for
+        // on each turn it runs, so a digest that quietly grows past the budget
+        // inflates every request after a backend switch.
+        let mut history = Vec::new();
+        for i in 0..12 {
+            history.push(msg("user", &format!("需求{i} {}", "u".repeat(900))));
+            history.push(msg("assistant", &format!("结论{i} {}", "a".repeat(700))));
+            for _ in 0..5 {
+                history.push(msg("toolResult", &"t".repeat(2_000)));
+            }
+        }
+        // The prompt in flight: already journaled, must not be echoed.
+        history.push(msg("user", "这次的新需求"));
+        let digest = build_digest(&history, DEFAULT_DIGEST_BUDGET).unwrap();
+
+        // The body (everything after the one-line header) is what the builder caps.
+        let body = digest.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+        assert!(
+            body.chars().count() <= DEFAULT_DIGEST_BUDGET,
+            "digest body blew past DEFAULT_DIGEST_BUDGET: len={} budget={DEFAULT_DIGEST_BUDGET}",
+            body.chars().count()
+        );
+        // The cap must bind on the turn *count*, not by emptying the newest turn.
+        assert_eq!(
+            digest.matches("- 用户:").count(),
+            DIGEST_TURNS,
+            "expected exactly DIGEST_TURNS turns in the handoff:\n{digest}"
+        );
+        assert!(digest.contains("- 用户: 需求11"));
+        // Older turns are the ones dropped, and the goal survives as the opening line.
+        assert!(!digest.contains("需求6"));
+        assert!(digest.contains("会话起点: 需求0"));
+        // No tool output leaks into a digest: it is summarised as a count.
+        assert!(!digest.contains("ttttt"));
+    }
+
+    #[test]
+    fn native_system_prompt_is_built_from_the_shared_operating_rules() {
+        let prompt = native_system_prompt(
+            "/tmp/ws",
+            "Runtime facts for this turn (authoritative — do not re-derive them):",
+            "综合稳健（General）",
+            0.42,
+            "\n\nPERSONA",
+            "\n\nSKILLS",
+            "\n\nPERSONAL",
+        );
+        // The distinctive sentence of OPERATING_RULES must be there exactly once:
+        // this is the drift guard for B2 (native used a reworded copy before).
+        assert_eq!(
+            prompt
+                .matches("Answer the question that was asked, first.")
+                .count(),
+            1,
+            "native prompt must carry the shared rules verbatim and only once:\n{prompt}"
+        );
+        assert!(prompt.contains(OPERATING_RULES));
+        // Native-only material is appended *after* the shared rules, not mixed in.
+        let rules_at = prompt.find(OPERATING_RULES).unwrap();
+        let addendum_at = prompt.find(NATIVE_ONLY_ADDENDUM).unwrap();
+        assert!(addendum_at > rules_at);
+        // Context and per-turn overlays still reach the model.
+        for needle in ["/tmp/ws", "Runtime facts", "Beta* = 0.42", "PERSONA", "SKILLS", "PERSONAL"]
+        {
+            assert!(prompt.contains(needle), "native prompt lost {needle:?}");
+        }
+        // Empty overlays contribute nothing (no stray separators).
+        let bare = native_system_prompt(".", "facts", "General", 0.0, "", "", "");
+        assert!(bare.trim_end().ends_with(NATIVE_ONLY_ADDENDUM));
+    }
+
+    #[test]
+    fn turn_usage_event_has_one_shape_for_every_backend() {
+        let usage = TurnUsage {
+            input_tokens: 11,
+            output_tokens: 22,
+            cache_read_tokens: 33,
+            cache_write_tokens: 44,
+            tool_calls: 5,
+            duration_ms: 678,
+            model: Some("gpt-5".into()),
+        };
+        let keys = |value: &Value| {
+            let mut keys: Vec<String> = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|k| k.to_string())
+                .collect();
+            keys.sort();
+            keys
+        };
+        let native = turn_usage_event(BackendKind::Native, &usage);
+        // The usage panel keys off the same field names whatever ran the turn.
+        assert_eq!(
+            keys(&native),
+            keys(&turn_usage_event(BackendKind::Codex, &usage)),
+        );
+        assert_eq!(native["type"], json!("turn_usage"));
+        assert_eq!(native["backend"], json!("native"));
+        assert_eq!(native["inputTokens"], json!(11));
+        assert_eq!(native["outputTokens"], json!(22));
+        assert_eq!(native["cacheReadTokens"], json!(33));
+        assert_eq!(native["cacheWriteTokens"], json!(44));
+        assert_eq!(native["toolCalls"], json!(5));
+        assert_eq!(native["durationMs"], json!(678));
+        assert_eq!(native["model"], json!("gpt-5"));
+        // A backend that never reported a model id must serialise as null, not vanish.
+        let unknown = turn_usage_event(BackendKind::Pi, &TurnUsage::default());
+        assert!(unknown.get("model").is_some());
+        assert_eq!(unknown["model"], Value::Null);
     }
 
     #[test]
