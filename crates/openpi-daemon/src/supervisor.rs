@@ -8,7 +8,9 @@ use tokio::sync::{broadcast, Mutex};
 
 use crate::follow_up_queue::{
     plan_follow_up, EnqueueOutcome, FollowUpAction, FollowUpQueue, QueuedTurn,
+    MAX_PENDING_FOLLOW_UPS,
 };
+use crate::follow_up_store::FollowUpStore;
 
 pub fn openpi_dir() -> PathBuf {
     if let Ok(p) = std::env::var("OPENPI_DIR") {
@@ -83,6 +85,9 @@ pub struct Supervisor {
     /// [`crate::follow_up_queue::MAX_PENDING_FOLLOW_UPS`], drained when the
     /// running turn settles.
     follow_ups: Arc<Mutex<HashMap<String, FollowUpQueue>>>,
+    /// Gap D4c: the disk mirror of `follow_ups`. A restart inside the parking
+    /// window used to delete 追问 the RPC had already answered "queued" for.
+    follow_up_store: FollowUpStore,
     pub event_tx: broadcast::Sender<(String, Value)>,
     pub jev: Arc<openpi_jev::JevCoordinator>,
     pub memory: Arc<openpi_memory::CodebaseMemoryManager>,
@@ -206,6 +211,9 @@ impl Supervisor {
         let supervisor = Self {
             sessions: Arc::new(Mutex::new(map)),
             follow_ups: Arc::new(Mutex::new(HashMap::new())),
+            // Resolved from OPENPI_DIR / OPENPI_DB_PATH, i.e. this instance's own
+            // data dir: two daemons on different dirs never share the file.
+            follow_up_store: FollowUpStore::from_env(),
             event_tx,
             jev,
             memory,
@@ -255,6 +263,14 @@ impl Supervisor {
         let sup_follow_up = supervisor.clone();
         tokio::spawn(async move {
             sup_follow_up.run_follow_up_drain_loop().await;
+        });
+
+        // D4c: a previous process may have died holding parked 追问. They were
+        // acknowledged as "queued", so they are loaded and started here instead
+        // of being silently forgotten by the restart.
+        let sup_recover = supervisor.clone();
+        tokio::spawn(async move {
+            sup_recover.recover_parked_follow_ups().await;
         });
 
         supervisor
@@ -746,12 +762,55 @@ impl Supervisor {
 
     /// Parks a follow-up. The position comes back from the queue itself, not
     /// from a planner that could have been overtaken by a concurrent frame.
+    ///
+    /// D4c: the same call writes the turn to the sidecar, so the "queued"
+    /// position the RPC is about to report survives a restart. The write happens
+    /// before the turn is visible in memory, and only when the queue really has
+    /// room (a rejected frame was never acknowledged, so it must not be
+    /// persisted).
     async fn enqueue_follow_up(&self, session_id: &str, turn: QueuedTurn) -> EnqueueOutcome {
         let mut queues = self.follow_ups.lock().await;
-        queues
-            .entry(session_id.to_string())
-            .or_default()
-            .enqueue(turn)
+        let queue = queues.entry(session_id.to_string()).or_default();
+        if queue.len() >= MAX_PENDING_FOLLOW_UPS {
+            // Let `enqueue` produce the authoritative rejection.
+            return queue.enqueue(turn);
+        }
+        queue.enqueue(self.park_on_disk(session_id, turn))
+    }
+
+    /// Persists a turn that is about to wait and attaches its sidecar ticket.
+    ///
+    /// Failure is loud but not fatal: the turn still parks in memory for this
+    /// process; only a restart would lose it.
+    fn park_on_disk(&self, session_id: &str, mut turn: QueuedTurn) -> QueuedTurn {
+        turn.parked_id = self.follow_up_store.park(session_id, &turn);
+        turn
+    }
+
+    /// Loads everything a previous process left parked and starts those turns.
+    ///
+    /// `warn!`, not `info!`: recovery means a user is about to see a turn they
+    /// thought had been lost, and a daemon that "restarted cleanly" while
+    /// silently replaying 追问 would be just as untruthful as one that dropped
+    /// them.
+    async fn recover_parked_follow_ups(&self) {
+        // One small read at startup; no point paying for a blocking task.
+        let restored = {
+            let mut queues = self.follow_ups.lock().await;
+            self.follow_up_store.restore_into(&mut queues)
+        };
+        if restored.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            "Recovered {} parked follow-up(s) across {} session(s) from {} after a restart; starting them in the order they were sent",
+            restored.total,
+            restored.sessions.len(),
+            self.follow_up_store.path().display()
+        );
+        for session_id in restored.sessions {
+            self.drain_follow_up(&session_id).await;
+        }
     }
 
     /// Removes the next follow-up, dropping the map entry once it is empty so a
@@ -786,8 +845,22 @@ impl Supervisor {
     /// The count goes into the log and an event because the RPC already told the
     /// client those turns were "queued".
     async fn clear_follow_ups(&self, session_id: &str) -> usize {
-        let mut queues = self.follow_ups.lock().await;
-        queues.remove(session_id).map(|q| q.len()).unwrap_or(0)
+        let dropped = {
+            let mut queues = self.follow_ups.lock().await;
+            queues.remove(session_id).map(|q| q.len()).unwrap_or(0)
+        };
+        // D4c: an abort also drops the on-disk mirror, otherwise a restart would
+        // replay exactly the turns the user just cancelled.
+        let from_disk = self.follow_up_store.forget_session(session_id);
+        if from_disk != dropped {
+            tracing::warn!(
+                "session {} dropped {} queued follow-up(s) in memory and {} on disk",
+                session_id,
+                dropped,
+                from_disk
+            );
+        }
+        dropped
     }
 
     /// Drains queued follow-ups when sessions settle (gap D4).
@@ -859,6 +932,14 @@ impl Supervisor {
             self.requeue_follow_up(session_id, turn).await;
             return;
         }
+        // D4c: hand-off point. The sidecar entry is deleted *here*, before the
+        // engine is asked to run the turn — not when the turn settles. A crash
+        // in the middle of a turn must not make recovery start it again: the
+        // engine already began, and replaying it would run the user's message
+        // twice (and journal the second copy as a fresh turn). Dropping it before
+        // `start_turn` can at worst lose a turn whose start then fails, which the
+        // error arm below re-parks instead of accepting.
+        self.follow_up_store.forget_turn(&turn);
         match self
             .start_turn(session_id, &turn, &cwd, model_override.as_deref())
             .await
@@ -881,6 +962,11 @@ impl Supervisor {
                     session_id,
                     error
                 );
+                // D4c: the sidecar entry was dropped at hand-off, and this turn
+                // never actually reached the engine. Put it back at the head (and
+                // back on disk) so neither a retry nor a restart can lose it.
+                let restored = self.park_on_disk(session_id, turn.clone());
+                self.requeue_follow_up(session_id, restored).await;
                 let _ = self.event_tx.send((
                     session_id.to_string(),
                     serde_json::json!({

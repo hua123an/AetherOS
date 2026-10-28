@@ -36,6 +36,12 @@ pub const MAX_PENDING_FOLLOW_UPS: usize = 8;
 pub struct QueuedTurn {
     pub message: String,
     pub images: Vec<TurnImage>,
+    /// Ticket in the on-disk sidecar (gap D4c), `None` for a turn that was never
+    /// parked on disk (it started immediately, or persistence failed loudly).
+    ///
+    /// The supervisor deletes exactly this entry when it hands the turn to the
+    /// engine, so a restart can never re-run a turn that already started.
+    pub parked_id: Option<u64>,
 }
 
 impl QueuedTurn {
@@ -43,6 +49,7 @@ impl QueuedTurn {
         Self {
             message: message.into(),
             images,
+            parked_id: None,
         }
     }
 }
