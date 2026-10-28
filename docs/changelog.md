@@ -7,6 +7,28 @@
 
 ## 已完成的工作与特性记录
 
+### 第二轮：A4 / B3 / D4c / D4-residual #2（2026-10-29 同一轮内）
+
+- **A4 模型能力元数据三底座不一致**：`backend::ModelCapabilities::for_kind/table()` 成为唯一
+  事实来源（一格一句人话：`Honoured(通道)` / `Dropped(原因)`）。codex 的 `config.toml` 现在带
+  `model_context_window` / `model_max_output_tokens` / `model_reasoning_effort`，而且
+  `provider_signature()` 把它们算进去 —— 改配置会真的重启 app-server，不是继续跑旧数字；
+  pi 的 `reasoning` 走 `set_thinking_level`，`set_model` 拆出纯函数 `set_model_payload()`
+  带 `contextWindow`/`maxTokens`，`model_key` 初值为空所以第一轮就推 spec。
+- **B3 journal 写边界校验**：三个写者都走 `append_entry` → `append_entry_as(writer, entry)`，
+  校验规则从**读者**反推（不是发明 schema）。错 `type` / 缺 `role` / block 无 `type` /
+  assistant 无文本 / `timestamp` 非字符串 / image 块缺 `data` → 写之前拒绝 + `error!` 点名
+  写者、会话、字段，并返回真 `Err`。理由是坏行永久污染该会话每一次 replay。
+- **D4c 排队的追问落盘**：`follow_up_store`（数据库旁的 `follow-ups.json`，入队即写、rename 原子），
+  **交接给引擎时**才删条目（半途崩溃不重跑），启动时 `recover_parked_follow_ups()` 按序恢复并
+  **真的开始跑**；坏文件改名隔离不挡启动；64 条 / 8 MiB 有界，图片太大那条降级纯文本。
+- **D4 residual #2**：`run_follow_up_sweep` 每 30s 扫一遍"有排队但没在跑"的会话，走**同一条**
+  `drain_follow_up`；空闲无声、卡住 5 分钟后只报一次、失败 10 分钟退避、`shutdown_all` 里
+  5s 内可停。彻底不再"等一个可能永远不会来的 settle"。
+- 验证：`cargo test --workspace` + `yarn typecheck` + 前端 441 测试 + `yarn check:targets`
+  全绿；`smoke:images`（含重启回放）、`smoke:followup` 在合并后的树上 PASS，装好的
+  `/Applications/OpenPI.app` 二进制上再跑一遍同样 PASS。
+
 ### 一轮把剩下的「假成功 / 半条」全收了：C1、B2、A3、D1c、D4b、D5（2026-10-29）
 
 起点是上一轮那句"脏文件留着干什么"：51 个未提交文件先把工作树理顺（4 个 wip 检查点，

@@ -137,13 +137,20 @@
 - 仍未闭环的部分（通道/触发条件的三套）见下：那份是三底座各自的 spawn 时机差异，
   不是预算数字问题，留给 C2/D2 一起做。
 
-### A4. 模型能力元数据消费不一致
-
-### B3. journal 三个写者，一个 schema，无校验
+### B3. journal 三个写者，一个 schema，无校验 → ✅ 已闭环 2026-10-29
 - codex：`journal_turn_items()`（`codex.rs:517`）
 - pi：`journal_pi_assistant()`（`mod.rs:504`）
 - native：会话循环内另一条路径
 - 无 schema 校验：写歪了只能靠 `replay()` 时才发现。
+- **修法（已落地）**：三个写者最终都走 `append_entry` → `append_entry_as(writer, entry)`，
+  校验就放在那里，而不是抄三份。`validate_entry` 的规则是从**读者**反推的
+  （`entry_to_message` / `image_block_to_data_url` / `last_entry_id_tail` / `replay()` 里
+  `unwrap_or(0)` 的用量读取 / daemon 的 `timestamp` 解析），不是自己发明一套 schema：
+  错 `type`、缺 `role`、block 没有 `type`、assistant 没有文本、`timestamp` 不是字符串、
+  image 块缺 `data` —— 一律在**写之前**拒绝，`error!` 里点名写者/会话/哪个字段，并返回
+  真 `Err`（不把 `Result` 悄悄变 `Ok`）。
+- 为什么必须拒写而不是修好再写：坏行是**永久**的，它会污染该会话之后每一次 replay。
+- 老 journal 不受影响：读取路径没变，历史里的怪行照旧被跳过（有测试）。
 
 ### B4. 拼装方式靠隐式顺序
 - `prompt_for_backend()` 是字符串顺序拼接 + `if kind != Codex` 分支。
@@ -323,6 +330,33 @@
 5. 有界：文件不能无限长，图片载荷超出可持久化上限时**整条降级为纯文本并 `warn!`**，
    不许截断 base64（半个 base64 解码等于没有）。
 
+**✅ 已闭环 2026-10-29**（`crates/openpi-daemon/src/follow_up_store.rs`）：
+- sidecar 是数据库旁边的 `follow-ups.json`，解析顺序与 daemon 其它状态一致
+  （`OPENPI_DB_PATH` 优先，否则 `OPENPI_DIR`/`~/.openpi`），所以隔离冒烟各写各的；
+  入队即写（临时文件 + rename），只有启动时读。
+- 删除时机在**交给引擎前一步**（`drain_follow_up` 里 `start_turn` 之前），理由是半途崩溃
+  不能重跑一条引擎可能已经开始的轮次；起不来（没进引擎）的会**重新排回队首并写回磁盘**；
+  `abort` 会把该会话的镜像整份丢掉 —— 用户按了停止就不该在重启后偷偷把它跑完。
+- 启动时 `Supervisor::new` 拉起 `recover_parked_follow_ups()`：按入队顺序恢复、`warn!` 条数、
+  然后**真的把轮次跑起来**。实测在真 daemon 上：seeded sidecar → 日志出现
+  `Recovered 1 parked follow-up(s)`，交接时条目被删。
+- 永不像个地雷：坏 JSON / 未知 `version` → `error!` + 改名成
+  `follow-ups.json.corrupt-<uuid>`（改名失败则丢弃），daemon 照常启动。增长有界
+  （64 条 / 8 MiB，超了淘汰最旧 + `warn!`），图片太大就那条降级成纯文本，base64 绝不截断。
+- 测试：同目录重建 supervisor 后两条按序回来并真的开跑、交接后重启不重跑、坏文件不挡启动、
+  两个数据目录互不可见、超大图片降级 —— 5 个单测。
+
+**D4 residual #2（只由 settle 驱动）✅ 已闭环 2026-10-29**：
+- `run_follow_up_sweep` 每 `FOLLOW_UP_SWEEP_INTERVAL`（30s）扫一遍：会话有排队、且没有在跑的
+  轮次，就调**现成的** `drain_follow_up` —— 顺序、每会话只起一轮的复查、落盘交接都只有一处。
+- 空闲无声：空队列只花一次锁 + 一次早退；真晚了才记一条。卡住的会话只报一次（5 分钟后
+  `warn!` 带 pending 数、已等时长、上次错误），失败重排走 10 分钟退避，不会每 30s 刷屏。
+- 干净收尾：任务由 `CancellationToken` 取消并在 `shutdown_all` 里 await（最多 5s），引擎先别走。
+- `drain_follow_up` 改回 `DrainOutcome`：settle 驱动的调用者照旧每次失败都喊，sweep 故意不喊。
+
+**D4 residual #3（abort 与"刚取走队首"之间的窄窗口）仍留着**：要根治得给队列加 generation/epoch，
+本轮判断不值得 —— 它需要"停止"恰好落在一次 await 的长度里。
+
 
 ### D5. 装 daemon 时实测到：**两个 daemon 同时活着，一个守着已死的 socket**（2026-10-29）
 
@@ -494,9 +528,12 @@ base 进程和一份 state。
 | ~~P1~~ | ~~D1c 图片进 journal（replay 后图片丢失）~~ | ✅ 2026-10-29 完成：entry 存 image 块，`replay()`/`load_history_messages()` 都重建；`smoke:images` 加了「杀 daemon → 重启 → 追问」的回放断言 | `session_journal.rs` + `agent_loop.rs` |
 | ~~P2~~ | ~~D4 daemon 缺 `follow_up` 分支（`_ => Ok(true)` 假成功）~~ | ✅ 2026-10-29 完成：空闲→立即起、忙→有界 FIFO(8) 排空于 `agent_settled`、回包 `started`/`queued(position)`、满队列显式报错 | `supervisor.rs` + `follow_up_queue.rs` |
 | ~~P1~~ | ~~D4b Tauri 丢掉 `follow_up` 回包（`Ok(json!(true))`）~~ | ✅ 2026-10-29 完成：回包透传 + composer 出「排队中 #N」 | `ipc_handlers.rs` + `apps/desktop/web/**` |
-| **P1** | D4c 排队的追问不落盘（重启即丢，而 RPC 已答过 queued） | 用户以为发出去了，重启后静默消失 | `supervisor.rs` + sidecar |
+| ~~P1~~ | ~~D4c 排队的追问不落盘（重启即丢，而 RPC 已答过 queued）~~ | ✅ 2026-10-29 完成：`follow_up_store` sidecar（入队即写、交接即删、启动恢复并真跑、坏文件隔离、有界） | `follow_up_store.rs` + `supervisor.rs` |
 | **P3** | D2 生命周期 | 架构级，需设计 | 新建 trait 方法 |
-| **P4** | A4/A5/E1 元数据与工具集统一 | 依赖上层设计 | 大 |
+| ~~P4~~ | ~~A4 模型能力元数据三底座不一致~~ | ✅ 2026-10-29 完成：`max_tokens`/reasoning 真的进请求、`context_window` 参与压缩决策、做不到的字段显式告警 | `backend/{pi,codex,mod}.rs` |
+| ~~P2~~ | ~~B3 journal 三个写者无校验~~ | ✅ 2026-10-29 完成：`append_entry_as` 一处校验，规则从读者反推，坏行拒写而不是写进去 | `session_journal.rs` |
+| ~~P2~~ | ~~D4 residual #2 队列只由 settle 驱动~~ | ✅ 2026-10-29 完成：30s sweep 走同一条 drain，卡住只报一次、5s 内可停 | `supervisor.rs` |
+| **P4** | A5/E1 内置工具集与预算语义统一 | 依赖上层设计 | 大 |
 
 ## 验证纪律（针对本类缺口）
 
