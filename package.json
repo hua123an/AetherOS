@@ -19,6 +19,7 @@
     "cost": "python3 scripts/cost-baseline.py",
     "smoke:codex": "bash scripts/smoke-codex-daemon.sh",
     "smoke:images": "bash scripts/smoke-images.sh",
+    "smoke:followup": "bash scripts/smoke-followup.sh",
     "check:targets": "bash scripts/check-targets.sh",
     "check": "yarn typecheck && yarn test"
   },
