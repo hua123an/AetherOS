@@ -82,14 +82,6 @@ pub struct CasStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistoryTurnRecord {
-    pub turn_index: u64,
-    pub role: String,
-    pub content: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalMemoryRecord {
     pub id: String,
@@ -190,17 +182,7 @@ impl Storage {
     fn init_schema(&self) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sessions (
-                session_id TEXT PRIMARY KEY,
-                cwd TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                name TEXT,
-                model TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tasks (
+            "CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 prompt TEXT NOT NULL,
@@ -268,15 +250,6 @@ impl Storage {
                 created_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS session_history (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                turn_index INTEGER NOT NULL,
-                role TEXT NOT NULL,
-                content_hash TEXT NOT NULL REFERENCES cas_blobs(hash),
-                created_at TEXT NOT NULL
-            );
-
             CREATE TABLE IF NOT EXISTS personal_memories (
                 id TEXT PRIMARY KEY,
                 category TEXT NOT NULL,
@@ -331,7 +304,62 @@ impl Storage {
                 error TEXT,
                 tokens_used INTEGER,
                 duration_ms INTEGER
-            );",
+            );
+
+            -- Crew (群聊): a group thread fans one operator message out to several
+            -- agent sessions in parallel, then the chief session closes the round.
+            CREATE TABLE IF NOT EXISTS crew_threads (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                chief_session_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS crew_members (
+                thread_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                joined_at TEXT NOT NULL,
+                PRIMARY KEY (thread_id, session_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS crew_messages (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_crew_messages_thread ON crew_messages(thread_id, created_at);",
+        )?;
+        // 群聊成员最初只存会话 id；现在成员是「模型」，需要补列。CREATE TABLE
+        // IF NOT EXISTS 不会给已有表加列，所以这里做一次幂等的列探测。
+        let has_model = conn
+            .prepare("PRAGMA table_info(crew_members)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|column| column == "model");
+        if !has_model {
+            conn.execute(
+                "ALTER TABLE crew_members ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+
+        // One-time cleanup of four tables that never had a writer. `sessions` /
+        // `session_history` had zero INSERTs in the codebase and
+        // `session_events` / `session_graph_state` lost their CREATE TABLE long
+        // ago — on a live install all four held 0 rows while the real transcript
+        // lived in `~/.openpi/sessions/<id>.jsonl`. Dropping them here stops the
+        // next contributor from trusting a schema that carries no data.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS session_events;
+             DROP TABLE IF EXISTS session_graph_state;
+             DROP TABLE IF EXISTS session_history;
+             DROP TABLE IF EXISTS sessions;",
         )?;
         Ok(())
     }
@@ -1450,54 +1478,6 @@ impl Storage {
         Ok(res)
     }
 
-    /// Appends a turn to session history, storing its text payload into CAS for zero-redundancy.
-    pub fn append_history_turn(
-        &self,
-        session_id: &str,
-        turn_index: u64,
-        role: &str,
-        content: &str,
-    ) -> anyhow::Result<String> {
-        let (hash, _) = self.put_cas_blob(content.as_bytes())?;
-        let id = format!("{}:{}", session_id, turn_index);
-        let now = chrono::Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO session_history (id, session_id, turn_index, role, content_hash, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET content_hash = excluded.content_hash",
-            params![id, session_id, turn_index as i64, role, hash, now],
-        )?;
-        Ok(hash)
-    }
-
-    /// Fetches all history turns for a session in order, resolving content from CAS.
-    pub fn get_session_history(&self, session_id: &str) -> anyhow::Result<Vec<HistoryTurnRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT h.turn_index, h.role, b.content, h.created_at
-             FROM session_history h
-             JOIN cas_blobs b ON h.content_hash = b.hash
-             WHERE h.session_id = ?1
-             ORDER BY h.turn_index ASC",
-        )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            let blob: Vec<u8> = row.get(2)?;
-            let text = String::from_utf8_lossy(&blob).to_string();
-            Ok(HistoryTurnRecord {
-                turn_index: row.get::<_, i64>(0)? as u64,
-                role: row.get(1)?,
-                content: text,
-                created_at: row.get(3)?,
-            })
-        })?;
-        let mut res = Vec::new();
-        for r in rows {
-            res.push(r?);
-        }
-        Ok(res)
-    }
-
     /// Returns storage-level CAS statistics (blob count, total ref count, total unique bytes).
     pub fn get_cas_stats(&self) -> anyhow::Result<CasStats> {
         let conn = self.conn.lock().unwrap();
@@ -1605,6 +1585,230 @@ impl Storage {
             ],
         )?;
         Ok(())
+    }
+}
+
+/// 群聊消息 id 的进程内序号：时间戳在同一纳秒内可能重复，序号保证唯一。
+static CREW_MESSAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 群聊线程：一条群消息会扇出给多个成员会话并行作答，再由主脑会话收尾。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrewThread {
+    pub id: String,
+    pub title: String,
+    pub chief_session_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrewMember {
+    pub thread_id: String,
+    pub session_id: String,
+    pub label: String,
+    /// 成员使用的模型键（`provider/model`）。每个成员一个模型、一个独立会话。
+    #[serde(default)]
+    pub model: String,
+    pub joined_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrewMessage {
+    pub id: String,
+    pub thread_id: String,
+    /// `"user"`，或成员会话 id（主脑也用它自己的会话 id，`kind` 区分收尾调度表）。
+    pub sender: String,
+    /// `text` | `dispatch` | `note`
+    pub kind: String,
+    pub content: String,
+    pub created_at: String,
+}
+
+impl Storage {
+    pub fn create_crew_thread(
+        &self,
+        id: &str,
+        title: &str,
+        chief_session_id: Option<&str>,
+        members: &[(String, String, String)],
+    ) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO crew_threads (id, title, chief_session_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, chief_session_id = excluded.chief_session_id, updated_at = excluded.updated_at",
+            params![id, title, chief_session_id, now],
+        )?;
+        for (session_id, label, model) in members {
+            conn.execute(
+                "INSERT INTO crew_members (thread_id, session_id, label, model, joined_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(thread_id, session_id) DO UPDATE SET label = excluded.label, model = excluded.model",
+                params![id, session_id, label, model, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_crew_threads(&self) -> anyhow::Result<Vec<CrewThread>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, chief_session_id, created_at, updated_at FROM crew_threads ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CrewThread {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                chief_session_id: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        let mut threads = Vec::new();
+        for row in rows {
+            threads.push(row?);
+        }
+        Ok(threads)
+    }
+
+    pub fn get_crew_thread(&self, id: &str) -> anyhow::Result<Option<CrewThread>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, chief_session_id, created_at, updated_at FROM crew_threads WHERE id = ?1",
+        )?;
+        let thread = stmt
+            .query_row(params![id], |row| {
+                Ok(CrewThread {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    chief_session_id: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })
+            .optional()?;
+        Ok(thread)
+    }
+
+    pub fn crew_members(&self, thread_id: &str) -> anyhow::Result<Vec<CrewMember>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, session_id, label, model, joined_at FROM crew_members WHERE thread_id = ?1 ORDER BY joined_at, session_id",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok(CrewMember {
+                thread_id: row.get(0)?,
+                session_id: row.get(1)?,
+                label: row.get(2)?,
+                model: row.get(3)?,
+                joined_at: row.get(4)?,
+            })
+        })?;
+        let mut members = Vec::new();
+        for row in rows {
+            members.push(row?);
+        }
+        Ok(members)
+    }
+
+    /// 记录「这条对话里某个模型对应的隔离会话」，供后续 @ 调度复用。
+    pub fn upsert_crew_member(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        label: &str,
+        model: &str,
+    ) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO crew_members (thread_id, session_id, label, model, joined_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(thread_id, session_id) DO UPDATE SET label = excluded.label, model = excluded.model",
+            params![thread_id, session_id, label, model, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_crew_member(&self, thread_id: &str, session_id: &str) -> anyhow::Result<bool> {        let conn = self.conn.lock().unwrap();
+        let count = conn.execute(
+            "DELETE FROM crew_members WHERE thread_id = ?1 AND session_id = ?2",
+            params![thread_id, session_id],
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn delete_crew_thread(&self, id: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM crew_messages WHERE thread_id = ?1", params![id])?;
+        conn.execute("DELETE FROM crew_members WHERE thread_id = ?1", params![id])?;
+        let count = conn.execute("DELETE FROM crew_threads WHERE id = ?1", params![id])?;
+        Ok(count > 0)
+    }
+
+    pub fn append_crew_message(
+        &self,
+        thread_id: &str,
+        sender: &str,
+        kind: &str,
+        content: &str,
+    ) -> anyhow::Result<CrewMessage> {
+        let message = CrewMessage {
+            id: format!(
+                "crewmsg-{}-{}",
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+                CREW_MESSAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+            thread_id: thread_id.to_string(),
+            sender: sender.to_string(),
+            kind: kind.to_string(),
+            content: content.to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO crew_messages (id, thread_id, sender, kind, content, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                message.id,
+                message.thread_id,
+                message.sender,
+                message.kind,
+                message.content,
+                message.created_at
+            ],
+        )?;
+        conn.execute(
+            "UPDATE crew_threads SET updated_at = ?2 WHERE id = ?1",
+            params![thread_id, message.created_at],
+        )?;
+        Ok(message)
+    }
+
+    pub fn list_crew_messages(&self, thread_id: &str) -> anyhow::Result<Vec<CrewMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, sender, kind, content, created_at FROM crew_messages WHERE thread_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok(CrewMessage {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                sender: row.get(2)?,
+                kind: row.get(3)?,
+                content: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row?);
+        }
+        Ok(messages)
     }
 }
 
@@ -1875,6 +2079,26 @@ mod tests {
     }
 
     #[test]
+    fn dead_session_tables_are_not_in_the_schema() {
+        // `sessions` / `session_history` had zero INSERTs and
+        // `session_events` / `session_graph_state` had already lost their DDL:
+        // on a live install all four held 0 rows while the transcript lived in
+        // JSONL. init_schema() drops them so nobody trusts an empty schema.
+        let storage = Storage::in_memory().unwrap();
+        let conn = storage.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table'
+                   AND name IN ('sessions','session_history','session_events','session_graph_state')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "dead session tables must stay dropped");
+    }
+
+    #[test]
     fn test_cas_deduplication() {
         let storage = Storage::in_memory().unwrap();
         let payload = "console.log('identical across 100 turns');";
@@ -1895,17 +2119,6 @@ mod tests {
 
         let recovered = storage.get_cas_blob(&hash1).unwrap().unwrap();
         assert_eq!(String::from_utf8(recovered).unwrap(), payload);
-
-        // Append to history
-        storage
-            .append_history_turn("sess-1", 0, "user", "hi")
-            .unwrap();
-        storage
-            .append_history_turn("sess-1", 1, "tool", payload)
-            .unwrap();
-        let history = storage.get_session_history("sess-1").unwrap();
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[1].content, payload);
     }
 
     #[test]
@@ -2129,12 +2342,15 @@ mod action_receipt_regressions {
         }
     }
 
+    static DB_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     struct TestDb(std::path::PathBuf);
     impl TestDb {
         fn new() -> Self {
+            let counter = DB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "openpi-receipt-{}-{}.db",
+                "openpi-receipt-{}-{}-{}.db",
                 std::process::id(),
+                counter,
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -2315,5 +2531,76 @@ mod action_receipt_regressions {
         assert!(legacy.execution.is_none());
         assert!(!storage.claim_action_card("legacy", "now").unwrap());
         assert_eq!(storage.list_action_cards(None, 10).unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod crew_tests {
+    use super::*;
+
+    #[test]
+    fn crew_threads_round_trip_and_delete_cascades() {
+        let storage = Storage::in_memory().unwrap();
+        storage
+            .create_crew_thread(
+                "crew-1",
+                "产品群",
+                Some("crew-s-chief"),
+                &[
+                    (
+                        "crew-s-chief".to_string(),
+                        "参谋长".to_string(),
+                        "anthropic/claude".to_string(),
+                    ),
+                    (
+                        "crew-s-a".to_string(),
+                        "研究员".to_string(),
+                        "openai/gpt".to_string(),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let threads = storage.list_crew_threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].title, "产品群");
+        assert_eq!(threads[0].chief_session_id.as_deref(), Some("crew-s-chief"));
+        let members = storage.crew_members("crew-1").unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().any(|member| member.model == "openai/gpt"));
+
+        storage
+            .append_crew_message("crew-1", "user", "text", "今天推进什么")
+            .unwrap();
+        let member = storage
+            .append_crew_message("crew-1", "crew-s-a", "text", "我这边查完了")
+            .unwrap();
+        assert!(member.id.starts_with("crewmsg-"));
+        let messages = storage.list_crew_messages("crew-1").unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].sender, "crew-s-a");
+        assert_eq!(messages[1].kind, "text");
+
+        assert!(storage.delete_crew_thread("crew-1").unwrap());
+        assert!(storage.list_crew_messages("crew-1").unwrap().is_empty());
+        assert!(storage.crew_members("crew-1").unwrap().is_empty());
+        assert!(storage.get_crew_thread("crew-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn crew_member_upsert_keeps_one_row_per_session() {
+        let storage = Storage::in_memory().unwrap();
+        storage
+            .create_crew_thread("crew-2", "群", None, &[("crew-s-a".into(), "旧名".into(), "m1".into())])
+            .unwrap();
+        storage
+            .create_crew_thread("crew-2", "群", None, &[("crew-s-a".into(), "新名".into(), "m2".into())])
+            .unwrap();
+        let members = storage.crew_members("crew-2").unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].label, "新名");
+        assert_eq!(members[0].model, "m2");
+        assert!(storage.remove_crew_member("crew-2", "crew-s-a").unwrap());
+        assert!(storage.crew_members("crew-2").unwrap().is_empty());
     }
 }

@@ -3,12 +3,45 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 
 use crate::types::{JevAnswer, JevQuestion, JevRequest, JevResponse};
+
+/// ONNX Runtime allows exactly one environment per process, so it is created
+/// lazily and shared by every verdict engine instance.
+static ORT_ENV: std::sync::Mutex<Option<Environment>> = std::sync::Mutex::new(None);
+
+/// Returns the process-wide ONNX Runtime environment, creating it on first use.
+///
+/// `dylib` selects a specific `onnxruntime` shared library for `load-dynamic`
+/// builds; pass `None` to use the default discovery.
+pub fn ort_environment_from(dylib: Option<&Path>) -> Result<Environment> {
+    let mut slot = ORT_ENV
+        .lock()
+        .map_err(|_| anyhow!("ort environment lock poisoned"))?;
+    if let Some(env) = slot.as_ref() {
+        return Ok(env.clone());
+    }
+    let builder = match dylib {
+        Some(path) => {
+            ort::init_from(path).map_err(|e| anyhow!("ort init_from({:?}) failed: {e:?}", path))?
+        }
+        None => ort::init(),
+    };
+    let env = builder
+        .build()
+        .map_err(|e| anyhow!("ort environment init failed: {e}"))?;
+    *slot = Some(env.clone());
+    Ok(env)
+}
+
+fn ort_environment() -> Result<Environment> {
+    ort_environment_from(None)
+}
 
 /// Constant anchors used by `Noul` questions. They are embedded once per request
 /// alongside the other candidates rather than on every question.
@@ -44,7 +77,8 @@ impl LocalVerdictEngine {
 
         // ort::init() 可能会在缺少动态库时 panic，用 catch_unwind 守护
         let session = match std::panic::catch_unwind(|| {
-            Session::builder()
+            let env = ort_environment()?;
+            Session::builder(&env)
                 .map_err(|e| anyhow!("ort session builder failed: {e}"))?
                 .with_intra_threads(2)
                 .map_err(|e| anyhow!("ort intra_threads failed: {e}"))?

@@ -504,7 +504,9 @@ async fn handle_request(
             Err(e) => ServerMessage::err(id, e.to_string()),
         },
         ClientRequest::App { id, op } => {
-            handle_app_op(
+            // 一次 op 失败不能吞掉响应：那会让客户端一直等（看起来像假死）。
+            let response_id = id.clone();
+            match handle_app_op(
                 &id,
                 &op,
                 &storage,
@@ -513,7 +515,11 @@ async fn handle_request(
                 &supervisor.memory,
                 &cloud,
             )
-            .await?
+            .await
+            {
+                Ok(message) => message,
+                Err(error) => ServerMessage::err(response_id, error.to_string()),
+            }
         }
         ClientRequest::Shutdown { id } => {
             supervisor.shutdown_all().await;

@@ -6,8 +6,7 @@ use serde_json::Value;
 use tracing::info;
 use uuid::Uuid;
 
-struct ActionCardExecutionGuard {
-    storage: Storage,
+struct ActionCardExecutionGuard {    storage: Storage,
     id: String,
     started: std::time::Instant,
     armed: bool,
@@ -804,6 +803,64 @@ pub async fn handle_app_op(
             Ok(ServerMessage::ok(
                 id,
                 serde_json::json!({ "success": success }),
+            ))
+        }
+
+        // --- 对话内多 agent 调度（@ 单个 / @所有人）---
+        "conversation_dispatch" => {
+            let conversation_id = match op.get("conversationId").and_then(Value::as_str) {
+                Some(id) if !id.is_empty() => id.to_string(),
+                _ => return Ok(ServerMessage::err(id, "缺少 conversationId")),
+            };
+            let text = match op.get("text").and_then(Value::as_str) {
+                Some(text) if !text.trim().is_empty() => text.trim().to_string(),
+                _ => return Ok(ServerMessage::err(id, "消息不能为空")),
+            };
+            // mentions: [{ model, label }]，前端把 @所有人 展开成具体模型列表。
+            let mentions = op
+                .get("mentions")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let model = item.get("model").and_then(Value::as_str)?.trim().to_string();
+                            if model.is_empty() {
+                                return None;
+                            }
+                            let label = item
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|label| !label.is_empty())
+                                .unwrap_or(&model)
+                                .to_string();
+                            Some((model, label))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if mentions.is_empty() {
+                return Ok(ServerMessage::err(id, "没有可调度的 agent"));
+            }
+            let supervisor = supervisor.clone();
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::crew::run_conversation_dispatch(
+                    supervisor,
+                    storage,
+                    conversation_id.clone(),
+                    text,
+                    mentions,
+                )
+                .await
+                {
+                    tracing::warn!("conversation dispatch failed for {}: {}", conversation_id, error);
+                }
+            });
+            Ok(ServerMessage::ok(
+                id,
+                serde_json::json!({ "accepted": true }),
             ))
         }
 

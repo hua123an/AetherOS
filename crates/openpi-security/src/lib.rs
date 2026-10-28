@@ -9,5 +9,6 @@ pub mod scanner;
 
 pub use rules::{compiled_rules, ioc_anchor_matcher, rule_count, Rule, Severity, IOC_ANCHORS};
 pub use scanner::{
-    scan_content, scan_content_with_tools, scan_dir, scan_file, skills_dir, Finding, ScanReport,
+    fingerprint_of, scan_content, scan_content_with_tools, scan_dir, scan_file, skills_dir,
+    Confidence, Finding, ScanReport, Verdict,
 };

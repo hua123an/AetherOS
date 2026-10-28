@@ -1,6 +1,7 @@
 pub mod agent_backend;
 pub mod app_ops;
 pub mod cloud_sync;
+pub mod crew;
 pub mod decision;
 pub mod event_bus;
 pub mod event_producers;
@@ -15,6 +16,7 @@ pub mod supervisor;
 pub mod task_runner;
 
 pub use cloud_sync::{run_cloud_sync_loop, CloudAuth, CloudStatus, CloudSync};
+pub use crew::{run_conversation_dispatch, mention_directive, signature_prefix};
 pub use decision::{DecisionAction, DecisionEngine};
 pub use event_bus::{AgentEvent, EventBus};
 pub use event_producers as producers;

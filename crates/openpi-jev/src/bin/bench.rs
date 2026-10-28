@@ -1,3 +1,4 @@
+use openpi_jev::engine::onnx::ort_environment_from;
 use ort::session::Session;
 use ort::value::Tensor;
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ fn get_home_dir() -> PathBuf {
 }
 
 fn benchmark_model(
+    env: &ort::environment::Environment,
     name: &str,
     model_path: &PathBuf,
     tokenizer: &Tokenizer,
@@ -27,7 +29,7 @@ fn benchmark_model(
     }
 
     let load_start = Instant::now();
-    let mut session = Session::builder()
+    let mut session = Session::builder(env)
         .map_err(|e| anyhow::anyhow!("{:?}", e))?
         .with_intra_threads(4)
         .map_err(|e| anyhow::anyhow!("{:?}", e))?
@@ -99,13 +101,11 @@ fn benchmark_model(
 fn main() -> anyhow::Result<()> {
     let dylib_path =
         get_home_dir().join(".openpi/lib/onnxruntime-osx-x86_64-1.20.1/lib/libonnxruntime.dylib");
-    if dylib_path.exists() {
-        let _ = ort::init_from(dylib_path.to_str().unwrap())
-            .map_err(|e| anyhow::anyhow!("{:?}", e))?
-            .commit();
+    let env = if dylib_path.exists() {
+        ort_environment_from(Some(&dylib_path))?
     } else {
-        let _ = ort::init().commit();
-    }
+        ort_environment_from(None)?
+    };
 
     let model_dir = get_home_dir().join(".openpi/models/verdict");
     let tokenizer_path = model_dir.join("tokenizer.json");
@@ -121,6 +121,7 @@ fn main() -> anyhow::Result<()> {
 
     if int8_path.exists() {
         benchmark_model(
+            &env,
             "ModernBERT-base (INT8 量化优化版)",
             &int8_path,
             &tokenizer,
@@ -131,6 +132,7 @@ fn main() -> anyhow::Result<()> {
 
     if fp32_path.exists() {
         benchmark_model(
+            &env,
             "ModernBERT-base (FP32 全精度版)",
             &fp32_path,
             &tokenizer,

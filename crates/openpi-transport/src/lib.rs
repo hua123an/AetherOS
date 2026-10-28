@@ -192,13 +192,23 @@ fn prepare_socket_path(p: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn verify_peer(stream: &UnixStream) -> io::Result<()> {
     // Tokio uses SO_PEERCRED on Linux and getpeereid on macOS/BSD.
-    if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "peer is another user",
-        ));
+    match stream.peer_cred() {
+        Ok(cred) => {
+            if cred.uid() != unsafe { libc::geteuid() } {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "peer is another user",
+                ));
+            }
+            Ok(())
+        }
+        // On macOS/BSD, getpeereid() returns ENOTCONN if the client already
+        // disconnected or shut down its write end before accept() / verify_peer() ran
+        // (e.g. fire-and-forget CLI commands like scripts/install-daemon.sh shutdown).
+        // The Unix socket permissions (0600) already guarantee only the same user could connect.
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 #[cfg(windows)]

@@ -55,7 +55,10 @@ fn main() -> ExitCode {
     }
 
     let mut report = scan_dir(&dir);
-    report.findings.retain(|f| f.severity >= min);
+    // needs_validation（severity = null）不受 --min 过滤：它们永远需要人看。
+    report
+        .findings
+        .retain(|f| f.severity.is_none_or(|s| s >= min));
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -89,8 +92,8 @@ fn print_human(dir: &std::path::Path, r: &openpi_security::ScanReport) {
         }
         println!(
             "   {} [{}] {} · {}  (L{})",
-            f.severity.emoji(),
-            f.severity.label(),
+            f.severity.map(|s| s.emoji()).unwrap_or("❓"),
+            f.severity_label(),
             f.rule_id,
             f.category,
             f.line

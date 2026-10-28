@@ -586,6 +586,63 @@ fn save_media_bytes(root: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, St
     }
     Ok(path)
 }
+/// One journal entry reduced to what a timeline needs: when, what kind, and a
+/// one-line gist. Payloads are capped so one `write` call cannot dominate the
+/// response.
+fn summarize_session_entry(seq: u64, entry: &Value) -> Value {
+    let entry_type = entry
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let timestamp = entry.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
+
+    let mut role = Value::Null;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(msg) = entry.get("message") {
+        role = json!(msg.get("role").and_then(|v| v.as_str()).unwrap_or(""));
+        if let Some(contents) = msg.get("content").and_then(|c| c.as_array()) {
+            for c in contents {
+                match c.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                    "text" => {
+                        if let Some(t) = c.get("text").and_then(|v| v.as_str()) {
+                            parts.push(t.to_string());
+                        }
+                    }
+                    "toolCall" => {
+                        if let Some(name) = c.get("name").and_then(|v| v.as_str()) {
+                            parts.push(format!("→ {}", name));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else if let Some(mid) = entry.get("modelId").and_then(|v| v.as_str()) {
+        parts.push(format!("模型切换为 {}", mid));
+    }
+
+    let flat = parts
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let total = flat.chars().count();
+    let summary = if total > 160 {
+        format!("{}…", flat.chars().take(160).collect::<String>())
+    } else {
+        flat
+    };
+
+    json!({
+        "seq": seq,
+        "timestamp": timestamp,
+        "type": entry_type,
+        "role": role,
+        "summary": summary,
+        "truncated": total > 160,
+    })
+}
+
 fn read_session_tail(path: &Path) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(path)?;
@@ -1942,13 +1999,42 @@ pub async fn handle_invoke(
             Ok(json!(null))
         }
 
-        "get_status_segments" => Ok(json!([])),
-
-        "get_session_events" => Ok(json!([])),
-
-        "get_session_task_state" => Ok(json!(null)),
-
-        "clear_conversation_queue" => Ok(json!({ "steering": [], "followUp": [] })),
+        // Real journal events. This used to return a hardcoded `[]` while the
+        // UI declared `getSessionEvents` — a call that could never produce data.
+        // Transcripts live in `~/.openpi/sessions/<id>.jsonl`; read the tail and
+        // reduce each entry to a timeline row.
+        "get_session_events" => {
+            let sid = args
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 200) as usize;
+            if sid.is_empty() {
+                return Ok(json!([]));
+            }
+            let file = find_session_file(sid);
+            if !file.exists() {
+                return Ok(json!([]));
+            }
+            let raw = read_session_tail(&file).unwrap_or_default();
+            let mut events: Vec<Value> = Vec::new();
+            for (seq, line) in raw.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<Value>(line) {
+                    events.push(summarize_session_entry(seq as u64, &entry));
+                }
+            }
+            if events.len() > limit {
+                events.drain(0..events.len() - limit);
+            }
+            Ok(json!(events))
+        }
 
         // ── Models & Specs ─────────────────────────────────────────────────
         "get_model_providers" => {
@@ -2274,7 +2360,7 @@ pub async fn handle_invoke(
         // ── Cloud account data sync (Supabase) ─────────────────────────────
         // Forward every cloud_* op to the daemon as-is, so adding a new op does
         // not require touching this list (a missing op silently no-ops before).
-        c if c.starts_with("cloud_") || c.starts_with("lan_") => {
+        c if c.starts_with("cloud_") || c.starts_with("lan_") || c.starts_with("agent_backend_") => {
             let mut op = args.clone();
             if let Some(obj) = op.as_object_mut() {
                 obj.insert("name".to_string(), json!(c));
@@ -4569,6 +4655,52 @@ mod safety_regressions {
         let h = json!({"oldStart":1,"oldCount":1,"newCount":1,"lines":[{"type":"del","content":"same"},{"type":"add","content":"new"}]});
         assert!(apply_checked_hunks("same\nsame\n", &[h]).is_err());
     }
+    #[test]
+    fn session_events_summarise_real_journal_entries() {
+        // `get_session_events` used to answer with a hardcoded `[]` while the UI
+        // declared the call. These are the three entry shapes a journal holds.
+        let user = json!({
+            "type": "message",
+            "timestamp": "2026-10-25T10:00:00Z",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "text", "text": "  帮我   修一下 CI  " }]
+            }
+        });
+        let row = summarize_session_entry(7, &user);
+        assert_eq!(row["seq"], 7);
+        assert_eq!(row["role"], "user");
+        assert_eq!(row["summary"], "帮我 修一下 CI");
+
+        let asst = json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "先看流水线" },
+                    { "type": "toolCall", "name": "bash", "arguments": {} }
+                ]
+            }
+        });
+        let row = summarize_session_entry(8, &asst);
+        assert_eq!(row["summary"], "先看流水线 → bash");
+
+        let huge = "z".repeat(400);
+        let big = json!({
+            "type": "message",
+            "message": { "role": "user", "content": [{ "type": "text", "text": huge }] }
+        });
+        let row = summarize_session_entry(9, &big);
+        assert_eq!(row["truncated"], true);
+        assert!(row["summary"].as_str().unwrap().chars().count() <= 161);
+
+        let model = json!({"type": "model_change", "modelId": "gpt-6"});
+        assert_eq!(
+            summarize_session_entry(10, &model)["summary"],
+            "模型切换为 gpt-6"
+        );
+    }
+
     #[test]
     fn media_filename_is_single_component() {
         for name in [

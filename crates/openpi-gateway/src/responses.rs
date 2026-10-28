@@ -159,7 +159,7 @@ pub struct ResponsesStreamState {
     /// 最后一个带 usage 的 chat chunk。上游把 usage 放在**独立的尾部 chunk**
     /// 里（choices 为空），不在 delta 里——不记住它，Responses 的 usage 就永远是 0，
     /// codex 会因此完全看不到 token 账与缓存命中（上下文压缩也随之失灵）。
-    usage: Option<Value>,
+    pub(crate) usage: Option<Value>,
 }
 
 #[derive(Debug, Default, Clone)]
