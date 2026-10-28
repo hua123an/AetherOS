@@ -39,7 +39,8 @@ yarn typecheck && yarn build && yarn test
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings
 yarn check:targets          # 非本机架构的 cfg 分支
 yarn smoke:codex            # 真 daemon → IPC → 真 codex → journal（要网关 key，隔离 HOME，约 40s）
-yarn smoke:images           # 真 daemon → IPC → native → 上游真实 body（假上游，无需 key，约 30s）
+yarn smoke:images           # 真 daemon → IPC → native → 上游真实 body（假上游，无需 key，约 30s；含「重启后 replay 仍带图」）
+yarn smoke:followup         # follow_up 排队语义：started / queued #N / 满队列报错 / drain 真跑了（无需 key，约 40s）
 ```
 
 改完 Rust 至少跑 `yarn check:targets`；它比 `cargo check` 强，是 clippy 级别。

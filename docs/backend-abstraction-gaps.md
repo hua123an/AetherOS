@@ -88,9 +88,29 @@
 - `thread/inject_items` 失败的降级路径（拼回用户消息 + `warn!`）不变：用户会看到一条
   带机器文本的消息。它只在协议不兼容时出现，且优于静默丢事实；本轮没有改动它。
 
-### B2. native 的 5 条原则硬编码
+### B2. native 的 5 条原则硬编码 → ✅ 已闭环 2026-10-29
 - `agent_loop.rs` 的 `format!` 内联文本，与 `backend/mod.rs:221` 的 `OPERATING_RULES` 内容重叠但不共享。
 - 后果：改一处不影响另一处，文案漂移无人发现。
+- **修法（已落地）**：拼装点搬到 `backend::native_system_prompt(cwd, facts, ctx_label, beta, persona,
+  skills, personal)`，它以 `OPERATING_RULES` 开头，native 独有内容放在
+  `NATIVE_ONLY_ADDENDUM` 常量里作为**独立块**追加。守则从此只有一个常量来源，
+  codex 的 `thread/start.developerInstructions`（B1）与 native 的系统提示读的是同一段文本。
+- 钉住它的测试：`backend::tests::native_system_prompt_is_built_from_the_shared_operating_rules`
+  —— `OPERATING_RULES` 里那句特征句（"Answer the question that was asked, first."）必须
+  **恰好出现一次**，且 prompt 结尾就是 addendum；改文案时漏接守则会红。
+
+### A3. journal 交接摘要：三套预算、三套通道、三套触发条件 → ✅ 预算部分闭环 2026-10-29
+- 原状态：`DEFAULT_DIGEST_BUDGET` 之外散着裸字面量（400 / 800 / 1200 一类），
+  改一处不知道会影响哪一层。
+- **修法（已落地）**：`DIGEST_TURNS` / `DIGEST_USER_CHARS` / `DIGEST_ANSWER_CHARS` /
+  `DIGEST_OPENING_CHARS` 具名常量 + 每个都写清"大小换的是每请求 token 还是可回看轮数"；
+  公开名 `DEFAULT_DIGEST_BUDGET` 保持可用。
+- 钉住它的测试：`backend::tests::digest_respects_the_default_budget`
+  （超长历史必须被裁到默认预算内，不是"大概"）。
+- 仍未闭环的部分（通道/触发条件的三套）见下：那份是三底座各自的 spawn 时机差异，
+  不是预算数字问题，留给 C2/D2 一起做。
+
+### A4. 模型能力元数据消费不一致
 
 ### B3. journal 三个写者，一个 schema，无校验
 - codex：`journal_turn_items()`（`codex.rs:517`）
@@ -121,6 +141,14 @@
   `rpc_ready / message_start / message_update / message_end / turn_end / agent_settled`，
   唯独没有 `turn_usage`（codex 冒烟能收到，因为 codex 走的是外部分支）。
   → 修法：native 侧按步累加后在收尾处发同一形状的 `turn_usage`，与外部底座共用一处构造。
+- **✅ 已闭环 2026-10-29**：`backend::turn_usage_event(kind, &TurnUsage)` 是唯一构造点，
+  外部路由分支与 native 都只经过它。native 侧用 `NativeUsageGuard`（`agent_loop.rs`）
+  在 `Drop` 里发一次事件 —— 之所以不是"循环末尾 send 一下"，是因为 native 有十来个出口
+  （取消、工具/时间预算、空转中止、评审失败、上游报错），末尾 send 会漏掉每一条。
+  守卫让"一轮 native 恰好一条 `turn_usage`"成为类型的性质。终稿合成那次 completion 也算
+  （它是真花钱、真进 journal 的）。
+  钉住它的测试：`agent_loop::tests::native_usage_guard_emits_exactly_one_turn_usage_event`、
+  `backend::tests::turn_usage_event_has_one_shape_for_every_backend`。
 
 ### C2. 事件词汇表不统一
 - codex：`tool_execution_start` / `message_update` + `assistantMessageEvent` 嵌套
@@ -165,6 +193,17 @@
   所以桌面重启后 replay 出来的是纯文本历史，模型和 UI 都看不到当时的图片。
   图片本身在会话里是有价值的（用户会回头问"我那张截图里第二行是什么"），要修得先给 journal
   加 blob/引用列（`session_journal.rs` 正在重写，本轮没碰）。
+- **✅ D1c 已闭环 2026-10-29**：`SessionJournal::append_user_message_with_images(text, &[TurnImage])`
+  把图片写进同一条 entry 的 `content` 数组（`{type:"image", mimeType, data}` 块，图在前、文本在最后，
+  与实时请求同序）；`entry_to_message` 反向重建 `image_url` part，所以 `replay()` **和**
+  `load_history_messages()`（历史窗口那条路径）都保住了图片。纯文本轮次的 entry 形状一字未变
+  （有测试对比两个入口）。有界且诚实：单图 2 MiB base64 / 单轮 4 张 / 单轮 4 MiB，超限的那张
+  **整张丢弃 + 每条一个 `warn!`**，绝不截断（半个 base64 解码等于没有）。迁移是纯增量：
+  老 journal 里没有 image 块，replay 与以前完全一致，不需要跑任何迁移。
+  端到端证据（**重启**才是这个缺口的现场）：`scripts/smoke-images.sh` 现在会
+  图轮 → 纯文本轮 → 杀掉 daemon → 用同一个 DB/socket 重启 → 再追问一次，
+  然后断言**重启后**模型收到的请求体里 `image_url` 在、base64 逐字节相同、只回放一次、
+  且 user 消息形状是 `['image_url','text']`。实测 `REPLAY SMOKE PASS`。
 - 顺带发现（**D4**）：daemon 根本没有 `"follow_up"` 分支 —— `supervisor.rs` 的兜底是
   `_ => Ok(true)`，所以 Tauri 的 `follow_up_conversation`（`ipc_handlers.rs:1423-1431`）
   每次都被"成功"应答却什么也不做。和 D1b 同族（`Ok(true)` 掩盖了没实现），
@@ -228,6 +267,35 @@
 4. 排队中的追问**不在 journal 里**（和 D1c 同源）：桌面重启后队列消失，UI 若照着
    `status:"queued"` 显示了"排队中"，重启后需要自己收敛。
 
+**D4b ✅ 已闭环 2026-10-29**（第 1 条）：
+- `ipc_handlers.rs::follow_up_conversation` 不再 `Ok(json!(true))`，改为把 daemon 回包原样返回
+  （`status` / `position` / `images` 都到前端），满队列的错误仍经 `?` 变成真 `Err`。
+- `web/lib/follow-up-queue.ts` 一个解析器认三种形状（`started` / `queued` / 老版裸 `true`
+  → `unconfirmed`），UI 不会凭空编一个没有被告知的排队位；`queued` 时 composer 出
+  `排队中 #N`（`QueuedFollowUpNotice`），并在 `agent_start` / `follow_up_failed` /
+  `follow_up_dropped` / abort / 切换会话时自动收敛。
+- 测试：`queued-follow-up-notice.test.ts`、`follow-up-queue.test.ts`，外加一条源码级守卫
+  ——`Ok(json!(true))` 若回到那个分支就红。
+
+**D4c = 第 4 条**（排队中的追问不落盘，重启即丢）单列成缺口，见下节。
+
+### D4c. 排队的追问只在内存里：重启就丢，而 RPC 已经答过 "queued"（2026-10-29 新发现）
+
+`follow_up` 在忙的时候进的是 `HashMap<String, FollowUpQueue>`（每会话上限 8），
+没有任何持久化。所以一次 daemon 重启（部署、崩溃、`install-daemon.sh`）落在这个窗口里，
+用户刚敲的追问就消失了 —— 而 RPC **已经**回过 `{"status":"queued","position":N}`。
+这是 D4 修掉的同一种谎，只是下沉了一层：daemon 不再假装成功，但重启会静默吞掉一条
+用户已经"发送"了的消息。
+
+要做的（次序即语义）：
+1. 入队即落盘（数据目录 sidecar，跟随 `OPENPI_DIR`/`OPENPI_DB_PATH` 隔离，别碰
+   `~/.openpi` 以外的实例）；
+2. **交给引擎时**才删条目 —— 不能等轮次结束再删，否则半途崩溃会重跑一条引擎可能已经开始的轮次；
+3. 启动时按原顺序 drain，真的把它跑起来，而不是只在日志里说一声"曾有 N 条"；
+4. 文件损坏/版本不符不许拦住启动（`error!` + 隔离或丢弃，绝不 panic）；
+5. 有界：文件不能无限长，图片载荷超出可持久化上限时**整条降级为纯文本并 `warn!`**，
+   不许截断 base64（半个 base64 解码等于没有）。
+
 
 ### D5. 装 daemon 时实测到：**两个 daemon 同时活着，一个守着已死的 socket**（2026-10-29）
 
@@ -239,16 +307,35 @@ base 进程和一份 state。
 
 观察到的行为（不是推断的部分）：新进程能绑上同一个 path，老进程不报错也不退出，
 于是**谁在服务取决于谁最后 bind**，而老进程继续拿着旧代码、旧 DB 连接、旧子进程
-跑一个没人连得上的端点。可推断的机制（未逐行验证 `ipc.rs`）：新进程 bind 前
-`unlink` 了旧 socket 文件，老进程的 accept 队列从此空转。
+跑一个没人连得上的端点。
+
+> **机制更正（2026-10-29 复核）**：上面那句"新进程 bind 前 unlink 了旧 socket 文件"是**错的**，
+> 别照着它改代码。`crates/openpi-transport/tests/local_security.rs::active_socket_refuses_second_bind`
+> 证明 transport **拒绝**替换一个仍有 listener 的 socket（`AddrInUse`），只有"文件在、没人听"
+> 的 stale 情况才会换掉（`stale_socket_is_replaced_and_socket_is0600`）。所以这不是抢 socket：
+> 9391 能绑上、能答 health，说明 658 当时**已经不在听**那个 path 了（它的 fd 指向一个已被解绑的
+> inode）。真正的成因是**app 侧起了第二个 daemon**，而当时没有任何一层会为此发声 ——
+> 和 B2/D4 同族：失败不发声。
+
+**✅ 已闭环（D5，两半都落地）**：
+1. daemon 自己拒绝第二次启动：`single_instance::InstanceLock` 在**打开数据库之前、bind 之前**
+   取一把 `flock`（fd 级，进程死了内核自动放，没有 stale-lock 清理逻辑可以写错；锁文件**永不
+   unlink**，否则下一个进程会在同一个路径造出新 inode 各锁各的）。锁键是**数据库路径**，
+   所以搬走 DB 的隔离实例（`env -i` 冒烟、LAN 自测的 DB 副本）照样能开。
+   实测：拿装好的二进制、同一个 `~/.openpi`、只换一个 socket 路径再起一次 →
+   ```
+   ERROR another openpi-daemon (pid 44991) already holds /Users/huaan/.openpi/daemon.lock
+         — refusing to run as a second instance on this data directory
+   DUPLICATE_EXIT=1
+   ```
+2. `scripts/install-daemon.sh` 不再只停"回答 health 的那个"：它扫一遍进程表里剩下的
+   `openpi-daemon`，用 fd 表判断归属（`ps -E` 在 Darwin 上根本不打印环境变量，所以"读不到环境"
+   绝不能被当成"是我的"），只清同一个数据目录的那些，隔离实例不碰。
+3. 测试：`tests/single_instance_test.rs` 三个 —— 第二个实例带着持有者 pid 退出、不同数据目录
+   两个都能服务、`kill -9` 之后锁不残留。
 
 为什么算缺口：这和 B2/D4 是同一类 —— **失败不发声**。用户看到的是"app 好像有点慢/状态
-不对"，日志里什么都没有。要做到"有声"，至少：
-
-1. 启动时如果 path 已被占用且 `health` 有回应 → **报错退出**，不要静默抢占；
-2. 抢占 unavoidable 时 `warn!` 打出对方的 pid/uptime，并在 UI 上体现"有第二个 daemon"；
-3. `scripts/install-daemon.sh` 除了停掉**回答 health 的那个**，还应扫一遍进程表里剩余的
-   `openpi-daemon`（本轮我是手工 `kill 658` 的）。
+不对"，日志里什么都没有。
 
 
 - codex：app-server 常驻 + 断线重连
@@ -371,14 +458,16 @@ base 进程和一份 state。
 |---|---|---|---|
 | ~~P0~~ | ~~B1 codex developer 通道合并~~ | 已修：唯一构造点 `thread_developer_instructions()`，`OPERATING_RULES` 无条件；顺序由集成测试钉住 | — |
 | ~~P1~~ | ~~A2 个人上下文进 TurnPolicy~~ | ✅ 2026-10-28 完成 | `mod.rs` + `agent_loop.rs` |
-| **P1** | B2 native 原则与 OPERATING_RULES 同源 | 低风险，消除漂移 | `agent_loop.rs` |
-| **P2** | C1 TurnReport 扩用量字段 | 可观测性，低风险。**native 半边更急**：它压根不发 `turn_usage`（用量只在 journal 里） | `agent_loop.rs`（native 累加后发事件）+ `mod.rs` |
-| **P2** | D5 重复 daemon 静默抢 socket（装的时候实测两个同时活着） | 悄悄跑旧代码/旧 state，用户只感到"有点慢" | `ipc.rs` 启动检查 + `install-daemon.sh` 扫残留进程 |
-| **P2** | A3 digest 预算/通道收敛 | 减少魔法数字 | `mod.rs` |
+| ~~P1~~ | ~~B2 native 原则与 OPERATING_RULES 同源~~ | ✅ 2026-10-29 完成：`backend::native_system_prompt` 以 `OPERATING_RULES` 开头，native 独有内容独立成块 | `agent_loop.rs` + `backend/mod.rs` |
+| ~~P2~~ | ~~C1 TurnReport 扩用量字段~~ | ✅ 2026-10-29 完成：`turn_usage_event()` 唯一构造；native 用 `NativeUsageGuard` 在 `Drop` 里发一次（覆盖十来个出口） | `agent_loop.rs` + `backend/mod.rs` |
+| ~~P2~~ | ~~D5 重复 daemon 静默抢 socket~~ | ✅ 2026-10-29 完成：`single_instance` flock（键=DB 路径）+ install 脚本扫残留；实测第二个进程 `DUPLICATE_EXIT=1`。**机制推测已更正**：不是抢 socket | `main.rs` + `single_instance.rs` + `install-daemon.sh` |
+| ~~P2~~ | ~~A3 digest 预算收敛~~ | ✅ 2026-10-29 完成（预算部分）：`DIGEST_*` 具名常量；通道/触发条件三套留给 C2/D2 | `backend/mod.rs` |
 | **P3** | C2 事件词汇表归一 | 收益大但要点 UI | 全链路，单独一轮 |
 | ~~P1~~ | ~~D1b `images` 透传（daemon 丢弃 images）~~ | ✅ 2026-10-29 完成：daemon 解析 + native 真有图片 part + pi/codex 显式上报丢弃 | `prompt_images.rs` + `TurnRequest` + `agent_loop.rs` |
-| **P1** | D1c 图片进 journal（replay 后图片丢失） | 重启即丢失当时上下文，用户回头追问会答不上 | `session_journal.rs`（正在重写，需排期） |
+| ~~P1~~ | ~~D1c 图片进 journal（replay 后图片丢失）~~ | ✅ 2026-10-29 完成：entry 存 image 块，`replay()`/`load_history_messages()` 都重建；`smoke:images` 加了「杀 daemon → 重启 → 追问」的回放断言 | `session_journal.rs` + `agent_loop.rs` |
 | ~~P2~~ | ~~D4 daemon 缺 `follow_up` 分支（`_ => Ok(true)` 假成功）~~ | ✅ 2026-10-29 完成：空闲→立即起、忙→有界 FIFO(8) 排空于 `agent_settled`、回包 `started`/`queued(position)`、满队列显式报错 | `supervisor.rs` + `follow_up_queue.rs` |
+| ~~P1~~ | ~~D4b Tauri 丢掉 `follow_up` 回包（`Ok(json!(true))`）~~ | ✅ 2026-10-29 完成：回包透传 + composer 出「排队中 #N」 | `ipc_handlers.rs` + `apps/desktop/web/**` |
+| **P1** | D4c 排队的追问不落盘（重启即丢，而 RPC 已答过 queued） | 用户以为发出去了，重启后静默消失 | `supervisor.rs` + sidecar |
 | **P3** | D2 生命周期 | 架构级，需设计 | 新建 trait 方法 |
 | **P4** | A4/A5/E1 元数据与工具集统一 | 依赖上层设计 | 大 |
 
