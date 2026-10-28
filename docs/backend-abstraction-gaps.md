@@ -229,7 +229,28 @@
    `status:"queued"` 显示了"排队中"，重启后需要自己收敛。
 
 
-### D2. 进程常驻模型各不相同
+### D5. 装 daemon 时实测到：**两个 daemon 同时活着，一个守着已死的 socket**（2026-10-29）
+
+装这一轮新二进制之前，`ps` 里有两个 `openpi-daemon`（一个是 app 在 1h21m 前
+spawn 的 658，另一个是 40 分钟后由别的东西带显式 `OPENPI_SOCKET_PATH` 起的 9391），
+**两个都在自己的 fd 表里持有 `~/.openpi/openpi.sock`**，而 `health` 只回答 9391。
+`kill 658` 之后它连着的 `pi --mode rpc` 子进程也随之消失 —— 说明它当时还攥着一个
+base 进程和一份 state。
+
+观察到的行为（不是推断的部分）：新进程能绑上同一个 path，老进程不报错也不退出，
+于是**谁在服务取决于谁最后 bind**，而老进程继续拿着旧代码、旧 DB 连接、旧子进程
+跑一个没人连得上的端点。可推断的机制（未逐行验证 `ipc.rs`）：新进程 bind 前
+`unlink` 了旧 socket 文件，老进程的 accept 队列从此空转。
+
+为什么算缺口：这和 B2/D4 是同一类 —— **失败不发声**。用户看到的是"app 好像有点慢/状态
+不对"，日志里什么都没有。要做到"有声"，至少：
+
+1. 启动时如果 path 已被占用且 `health` 有回应 → **报错退出**，不要静默抢占；
+2. 抢占 unavoidable 时 `warn!` 打出对方的 pid/uptime，并在 UI 上体现"有第二个 daemon"；
+3. `scripts/install-daemon.sh` 除了停掉**回答 health 的那个**，还应扫一遍进程表里剩余的
+   `openpi-daemon`（本轮我是手工 `kill 658` 的）。
+
+
 - codex：app-server 常驻 + 断线重连
 - pi：`sessions` 缓存复用 or 重新 spawn（`pi.rs:80`）
 - native：进程内
@@ -352,6 +373,7 @@
 | ~~P1~~ | ~~A2 个人上下文进 TurnPolicy~~ | ✅ 2026-10-28 完成 | `mod.rs` + `agent_loop.rs` |
 | **P1** | B2 native 原则与 OPERATING_RULES 同源 | 低风险，消除漂移 | `agent_loop.rs` |
 | **P2** | C1 TurnReport 扩用量字段 | 可观测性，低风险。**native 半边更急**：它压根不发 `turn_usage`（用量只在 journal 里） | `agent_loop.rs`（native 累加后发事件）+ `mod.rs` |
+| **P2** | D5 重复 daemon 静默抢 socket（装的时候实测两个同时活着） | 悄悄跑旧代码/旧 state，用户只感到"有点慢" | `ipc.rs` 启动检查 + `install-daemon.sh` 扫残留进程 |
 | **P2** | A3 digest 预算/通道收敛 | 减少魔法数字 | `mod.rs` |
 | **P3** | C2 事件词汇表归一 | 收益大但要点 UI | 全链路，单独一轮 |
 | ~~P1~~ | ~~D1b `images` 透传（daemon 丢弃 images）~~ | ✅ 2026-10-29 完成：daemon 解析 + native 真有图片 part + pi/codex 显式上报丢弃 | `prompt_images.rs` + `TurnRequest` + `agent_loop.rs` |
