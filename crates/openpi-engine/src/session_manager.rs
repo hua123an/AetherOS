@@ -50,8 +50,18 @@ impl EngineSessionManager {
         tool_registry: ToolRegistry,
         event_tx: broadcast::Sender<(String, Value)>,
     ) -> Self {
+        // One runtime for the whole daemon: backend child processes (pi RPC,
+        // codex app-server) outlive a single turn, so their registry must be
+        // shared with every per-turn `AgentLoop`.
+        let backends = Arc::new(BackendRuntime::new());
         Self {
-            agent_loop: Arc::new(AgentLoop::new(config, tool_registry, event_tx)),
+            agent_loop: Arc::new(AgentLoop::with_runtime(
+                config,
+                tool_registry,
+                event_tx,
+                backends.clone(),
+            )),
+            backends,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             turn_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -72,12 +82,12 @@ impl EngineSessionManager {
 
     pub async fn abort(&self, session_id: &str) -> Result<()> {
         if let Some(state) = self.active_sessions.lock().await.get(session_id) {
-            info!(
-                "Aborting native engine execution for session {}",
-                session_id
-            );
+            info!("Aborting engine execution for session {}", session_id);
             state.cancel_token.cancel();
         }
+        // Cancelling the token stops the native loop; an external backend needs
+        // its own interrupt (pi `abort`, codex `turn/interrupt`).
+        self.backends.abort(session_id).await;
         Ok(())
     }
 
@@ -109,7 +119,10 @@ impl EngineSessionManager {
             }
         })
         .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for Agent shutdown cleanup"))
+        .map_err(|_| anyhow::anyhow!("timed out waiting for Agent shutdown cleanup"))?;
+        // Stop backend child processes (pi RPC children, codex app-server).
+        self.backends.shutdown().await;
+        Ok(())
     }
 
     pub async fn set_model(&self, session_id: &str, provider: &str, model: &str, name: &str) {
@@ -236,13 +249,14 @@ impl EngineSessionManager {
         // A per-turn event channel makes stale/background events identifiable and
         // gives this manager sole ownership of terminal events, including early errors.
         let (turn_tx, mut turn_rx) = broadcast::channel::<(String, Value)>(16384);
-        let loop_runner = AgentLoop::new(
+        let loop_runner = AgentLoop::with_runtime(
             config,
             self.agent_loop
                 .tool_registry
                 .clone()
                 .with_read_only(read_only),
             turn_tx,
+            self.backends.clone(),
         );
         let public_tx = self.agent_loop.event_tx.clone();
         let public_forward = public_tx.clone();

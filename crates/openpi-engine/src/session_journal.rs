@@ -16,6 +16,191 @@ const HARD_TOOL_FLOOR: usize = 400;
 /// String values in tool-call arguments longer than this are folded away.
 const ARG_STRING_KEEP: usize = 400;
 
+// ── Bounded journal reads ─────────────────────────────────────────────────
+//
+// Every turn used to `read_to_string` the whole journal twice: once in `open()`
+// just to recover `last_entry_id`, and again to rebuild history. A 2.5 MB
+// session therefore paid ~5 MB of JSON parsing per turn, growing without bound
+// as the session aged. Both reads are now windowed from the tail.
+
+/// First window tried when looking for the newest turns.
+const TAIL_INITIAL_BYTES: u64 = 512 * 1024;
+/// Ceiling for the tail window; past this we accept a shorter history.
+const TAIL_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Bytes of the journal head kept for the digest (the original task statement).
+const DIGEST_HEAD_BYTES: u64 = 16 * 1024;
+/// Bytes immediately before the retained window, also fed to the digest.
+const DIGEST_WINDOW_BYTES: u64 = 64 * 1024;
+/// One digest line, so thirty dropped turns cannot dominate the prompt.
+const DIGEST_LINE_CHARS: usize = 90;
+/// Total digest budget in characters (~350 tokens).
+const DIGEST_MAX_CHARS: usize = 1400;
+/// How many digest lines to keep from each end when truncating.
+const DIGEST_EDGE_LINES: usize = 6;
+
+/// Prefix of the synthetic digest message. It carries the `user` role to stay
+/// valid across providers, so callers that count real user turns must skip it.
+pub const HISTORY_DIGEST_MARKER: &str = "[OpenPI 早期对话摘要";
+
+/// True when this message is a compaction digest rather than a user request.
+pub fn is_history_digest(msg: &ChatMessage) -> bool {
+    match &msg.content {
+        Some(crate::protocol::ChatContent::Text(t)) => {
+            t.trim_start().starts_with(HISTORY_DIGEST_MARKER)
+        }
+        _ => false,
+    }
+}
+
+fn read_range(file: &mut std::fs::File, start: u64, len: u64) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len as usize];
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(filled);
+    buf
+}
+
+/// Splits `bytes` (which begins at absolute offset `base`) into complete lines,
+/// returning each line with its absolute offset. A leading fragment is dropped
+/// when the read started mid-line.
+fn complete_lines(bytes: &[u8], base: u64, skip_first_partial: bool) -> Vec<(u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut first = true;
+    for (i, b) in bytes.iter().enumerate() {
+        if *b != b'\n' {
+            continue;
+        }
+        if !(first && skip_first_partial) && i > start {
+            out.push((base + start as u64, bytes[start..i].to_vec()));
+        }
+        first = false;
+        start = i + 1;
+    }
+    if start < bytes.len() && !(first && skip_first_partial) {
+        out.push((base + start as u64, bytes[start..].to_vec()));
+    }
+    out
+}
+
+/// Matches a user message line. `serde_json` escapes quotes inside string
+/// values, so an assistant reply that merely *mentions* `"role":"user"` at the
+/// byte level cannot produce this sequence — no JSON parse needed to count.
+fn is_user_line(line: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"role\":\"user\"";
+    line.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
+/// Reads the tail of `path` until it holds at least `want_user_turns` user
+/// turns (or the file is exhausted), returning complete lines and the absolute
+/// offset where the first returned line starts.
+fn scan_tail_lines(path: &PathBuf, want_user_turns: usize) -> (Vec<(u64, Vec<u8>)>, u64) {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return (Vec::new(), 0),
+    };
+    let len = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => return (Vec::new(), 0),
+    };
+    if len == 0 {
+        return (Vec::new(), 0);
+    }
+
+    let mut window = TAIL_INITIAL_BYTES.min(len);
+    loop {
+        let start = len.saturating_sub(window);
+        let bytes = read_range(&mut file, start, len - start);
+        let mut lines = complete_lines(&bytes, start, start > 0);
+
+        let mut seen = 0usize;
+        let mut cut = None;
+        for idx in (0..lines.len()).rev() {
+            if is_user_line(&lines[idx].1) {
+                seen += 1;
+                if seen == want_user_turns {
+                    cut = Some(idx);
+                    break;
+                }
+            }
+        }
+
+        if let Some(idx) = cut {
+            let kept = lines.split_off(idx);
+            let region_start = kept.first().map(|l| l.0).unwrap_or(len);
+            return (kept, region_start);
+        }
+        if start == 0 || window >= TAIL_MAX_BYTES {
+            let region_start = lines.first().map(|l| l.0).unwrap_or(len);
+            return (lines, region_start);
+        }
+        window = (window * 4).min(TAIL_MAX_BYTES);
+    }
+}
+
+/// Recovers the newest entry id from the tail instead of the whole journal.
+fn last_entry_id_tail(path: &PathBuf) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    // A single oversized tool result can exceed the first window, so grow until
+    // something parses or the file is exhausted.
+    let mut window = 64 * 1024u64;
+    loop {
+        let start = len.saturating_sub(window);
+        let bytes = read_range(&mut file, start, len - start);
+        let mut last = None;
+        for (_, line) in complete_lines(&bytes, start, start > 0) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&line) {
+                if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+                    last = Some(id.to_string());
+                }
+            }
+        }
+        if last.is_some() || start == 0 || window >= TAIL_MAX_BYTES {
+            return last;
+        }
+        window = (window * 4).min(TAIL_MAX_BYTES);
+    }
+}
+
+/// One digest line per retained message, collapsing it to a single short line.
+fn digest_line(msg: &ChatMessage) -> Option<String> {
+    let text = match &msg.content {
+        Some(crate::protocol::ChatContent::Text(t)) => t.trim().to_string(),
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut short: String = flat.chars().take(DIGEST_LINE_CHARS).collect();
+    if flat.chars().count() > DIGEST_LINE_CHARS {
+        short.push('…');
+    }
+    match msg.role.as_str() {
+        "user" => Some(format!("· 用户：{}", short)),
+        // Only final answers: intermediate steps are noise once the turn is over.
+        "assistant" if msg.tool_calls.is_none() => Some(format!("· 我答：{}", short)),
+        _ => None,
+    }
+}
+
 /// Characters a message carries: `content`, tool-call arguments, and reasoning.
 ///
 /// The budget used to count only `content`. A `write` call's file body lives in
@@ -200,6 +385,32 @@ fn shrink_largest_payload(messages: &mut [ChatMessage]) -> bool {
     }
 }
 
+/// Backend-agnostic usage aggregation for a replayed conversation. Field
+/// vocabulary is the journal's own (`input/output/cacheRead/cacheWrite`);
+/// pi `message_end` and codex turn items are normalised into it at append
+/// time, so one struct serves every backend and the usage panel.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageSummary {
+    /// Excludes the cached portion (see `append_assistant_message`).
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub assistant_messages: usize,
+    pub user_messages: usize,
+    pub tool_results: usize,
+    pub models_seen: Vec<String>,
+}
+
+/// Full-fidelity context reconstructed from the journal alone.
+#[derive(Debug, Clone, Default)]
+pub struct ConversationContext {
+    /// Every journaled message, unpruned.
+    pub messages: Vec<ChatMessage>,
+    pub usage: UsageSummary,
+    pub entry_count: usize,
+}
+
 pub struct SessionJournal {
     pub session_id: String,
     pub file_path: PathBuf,
@@ -211,28 +422,10 @@ impl SessionJournal {
         let dir = sessions_dir();
         let _ = create_dir_all(&dir);
         let file_path = dir.join(format!("{}.jsonl", session_id));
-
-        let mut last_id = None;
-        if file_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&file_path) {
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                        if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
-                            last_id = Some(id.to_string());
-                        }
-                    }
-                }
-            }
-        }
-
         Self {
             session_id: session_id.to_string(),
+            last_entry_id: last_entry_id_tail(&file_path),
             file_path,
-            last_entry_id: last_id,
         }
     }
 
@@ -370,149 +563,351 @@ impl SessionJournal {
         sliced
     }
 
+    /// History window for one turn: the newest 5 user turns (payloads folded),
+    /// preceded by a digest of the turns that fell out of that window.
+    ///
+    /// The old implementation kept 5 turns and silently dropped everything
+    /// older — no summary, no pointer — so an agent in turn 8 had literally no
+    /// record of what was asked in turn 1. The digest restores continuity at a
+    /// fixed ~350-token cost.
     pub fn load_history_messages(&self) -> Vec<ChatMessage> {
-        let raw = self.load_raw_history_messages();
-        Self::prune_history_messages(raw, 5)
-    }
+        const MAX_TURNS: usize = 5;
 
-    pub fn load_raw_history_messages(&self) -> Vec<ChatMessage> {
-        let mut messages = Vec::new();
-        if !self.file_path.exists() {
-            return messages;
+        // Ask for one turn more than we keep, so the cut point is unambiguous.
+        let (lines, region_start) = scan_tail_lines(&self.file_path, MAX_TURNS + 1);
+        if lines.is_empty() {
+            return Vec::new();
         }
 
-        let content = match std::fs::read_to_string(&self.file_path) {
-            Ok(c) => c,
-            Err(_) => return messages,
+        let messages: Vec<ChatMessage> = lines
+            .iter()
+            .filter_map(|(_, line)| serde_json::from_slice::<Value>(line).ok())
+            .filter_map(|entry| Self::entry_to_message(&entry))
+            .collect();
+
+        let user_idx: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == "user")
+            .map(|(i, _)| i)
+            .collect();
+        let split = if user_idx.len() > MAX_TURNS {
+            user_idx[user_idx.len() - MAX_TURNS]
+        } else {
+            0
         };
 
+        let dropped_recent = &messages[..split];
+        let kept: Vec<ChatMessage> = messages[split..].to_vec();
+        let mut pruned = Self::prune_history_messages(kept, MAX_TURNS);
+
+        if region_start > 0 || !dropped_recent.is_empty() {
+            if let Some(digest) = self.build_history_digest(region_start, dropped_recent) {
+                pruned.insert(0, digest);
+            }
+        }
+
+        pruned
+    }
+
+    /// Compresses everything older than the retained window into one message.
+    ///
+    /// Three sources, in file order: the head of the journal (where the task
+    /// was originally stated), the bytes immediately before the window (the
+    /// turns that just fell out), and the turns this read itself dropped.
+    /// Each source is byte-bounded, so the cost stays flat as the session grows.
+    fn build_history_digest(
+        &self,
+        region_start: u64,
+        dropped_recent: &[ChatMessage],
+    ) -> Option<ChatMessage> {
+        let mut older: Vec<ChatMessage> = Vec::new();
+        if region_start > 0 {
+            let head_len = DIGEST_HEAD_BYTES.min(region_start);
+            let pre_start = region_start.saturating_sub(DIGEST_WINDOW_BYTES);
+            let windows = [
+                (0u64, head_len),
+                (pre_start, region_start - pre_start),
+            ];
+            let mut seen: Vec<u64> = Vec::new();
+            if let Ok(mut file) = std::fs::File::open(&self.file_path) {
+                for (start, len) in windows {
+                    if len == 0 {
+                        continue;
+                    }
+                    let bytes = read_range(&mut file, start, len);
+                    for (abs, line) in complete_lines(&bytes, start, start > 0) {
+                        if seen.contains(&abs) {
+                            continue;
+                        }
+                        seen.push(abs);
+                        if let Ok(entry) = serde_json::from_slice::<Value>(&line) {
+                            if let Some(msg) = Self::entry_to_message(&entry) {
+                                older.push(msg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        older.extend(dropped_recent.iter().cloned());
+
+        let mut lines: Vec<String> = older.iter().filter_map(digest_line).collect();
+        if lines.is_empty() {
+            return None;
+        }
+
+        if lines.len() > DIGEST_EDGE_LINES * 2 {
+            let omitted = lines.len() - DIGEST_EDGE_LINES * 2;
+            let tail = lines.split_off(lines.len() - DIGEST_EDGE_LINES);
+            lines.truncate(DIGEST_EDGE_LINES);
+            lines.push(format!("…（中间省略 {} 条要点）…", omitted));
+            lines.extend(tail);
+        }
+
+        let mut body = String::new();
+        for line in lines {
+            if body.chars().count() + line.chars().count() > DIGEST_MAX_CHARS {
+                body.push_str("…（摘要已达上限，其余从略）");
+                break;
+            }
+            body.push_str(&line);
+            body.push('\n');
+        }
+
+        Some(ChatMessage::user(format!(
+            "{} · 系统自动压缩，不是新的用户请求]\n\
+             更早的对话已移出上下文窗口，以下是按时间顺序保留的要点，用于保持连贯：\n\
+             {}\n\
+             完整会话日志：{}\n\
+             需要逐字细节时，用 read / grep 工具读上面这个文件。\n\
+             [摘要结束]",
+            HISTORY_DIGEST_MARKER,
+            body.trim_end(),
+            self.file_path.display()
+        )))
+    }
+
+    /// Every message in the journal, unpruned. For exports and tests only —
+    /// the turn loop must use [`Self::load_history_messages`], which is windowed.
+    pub fn load_raw_history_messages(&self) -> Vec<ChatMessage> {
+        let content = match std::fs::read_to_string(&self.file_path) {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        content
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+            .filter_map(|entry| Self::entry_to_message(&entry))
+            .collect()
+    }
+
+    /// Number of real user turns in the whole journal.
+    ///
+    /// Byte-scanned without JSON parsing: the engine only needs this for the
+    /// background-work cadence, and parsing every entry would reintroduce the
+    /// per-turn cost this module just removed.
+    pub fn count_user_turns(&self) -> usize {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = match std::fs::File::open(&self.file_path) {
+            Ok(f) => f,
+            Err(_) => return 0,
+        };
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return 0;
+        }
+
+        let mut count = 0usize;
+        let mut leftover: Vec<u8> = Vec::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            let mut data = std::mem::take(&mut leftover);
+            data.extend_from_slice(&buf[..n]);
+            // Only count complete lines so a chunk boundary cannot split a match.
+            let end = match data.iter().rposition(|b| *b == b'\n') {
+                Some(pos) => pos + 1,
+                None => {
+                    leftover = data;
+                    continue;
+                }
+            };
+            leftover = data[end..].to_vec();
+            count += data[..end]
+                .split(|b| *b == b'\n')
+                .filter(|line| is_user_line(line))
+                .count();
+        }
+        if is_user_line(&leftover) {
+            count += 1;
+        }
+        count
+    }
+
+    /// Converts one journal entry into a chat message, or `None` for entries
+    /// that are not part of the transcript (model changes, thinking levels, …).
+    fn entry_to_message(entry: &Value) -> Option<ChatMessage> {
+        if entry.get("type").and_then(|t| t.as_str()) != Some("message") {
+            return None;
+        }
+        let msg = entry.get("message")?;
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+
+        match role {
+            "user" => {
+                let mut text_parts = Vec::new();
+                if let Some(contents) = msg.get("content").and_then(|c| c.as_array()) {
+                    for c in contents {
+                        if c.get("type").and_then(|t| t.as_str()) == Some("text") {
+                            if let Some(txt) = c.get("text").and_then(|t| t.as_str()) {
+                                text_parts.push(txt.to_string());
+                            }
+                        }
+                    }
+                }
+                if text_parts.is_empty() {
+                    None
+                } else {
+                    Some(ChatMessage::user(text_parts.join("\n")))
+                }
+            }
+
+            "assistant" => {
+                let mut text_parts = Vec::new();
+                let mut reasoning_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+
+                if let Some(contents) = msg.get("content").and_then(|c| c.as_array()) {
+                    for c in contents {
+                        let c_type = c.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if c_type == "text" {
+                            if let Some(txt) = c.get("text").and_then(|t| t.as_str()) {
+                                text_parts.push(txt.to_string());
+                            }
+                        } else if c_type == "thinking" || c_type == "reasoning" {
+                            if let Some(txt) = c
+                                .get("thinking")
+                                .or_else(|| c.get("text"))
+                                .or_else(|| c.get("reasoning"))
+                                .and_then(|v| v.as_str())
+                            {
+                                reasoning_parts.push(txt.to_string());
+                            }
+                        } else if c_type == "toolCall" {
+                            let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let args = c.get("arguments").cloned().unwrap_or(Value::Null);
+                            let args_str = if args.is_string() {
+                                args.as_str().unwrap().to_string()
+                            } else {
+                                serde_json::to_string(&args).unwrap_or_default()
+                            };
+
+                            tool_calls.push(ToolCall {
+                                id: id.to_string(),
+                                r#type: "function".to_string(),
+                                function: FunctionCall {
+                                    name: name.to_string(),
+                                    arguments: args_str,
+                                },
+                            });
+                        }
+                    }
+                }
+
+                let mut chat_msg = ChatMessage::assistant(text_parts.join("\n"));
+                if let Some(r) = msg
+                    .get("reasoning_content")
+                    .or_else(|| msg.get("reasoning"))
+                    .and_then(|v| v.as_str())
+                {
+                    reasoning_parts.push(r.to_string());
+                }
+                if !reasoning_parts.is_empty() {
+                    chat_msg.reasoning_content = Some(reasoning_parts.join("\n"));
+                }
+                if !tool_calls.is_empty() {
+                    chat_msg.tool_calls = Some(tool_calls);
+                }
+                Some(chat_msg)
+            }
+
+            "toolResult" => {
+                let tool_call_id = msg.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("");
+                let mut text_parts = Vec::new();
+
+                if let Some(contents) = msg.get("content").and_then(|c| c.as_array()) {
+                    for c in contents {
+                        if c.get("type").and_then(|t| t.as_str()) == Some("text") {
+                            if let Some(txt) = c.get("text").and_then(|t| t.as_str()) {
+                                text_parts.push(txt.to_string());
+                            }
+                        }
+                    }
+                }
+                let res_str = if text_parts.is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    text_parts.join("\n")
+                };
+
+                Some(ChatMessage::tool_result(tool_call_id, res_str))
+            }
+
+            _ => None,
+        }
+    }
+
+    /// Full-fidelity reconstruction of a conversation from the journal alone
+    /// (L2 context plane: the journal is the authority; pi/codex session
+    /// stores are demotable caches). No digest truncation, no backend cache.
+    pub fn replay(&self) -> ConversationContext {
+        let mut ctx = ConversationContext {
+            messages: self.load_raw_history_messages(),
+            ..Default::default()
+        };
+        let Ok(content) = std::fs::read_to_string(&self.file_path) else {
+            return ctx;
+        };
         for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            let Ok(entry) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
-            }
-
-            let entry: Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
-                Err(_) => continue,
             };
-
-            let entry_type = entry.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            if entry_type != "message" {
+            ctx.entry_count += 1;
+            let Some(message) = entry.get("message") else {
                 continue;
-            }
-
-            let msg = match entry.get("message") {
-                Some(m) => m,
-                None => continue,
             };
-
-            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-
-            match role {
-                "user" => {
-                    let mut text_parts = Vec::new();
-                    if let Some(contents) = msg.get("content").and_then(|c| c.as_array()) {
-                        for c in contents {
-                            if c.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                if let Some(txt) = c.get("text").and_then(|t| t.as_str()) {
-                                    text_parts.push(txt.to_string());
-                                }
-                            }
+            match message.get("role").and_then(Value::as_str) {
+                Some("assistant") => {
+                    ctx.usage.assistant_messages += 1;
+                    if let Some(model) = message.get("model").and_then(Value::as_str) {
+                        if !ctx.usage.models_seen.iter().any(|m| m == model) {
+                            ctx.usage.models_seen.push(model.to_string());
                         }
                     }
-                    if !text_parts.is_empty() {
-                        messages.push(ChatMessage::user(text_parts.join("\n")));
+                    if let Some(usage) = message.get("usage") {
+                        let get = |key: &str| {
+                            usage.get(key).and_then(Value::as_u64).unwrap_or(0)
+                        };
+                        // `input` already excludes the cached portion (see
+                        // append_assistant_message) so the sums stay
+                        // double-count-free.
+                        ctx.usage.input_tokens += get("input");
+                        ctx.usage.output_tokens += get("output");
+                        ctx.usage.cache_read_tokens += get("cacheRead");
+                        ctx.usage.cache_write_tokens += get("cacheWrite");
                     }
                 }
-
-                "assistant" => {
-                    let mut text_parts = Vec::new();
-                    let mut reasoning_parts = Vec::new();
-                    let mut tool_calls = Vec::new();
-
-                    if let Some(contents) = msg.get("content").and_then(|c| c.as_array()) {
-                        for c in contents {
-                            let c_type = c.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                            if c_type == "text" {
-                                if let Some(txt) = c.get("text").and_then(|t| t.as_str()) {
-                                    text_parts.push(txt.to_string());
-                                }
-                            } else if c_type == "thinking" || c_type == "reasoning" {
-                                if let Some(txt) = c
-                                    .get("thinking")
-                                    .or_else(|| c.get("text"))
-                                    .or_else(|| c.get("reasoning"))
-                                    .and_then(|v| v.as_str())
-                                {
-                                    reasoning_parts.push(txt.to_string());
-                                }
-                            } else if c_type == "toolCall" {
-                                let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                let args = c.get("arguments").cloned().unwrap_or(Value::Null);
-                                let args_str = if args.is_string() {
-                                    args.as_str().unwrap().to_string()
-                                } else {
-                                    serde_json::to_string(&args).unwrap_or_default()
-                                };
-
-                                tool_calls.push(ToolCall {
-                                    id: id.to_string(),
-                                    r#type: "function".to_string(),
-                                    function: FunctionCall {
-                                        name: name.to_string(),
-                                        arguments: args_str,
-                                    },
-                                });
-                            }
-                        }
-                    }
-
-                    let mut chat_msg = ChatMessage::assistant(text_parts.join("\n"));
-                    if let Some(r) = msg
-                        .get("reasoning_content")
-                        .or_else(|| msg.get("reasoning"))
-                        .and_then(|v| v.as_str())
-                    {
-                        reasoning_parts.push(r.to_string());
-                    }
-                    if !reasoning_parts.is_empty() {
-                        chat_msg.reasoning_content = Some(reasoning_parts.join("\n"));
-                    }
-                    if !tool_calls.is_empty() {
-                        chat_msg.tool_calls = Some(tool_calls);
-                    }
-                    messages.push(chat_msg);
-                }
-
-                "toolResult" => {
-                    let tool_call_id = msg.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("");
-                    let mut text_parts = Vec::new();
-
-                    if let Some(contents) = msg.get("content").and_then(|c| c.as_array()) {
-                        for c in contents {
-                            if c.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                if let Some(txt) = c.get("text").and_then(|t| t.as_str()) {
-                                    text_parts.push(txt.to_string());
-                                }
-                            }
-                        }
-                    }
-                    let res_str = if text_parts.is_empty() {
-                        "(no output)".to_string()
-                    } else {
-                        text_parts.join("\n")
-                    };
-
-                    messages.push(ChatMessage::tool_result(tool_call_id, res_str));
-                }
-
+                Some("user") => ctx.usage.user_messages += 1,
+                Some("toolResult") => ctx.usage.tool_results += 1,
                 _ => {}
             }
         }
-
-        messages
+        ctx
     }
 
     pub fn append_entry(&mut self, entry: &Value) -> Result<()> {
@@ -992,5 +1387,221 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("已省略"));
+    }
+
+    // ── Bounded tail reads + compaction digest ────────────────────────────
+
+    fn temp_journal(name: &str) -> SessionJournal {
+        let dir = std::env::temp_dir().join(format!("openpi-journal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        SessionJournal {
+            session_id: name.to_string(),
+            file_path: dir.join(format!("{}.jsonl", name)),
+            last_entry_id: None,
+        }
+    }
+
+    fn append_turn(journal: &mut SessionJournal, n: usize, answer: &str) {
+        journal
+            .append_user_message(&format!("user turn {} asks for {}", n, answer))
+            .unwrap();
+        journal
+            .append_assistant_message(answer, "", &[], "自建", "test-model", 1, 1, 0, 0, "stop")
+            .unwrap();
+    }
+
+    #[test]
+    fn tail_scan_cuts_to_the_requested_turn_count() {
+        let mut journal = temp_journal("tail-scan");
+        for n in 1..=8 {
+            append_turn(&mut journal, n, &format!("answer-{n}"));
+        }
+
+        let (lines, region_start) = scan_tail_lines(&journal.file_path, 3);
+        let users = lines.iter().filter(|(_, l)| is_user_line(l)).count();
+        assert_eq!(users, 3, "exactly the requested newest turns");
+        assert!(
+            region_start > 0,
+            "the cut turn starts mid-file, so older turns fall back to the digest"
+        );
+        // The offset must be exact: it addresses the start of the retained turn.
+        let raw = std::fs::read(&journal.file_path).unwrap();
+        assert_eq!(&raw[region_start as usize..region_start as usize + 2], b"{\"");
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn tail_scan_grows_the_window_for_a_giant_turn() {
+        let mut journal = temp_journal("tail-scan-big");
+        append_turn(&mut journal, 1, &"x".repeat(600 * 1024));
+        append_turn(&mut journal, 2, "second");
+        append_turn(&mut journal, 3, "third");
+
+        // 512 KB cannot reach back to turn 1, so the scan has to widen.
+        let (lines, region_start) = scan_tail_lines(&journal.file_path, 3);
+        let users = lines.iter().filter(|(_, l)| is_user_line(l)).count();
+        assert_eq!(users, 3, "window grew until the oldest turn was included");
+        assert_eq!(region_start, 0, "turn 1 begins at byte 0");
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn last_entry_id_is_recovered_from_the_tail() {
+        let mut journal = temp_journal("tail-id");
+        append_turn(&mut journal, 1, "only");
+        let expected = journal.last_entry_id.clone();
+        assert!(expected.is_some());
+
+        let reopened = SessionJournal::open(&journal.session_id);
+        let _ = reopened; // open() resolves the real sessions dir; check the helper instead
+        assert_eq!(last_entry_id_tail(&journal.file_path), expected);
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn pruned_turns_become_a_digest_instead_of_vanishing() {
+        let mut journal = temp_journal("digest");
+        for n in 1..=8 {
+            append_turn(&mut journal, n, &format!("answer-{n}"));
+        }
+
+        let history = journal.load_history_messages();
+        assert!(
+            is_history_digest(&history[0]),
+            "first message must be the compaction digest"
+        );
+        let digest = match &history[0].content {
+            Some(crate::protocol::ChatContent::Text(t)) => t.clone(),
+            _ => panic!("digest must be text"),
+        };
+        assert!(
+            digest.contains("user turn 1 asks for answer-1"),
+            "the oldest turn must survive as a digest line: {digest}"
+        );
+        assert!(digest.contains("user turn 3 asks"), "all dropped turns are summarised: {digest}");
+        assert!(
+            !digest.contains("user turn 4 asks"),
+            "retained turns must not be duplicated in the digest"
+        );
+        assert!(digest.contains(journal.file_path.to_string_lossy().as_ref()));
+
+        let user_turns = history
+            .iter()
+            .filter(|m| m.role == "user" && !is_history_digest(m))
+            .count();
+        assert_eq!(user_turns, 5, "window keeps the newest five turns");
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn short_sessions_get_no_digest_message() {
+        let mut journal = temp_journal("no-digest");
+        for n in 1..=3 {
+            append_turn(&mut journal, n, "ok");
+        }
+        let history = journal.load_history_messages();
+        assert!(
+            !history.iter().any(is_history_digest),
+            "three turns fit in the window, nothing to compact"
+        );
+        assert_eq!(history.iter().filter(|m| m.role == "user").count(), 3);
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn digest_stays_within_its_character_budget() {
+        let mut journal = temp_journal("digest-budget");
+        for n in 1..=40 {
+            append_turn(&mut journal, n, &"y".repeat(400));
+        }
+        let history = journal.load_history_messages();
+        let digest = match &history[0].content {
+            Some(crate::protocol::ChatContent::Text(t)) => t.clone(),
+            _ => panic!("digest must be text"),
+        };
+        assert!(
+            digest.chars().count() <= DIGEST_MAX_CHARS + 400,
+            "digest must stay bounded, got {}",
+            digest.chars().count()
+        );
+        assert!(digest.contains("条要点") || digest.contains("从略"));
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+
+    #[test]
+    fn count_user_turns_scans_the_whole_journal() {
+        let mut journal = temp_journal("count-turns");
+        for n in 1..=9 {
+            append_turn(&mut journal, n, "ok");
+        }
+        assert_eq!(journal.count_user_turns(), 9);
+        let _ = std::fs::remove_dir_all(journal.file_path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    /// Redirects OPENPI_DIR to a fresh temp dir so the test is idempotent —
+    /// journal files must never accumulate in the real ~/.openpi across runs.
+    fn temp_journal(tag: &str) -> SessionJournal {
+        let dir = std::env::temp_dir().join(format!(
+            "openpi-replay-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("OPENPI_DIR", &dir);
+        SessionJournal::open(&format!("replay-{}-{}", tag, std::process::id()))
+    }
+
+    #[test]
+    fn replay_rebuilds_messages_usage_and_model_history_from_the_journal_alone() {
+        let mut journal = temp_journal("full");
+        journal.append_user_message("fix the bug").unwrap();
+        journal
+            .append_assistant_message(
+                "done",
+                "thinking out loud",
+                &[],
+                "selfhosted",
+                "gemini-3.8-flash-high",
+                100,
+                50,
+                20,
+                10,
+                "stop",
+            )
+            .unwrap();
+        journal
+            .append_tool_result("call-1", "bash", "ok", false)
+            .unwrap();
+
+        let ctx = journal.replay();
+        assert!(ctx.messages.len() >= 3, "user + assistant + toolResult replayed");
+        assert_eq!(ctx.usage.user_messages, 1);
+        assert_eq!(ctx.usage.assistant_messages, 1);
+        assert_eq!(ctx.usage.tool_results, 1);
+        // input excludes the cached portion (100 - 20).
+        assert_eq!(ctx.usage.input_tokens, 80);
+        assert_eq!(ctx.usage.output_tokens, 50);
+        assert_eq!(ctx.usage.cache_read_tokens, 20);
+        assert_eq!(ctx.usage.cache_write_tokens, 10);
+        assert_eq!(ctx.usage.models_seen, vec!["gemini-3.8-flash-high"]);
+    }
+
+    #[test]
+    fn replay_of_an_empty_session_is_an_empty_context() {
+        let journal = temp_journal("empty");
+        let ctx = journal.replay();
+        assert!(ctx.messages.is_empty());
+        assert_eq!(ctx.entry_count, 0);
+        assert_eq!(ctx.usage, UsageSummary::default());
     }
 }

@@ -260,32 +260,54 @@ pub fn runtime_facts(req: &TurnRequest, kind: BackendKind) -> String {
         .as_ref()
         .map(|s| format!("{} (provider: {})", s.id, s.provider))
         .unwrap_or_else(|| req.model.clone());
-    let budget = if req.policy.max_tool_calls == 0 {
-        "unlimited".to_string()
-    } else {
-        req.policy.max_tool_calls.to_string()
-    };
-    let time = if req.policy.time_budget_secs == 0 {
-        "unlimited".to_string()
-    } else {
-        format!("{}s", req.policy.time_budget_secs)
-    };
-    format!(
-        "Runtime facts for this turn (authoritative — do not re-derive them):\n\
-         - backend: {} (the runtime executing this turn)\n\
-         - model: {spec}\n\
-         - sandbox: {}\n\
-         - tool budget: {budget} calls / {time}\n\
-         - workspace: {}\n\
-         - skills available: {}",
-        kind.as_str(),
-        req.policy.sandbox.as_codex_str(),
-        req.cwd,
+    runtime_facts_for(
+        kind,
+        &spec,
+        req.policy.sandbox,
+        req.policy.max_tool_calls,
+        req.policy.time_budget_secs,
+        &req.cwd,
         req.policy
             .skills_directive
             .as_ref()
             .map(|d| if d.is_empty() { "0" } else { "see skill list below" })
             .unwrap_or("0"),
+    )
+}
+
+/// The same block, built from plain values — the native loop assembles its
+/// system prompt *before* the `TurnRequest` exists, and it must not need to
+/// explore the workspace to learn which model and budget it is running with.
+#[allow(clippy::too_many_arguments)]
+pub fn runtime_facts_for(
+    kind: BackendKind,
+    model: &str,
+    sandbox: SandboxLevel,
+    max_tool_calls: usize,
+    time_budget_secs: u64,
+    cwd: &str,
+    skills_hint: &str,
+) -> String {
+    let budget = if max_tool_calls == 0 {
+        "unlimited".to_string()
+    } else {
+        max_tool_calls.to_string()
+    };
+    let time = if time_budget_secs == 0 {
+        "unlimited".to_string()
+    } else {
+        format!("{time_budget_secs}s")
+    };
+    format!(
+        "Runtime facts for this turn (authoritative — do not re-derive them):\n\
+         - backend: {} (the runtime executing this turn)\n\
+         - model: {model}\n\
+         - sandbox: {}\n\
+         - tool budget: {budget} calls / {time}\n\
+         - workspace: {cwd}\n\
+         - skills available: {skills_hint}",
+        kind.as_str(),
+        sandbox.as_codex_str(),
     )
 }
 

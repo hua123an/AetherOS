@@ -446,12 +446,34 @@ CRITIQUE: <1-2 concise bullet points if rejected, or 1 brief sentence if approve
             crate::skill_synthesizer::format_skills_prompt_directive(&all_skills, user_prompt);
         let personal_directive = crate::build_personal_context_directive(cwd, user_prompt);
 
+        // The native loop gets the same runtime facts the external backends
+        // get. Without them a "which backend/model/budget is this?" question
+        // sends the model hunting through the workspace for facts it was
+        // simply never told — measured: 4 tool calls and 5 model round trips
+        // for a question the runtime already knew the answer to.
+        let native_guard = TurnGuard::from_env();
+        let runtime_facts = crate::backend::runtime_facts_for(
+            crate::backend::BackendKind::Native,
+            &format!("{} (provider: {})", model_cfg.id, model_cfg.provider),
+            crate::backend::SandboxLevel::DangerFullAccess,
+            native_guard.budget(),
+            native_guard.time_budget_secs(),
+            cwd,
+            if skills_directive.is_empty() {
+                "0"
+            } else {
+                "see skill list below"
+            },
+        );
+
         let system_prompt = format!(
             "You are OpenPI, an autonomous AI software engineer running on the native Rust engine (openpi-engine).\n\
              Workspace: {}\n\
              {}\n\
+             {}\n\
              [Dream-RSI Prior ({}, Beta* = {:.2})]: Focus strictly on solving the assigned task with low churn and high precision.{}{}{}",
             cwd,
+            runtime_facts,
             crate::backend::OPERATING_RULES,
             ctx_label,
             beta,

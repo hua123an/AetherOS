@@ -798,7 +798,11 @@ impl CodexConn {
             .with_context(|| format!("creating CODEX_HOME {}", paths.codex_home.display()))?;
         write_provider_config(&paths.codex_home, spec, policy)
             .with_context(|| "writing codex provider config.toml".to_string())?;
-        let socket = paths.codex_home.join("app-server.sock");
+        // One socket per instance. A fixed name means the second runtime on the
+    // machine cannot bind it ("control socket is already in use") — which is
+    // exactly what happened when the desktop app and the benchmark harness
+    // were both running.
+    let socket = paths.codex_home.join(format!("app-server-{}.sock", instance_id()));
         let _ = std::fs::remove_file(&socket);
 
         let mut command = Command::new(&bin);
@@ -1053,6 +1057,34 @@ impl CodexConn {
         drop(child);
         self.reader.abort();
         self.stderr_task.abort();
+    }
+}
+
+/// A per-process, per-instance identifier for socket names.
+fn instance_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}", std::process::id(), nanos)
+}
+
+/// The app-server is a child process, and it owns `CODEX_HOME/app-server.sock`.
+///
+/// Without this, dropping the runtime leaves the process alive: the next
+/// backend start then fails with *"control socket is already in use"*, the
+/// degradation chain quietly hands the turn to a different backend, and the
+/// symptom looks like "the backend got slow" rather than "the socket was
+/// taken". Measured in the three-backend benchmark: every codex cell after
+/// the first one silently ran on pi.
+impl Drop for CodexConn {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&self.socket);
+        if let Ok(mut child) = self.child.try_lock() {
+            let _ = child.start_kill();
+        }
     }
 }
 

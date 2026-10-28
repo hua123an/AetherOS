@@ -170,19 +170,146 @@ pub fn scan_all_skills() -> Vec<SynthesizedSkill> {
     skills
 }
 
+/// 注入系统提示的技能数量上限。相关度预筛后仍不允许无限膨胀，
+/// 防止技能清单本身挤占上下文预算（此前 50 太紧：手工技能已占满��
+/// 160 个合成技能全部被挤出注入名单）。
+pub const SKILL_INJECTION_CAP: usize = 64;
+
+/// 从提示词提取词元：ASCII 按非字母数字切词（小写化，长度 >= 2），
+/// CJK 连续段按相邻二元组（bigram）切分（单字段保留单字）。
+/// 中文没有空格分词，bigram 是最廉价且足够判别「技能描述相关吗」的方案。
+fn prompt_tokens(prompt: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let lower = prompt.to_lowercase();
+    let mut ascii_word = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+
+    let flush_ascii = |word: &mut String, out: &mut Vec<String>| {
+        if word.chars().count() >= 2 {
+            out.push(word.clone());
+        }
+        word.clear();
+    };
+
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() {
+            // 连续 ASCII 字母才构成单词，只在边界（非字母数字）处 flush。
+            flush_cjk_run(&mut cjk_run, &mut tokens);
+            ascii_word.push(ch);
+        } else if is_cjk(ch) {
+            flush_ascii(&mut ascii_word, &mut tokens);
+            cjk_run.push(ch);
+        } else {
+            flush_ascii(&mut ascii_word, &mut tokens);
+            flush_cjk_run(&mut cjk_run, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii_word, &mut tokens);
+    flush_cjk_run(&mut cjk_run, &mut tokens);
+    tokens
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+fn flush_cjk_run(run: &mut Vec<char>, out: &mut Vec<String>) {
+    if run.len() == 1 {
+        out.push(run.iter().collect());
+    } else {
+        for w in run.windows(2) {
+            out.push(w.iter().collect());
+        }
+    }
+    run.clear();
+}
+
+/// 技能与任务的相关度打分：名称按词边界精确命中（权重 3，全名相同 10），
+/// 描述子串命中权重 1。返回 0 表示与当前任务无关。
+/// 名称用词边界而非子串：避免 "aigithub" 因含 "git" 被误判相关。
+fn skill_relevance_score(skill_name: &str, description: &str, prompt: &str) -> u32 {
+    let name_lower = skill_name.to_lowercase();
+    let name_words: Vec<&str> = name_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .collect();
+    let desc_lower = description.to_lowercase();
+    let mut score = 0u32;
+    for token in prompt_tokens(prompt) {
+        if name_lower == token {
+            score += 10;
+        } else if name_words.iter().any(|w| *w == token) {
+            score += 3;
+        }
+        if desc_lower.contains(&token) {
+            score += 1;
+        }
+    }
+    score
+}
+
+/// 合成技能的入选门槛：它们是自动沉淀的，描述全带同一句模板
+/// （「…标准排错与自动化解决规约」），模板词会白送 1 分；
+/// 要求 ≥2 分（名称命中或多次描述命中）才允许进入注入名单。
+const SYNTHETIC_MIN_SCORE: u32 = 2;
+
+/// 相关度预筛 + 手工优先的技能选取：
+/// 1. 打分 > 0 的技能按「分数降序、手工优先」注入，上限 [`SKILL_INJECTION_CAP`]；
+/// 2. 全部 0 分（任务与技能库无交集，或空提示）时回退旧行为——
+///    手工技能优先注入前 50 个，保证通用规约（如执�� SOP）不丢。
+pub fn select_skills_for_prompt<'a>(
+    skills: &'a [SynthesizedSkill],
+    user_prompt: &str,
+    cap: usize,
+) -> Vec<&'a SynthesizedSkill> {
+    if skills.is_empty() {
+        return Vec::new();
+    }
+
+    let mut scored: Vec<(u32, bool, usize, &SynthesizedSkill)> = skills
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (
+                skill_relevance_score(&s.name, &s.description, user_prompt),
+                s.synthesized,
+                i,
+                s,
+            )
+        })
+        .filter(|(score, _, _, s)| {
+            if s.synthesized {
+                *score >= SYNTHETIC_MIN_SCORE
+            } else {
+                *score > 0
+            }
+        })
+        .collect();
+
+    if scored.is_empty() {
+        // 回退：无任何相关信号时只注入手工技能（前 50），
+        // 不把自动沉淀的合成噪音灌进与任务无关的会话。
+        let mut ordered: Vec<&SynthesizedSkill> =
+            skills.iter().filter(|s| !s.synthesized).collect();
+        ordered.truncate(50);
+        return ordered;
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    scored.truncate(cap);
+    scored.into_iter().map(|(_, _, _, s)| s).collect()
+}
+
 /// Formats active skills into a concise, high-signal system prompt directive
-pub fn format_skills_prompt_directive(skills: &[SynthesizedSkill]) -> String {
+pub fn format_skills_prompt_directive(skills: &[SynthesizedSkill], user_prompt: &str) -> String {
     if skills.is_empty() {
         return String::new();
     }
 
-    // 用户策划技能（agent/skills，synthesized=false）优先于自动合成技能，
-    // 避免自动沉淀的噪音把手工技能挤出注入名额。sort_by_key 稳定，同级保持原顺序。
-    let mut ordered: Vec<&SynthesizedSkill> = skills.iter().collect();
-    ordered.sort_by_key(|s| s.synthesized);
+    let ordered = select_skills_for_prompt(skills, user_prompt, SKILL_INJECTION_CAP);
 
     let mut lines = Vec::new();
-    for s in ordered.into_iter().take(50) {
+    for s in ordered.into_iter() {
         let desc = if s.description.is_empty() {
             "标准执行规约"
         } else {
@@ -287,19 +414,82 @@ mod tests {
         assert_eq!(sanitize_skill_slug("  TDD Workflow !!  "), "tdd-workflow");
     }
 
+    fn mk_skill(name: &str, desc: &str, synthesized: bool) -> SynthesizedSkill {
+        SynthesizedSkill {
+            name: name.to_string(),
+            description: desc.to_string(),
+            content: "# x".to_string(),
+            file_path: PathBuf::from(format!("skills/{}/SKILL.md", name)),
+            synthesized,
+            scripts_dir: None,
+        }
+    }
+
     #[test]
     fn test_format_skills_directive() {
-        let skills = vec![SynthesizedSkill {
-            name: "tdd-workflow".to_string(),
-            description: "测试驱动开发红绿循环".to_string(),
-            content: "# TDD".to_string(),
-            file_path: PathBuf::from("skills/tdd/SKILL.md"),
-            synthesized: false,
-            scripts_dir: None,
-        }];
-        let directive = format_skills_prompt_directive(&skills);
+        let skills = vec![mk_skill("tdd-workflow", "测试驱动开发红绿循环", false)];
+        // 空提示 → 回退路径，手工技能照样注入。
+        let directive = format_skills_prompt_directive(&skills, "");
         assert!(directive.contains("tdd-workflow"));
         assert!(directive.contains("测试驱动开发红绿循环"));
+        // 相关提示 → 打分命中。
+        let directive = format_skills_prompt_directive(&skills, "请按 tdd-workflow 重构这个模块");
+        assert!(directive.contains("tdd-workflow"));
+    }
+
+    #[test]
+    fn relevance_prefers_name_hit_over_desc_hit() {
+        let skills = vec![
+            mk_skill("git-drama", "如何处理 git 合并冲突", false),
+            mk_skill("merge-conflict-toolkit", "git 工作流助手", false),
+        ];
+        let selected = select_skills_for_prompt(&skills, "解决 git merge conflict", 64);
+        // 名称同时命中 git 与 merge 的 merge-conflict-toolkit 得分更高。
+        assert_eq!(selected[0].name, "merge-conflict-toolkit");
+    }
+
+    #[test]
+    fn relevance_filters_unrelated_synthesized_noise() {
+        let curated = mk_skill("openpi-workflow", "OpenPI 引擎执行规约", false);
+        let mut noise = Vec::new();
+        for i in 0..80 {
+            noise.push(mk_skill(
+                &format!("skill-noise-{}", i),
+                "针对某次构建排错的自动沉淀经验，与本任务毫无交集",
+                true,
+            ));
+        }
+        let mut all = vec![curated];
+        all.extend(noise);
+        let selected = select_skills_for_prompt(&all, "帮我看看 rust 编译错误", 64);
+        // 相关任务下不再回退到「手工占满 50」：只有命中者入选。
+        assert!(selected.iter().all(|s| !s.synthesized));
+    }
+
+    #[test]
+    fn relevance_caps_at_limit() {
+        let mut skills = Vec::new();
+        for i in 0..100 {
+            skills.push(mk_skill(
+                &format!("tauri-skill-{}", i),
+                "tauri 桌面应用构建指南",
+                false,
+            ));
+        }
+        let selected = select_skills_for_prompt(&skills, "tauri 打包问题", 64);
+        assert_eq!(selected.len(), 64);
+    }
+
+    #[test]
+    fn cjk_bigram_matching_works() {
+        let skills = vec![mk_skill(
+            "memory-decay",
+            "艾宾浩斯记忆衰减与保鲜策略",
+            false,
+        )];
+        let selected = select_skills_for_prompt(&skills, "帮我调一下记忆衰减的半衰期参数", 64);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "memory-decay");
     }
 
     #[test]
@@ -313,3 +503,5 @@ mod tests {
         assert!(s.content.contains("Verified Resolution Steps"));
     }
 }
+
+

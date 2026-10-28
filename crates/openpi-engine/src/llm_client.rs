@@ -215,6 +215,52 @@ pub trait StreamEventHandler: Send + Sync {
     fn on_tool_call_end(&self, _index: usize, _id: &str) {}
 }
 
+/// Budget for receiving response headers ("first byte") from the provider.
+/// Long generations are fine — the stream reader below has its own 180s
+/// inactivity guard — but a dead endpoint must be detected in tens of
+/// seconds, not after a whole-request timeout burning through every retry.
+/// With one first-byte retry the worst case per provider is ~2 minutes
+/// instead of the previous 3 × 300s ≈ 15 minutes of silent hanging.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Network-level failure classification for one send attempt.
+#[derive(Debug, PartialEq)]
+enum NetFailure {
+    /// TCP/TLS connection could not be established — the endpoint is
+    /// unreachable right now.
+    Connect,
+    /// Connection established but no response headers arrived in time.
+    FirstByteTimeout,
+    /// Anything else (mid-request IO error, request build error, ...).
+    Other,
+}
+
+fn classify_net_failure(err: &reqwest::Error) -> NetFailure {
+    // A connect timeout reports both flags; it is a reachability failure, so
+    // classify it as Connect (checked first).
+    if err.is_connect() {
+        NetFailure::Connect
+    } else if err.is_timeout() {
+        NetFailure::FirstByteTimeout
+    } else {
+        NetFailure::Other
+    }
+}
+
+/// Retry policy for network-level failures within a single provider.
+/// Connect errors mean the endpoint is down: retrying inside the same step
+/// only stretches the silent hang the user perceives as "no response" — fail
+/// immediately so the caller can fall through to the next provider.
+/// First-byte timeouts get exactly one retry (a relay may hiccup once), then
+/// fail for the same reason.
+fn should_retry_net_failure(failure: &NetFailure, first_byte_retry_used: bool) -> bool {
+    match failure {
+        NetFailure::Connect => false,
+        NetFailure::FirstByteTimeout => !first_byte_retry_used,
+        NetFailure::Other => false,
+    }
+}
+
 impl LlmClient {
     pub fn new() -> Self {
         let proxy = std::fs::read_to_string(crate::config::agent_dir().join("app_settings.json"))
@@ -225,8 +271,12 @@ impl LlmClient {
                     .and_then(|x| x.as_str())
                     .map(str::to_string)
             });
+        // No client-level total timeout: it used to cap the entire
+        // request+stream at 300s AND turn dead endpoints into 5-minute hangs
+        // per attempt. Dead-endpoint detection now lives in the two
+        // fine-grained guards (connect_timeout + FIRST_BYTE_TIMEOUT on
+        // headers, 180s inactivity on the stream).
         let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
             .connect_timeout(Duration::from_secs(15))
             .tcp_keepalive(Duration::from_secs(60));
         let mut proxy_error = None;
@@ -305,6 +355,7 @@ impl LlmClient {
         let max_attempts = 3;
         let mut response_opt = None;
         let mut cache_retry_used = false;
+        let mut first_byte_retry_used = false;
 
         let mut req_body = req_body;
         while attempts < max_attempts {
@@ -315,80 +366,105 @@ impl LlmClient {
                 .headers(headers.clone())
                 .json(&req_body)
                 .send();
-            let res = tokio::select! {
+            let send_res = tokio::select! {
                 _ = cancel_token.cancelled() => {
                     bail!("LLM request cancelled by user");
                 }
-                res = req_future => res
+                res = tokio::time::timeout(FIRST_BYTE_TIMEOUT, req_future) => res
             };
 
-            match res {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status.is_success() {
-                        response_opt = Some(resp);
-                        break;
-                    } else if status.as_u16() == 400
-                        && !cache_retry_used
-                        && cache_breakpoint.is_some()
-                    {
-                        // A provider that validates strictly can reject the
-                        // non-standard `cache_control` field. Roll it back and
-                        // retry once so caching never becomes an outage — but
-                        // only when the 400 is actually about caching, so an
-                        // unrelated bad request does not burn a round trip.
-                        let err_body = resp.text().await.unwrap_or_default();
-                        if !is_cache_rejection(&err_body) {
-                            error!("LLM API returned error 400: {}", err_body);
-                            bail!("LLM API error (400): {}", err_body);
-                        }
-                        cache_retry_used = true;
-                        if let Some((idx, original)) = cache_breakpoint.take() {
-                            req_body.messages[idx] = original;
-                        }
+            match send_res {
+                // Headers never arrived within FIRST_BYTE_TIMEOUT: the endpoint
+                // accepted the connection but went silent.
+                Err(_elapsed) => {
+                    let failure = NetFailure::FirstByteTimeout;
+                    if should_retry_net_failure(&failure, first_byte_retry_used) {
+                        first_byte_retry_used = true;
                         warn!(
-                            "LLM provider rejected the cache_control breakpoint (HTTP 400); retrying without prompt caching. \
-                             Set \"promptCache\": \"off\" on this provider to avoid the extra round trip."
-                        );
-                        continue;
-                    } else if (status.as_u16() == 502
-                        || status.as_u16() == 503
-                        || status.as_u16() == 504
-                        || status.as_u16() == 429)
-                        && attempts < max_attempts
-                    {
-                        let err_body = resp.text().await.unwrap_or_default();
-                        warn!(
-                            "LLM API transient error {} (attempt {}/{}): {}, retrying in {}ms...",
-                            status,
+                            "LLM provider sent no response headers within {}s (attempt {}/{}), retrying once...",
+                            FIRST_BYTE_TIMEOUT.as_secs(),
                             attempts,
-                            max_attempts,
-                            err_body,
-                            attempts * 1500
+                            max_attempts
                         );
-                        tokio::time::sleep(Duration::from_millis(1500 * attempts as u64)).await;
                         continue;
-                    } else {
-                        let error_text = resp.text().await.unwrap_or_default();
-                        error!("LLM API returned error {}: {}", status, error_text);
-                        bail!("LLM API error ({}): {}", status, error_text);
                     }
+                    bail!(
+                        "LLM provider at {} sent no response within {}s (first-byte timeout)",
+                        url,
+                        FIRST_BYTE_TIMEOUT.as_secs()
+                    );
                 }
-                Err(err) => {
-                    if attempts < max_attempts && (err.is_timeout() || err.is_connect()) {
-                        warn!(
-                            "LLM network error (attempt {}/{}): {}, retrying in {}ms...",
-                            attempts,
-                            max_attempts,
-                            err,
-                            attempts * 1500
-                        );
-                        tokio::time::sleep(Duration::from_millis(1500 * attempts as u64)).await;
-                        continue;
-                    } else {
+                Ok(res) => match res {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            response_opt = Some(resp);
+                            break;
+                        } else if status.as_u16() == 400
+                            && !cache_retry_used
+                            && cache_breakpoint.is_some()
+                        {
+                            // A provider that validates strictly can reject the
+                            // non-standard `cache_control` field. Roll it back and
+                            // retry once so caching never becomes an outage — but
+                            // only when the 400 is actually about caching, so an
+                            // unrelated bad request does not burn a round trip.
+                            let err_body = resp.text().await.unwrap_or_default();
+                            if !is_cache_rejection(&err_body) {
+                                error!("LLM API returned error 400: {}", err_body);
+                                bail!("LLM API error (400): {}", err_body);
+                            }
+                            cache_retry_used = true;
+                            if let Some((idx, original)) = cache_breakpoint.take() {
+                                req_body.messages[idx] = original;
+                            }
+                            warn!(
+                                "LLM provider rejected the cache_control breakpoint (HTTP 400); retrying without prompt caching. \
+                                 Set \"promptCache\": \"off\" on this provider to avoid the extra round trip."
+                            );
+                            continue;
+                        } else if (status.as_u16() == 502
+                            || status.as_u16() == 503
+                            || status.as_u16() == 504
+                            || status.as_u16() == 429)
+                            && attempts < max_attempts
+                        {
+                            let err_body = resp.text().await.unwrap_or_default();
+                            warn!(
+                                "LLM API transient error {} (attempt {}/{}): {}, retrying in {}ms...",
+                                status,
+                                attempts,
+                                max_attempts,
+                                err_body,
+                                attempts * 1500
+                            );
+                            tokio::time::sleep(Duration::from_millis(1500 * attempts as u64)).await;
+                            continue;
+                        } else {
+                            let error_text = resp.text().await.unwrap_or_default();
+                            error!("LLM API returned error {}: {}", status, error_text);
+                            bail!("LLM API error ({}): {}", status, error_text);
+                        }
+                    }
+                    Err(err) => {
+                        let failure = classify_net_failure(&err);
+                        if should_retry_net_failure(&failure, first_byte_retry_used) {
+                            if failure == NetFailure::FirstByteTimeout {
+                                first_byte_retry_used = true;
+                            }
+                            warn!(
+                                "LLM network error (attempt {}/{}): {}, retrying in {}ms...",
+                                attempts,
+                                max_attempts,
+                                err,
+                                attempts * 1500
+                            );
+                            tokio::time::sleep(Duration::from_millis(1500 * attempts as u64)).await;
+                            continue;
+                        }
                         bail!("Failed to connect to LLM provider at {}: {}", url, err);
                     }
-                }
+                },
             }
         }
 
@@ -940,6 +1016,42 @@ fn only_cache_related_400s_trigger_the_rollback_retry() {
         r#"{"error":{"message":"max_tokens is too large"}}"#
     ));
     assert!(!is_cache_rejection(""));
+}
+
+#[cfg(test)]
+mod network_failure_policy_tests {
+    use super::{should_retry_net_failure, NetFailure, FIRST_BYTE_TIMEOUT};
+    use std::time::Duration;
+
+    #[test]
+    fn connect_errors_never_retry_within_a_provider() {
+        // A dead endpoint stays dead: retrying inside the same cognitive step
+        // only stretches the silent hang (this is what burned ~17 minutes on
+        // 2026-10-25). The caller falls through to the next provider instead.
+        assert!(!should_retry_net_failure(&NetFailure::Connect, false));
+        assert!(!should_retry_net_failure(&NetFailure::Connect, true));
+    }
+
+    #[test]
+    fn first_byte_timeout_gets_exactly_one_retry() {
+        assert!(should_retry_net_failure(&NetFailure::FirstByteTimeout, false));
+        assert!(!should_retry_net_failure(&NetFailure::FirstByteTimeout, true));
+    }
+
+    #[test]
+    fn other_network_errors_fail_fast() {
+        assert!(!should_retry_net_failure(&NetFailure::Other, false));
+    }
+
+    #[test]
+    fn first_byte_budget_is_tight_but_leave_headers_room() {
+        // Must stay well under the old 300s whole-request timeout (fast
+        // dead-endpoint detection), while leaving slow relays room to emit
+        // response headers; stream stalls are guarded separately by the 180s
+        // inactivity timeout.
+        assert!(FIRST_BYTE_TIMEOUT >= Duration::from_secs(30));
+        assert!(FIRST_BYTE_TIMEOUT <= Duration::from_secs(90));
+    }
 }
 
 /// Validate the metadata that identifies one streamed tool call.

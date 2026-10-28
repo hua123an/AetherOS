@@ -135,6 +135,16 @@ struct PiSession {
     alive: bool,
 }
 
+/// A dropped session must not leave the pi process running: it would keep
+/// its session file locked and consume memory for a conversation nobody is
+/// having any more.
+impl Drop for PiSession {
+    fn drop(&mut self) {
+        self.alive = false;
+        let _ = self.child.start_kill();
+    }
+}
+
 impl PiSession {
     async fn spawn(
         bin: &Path,
