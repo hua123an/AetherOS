@@ -1,0 +1,537 @@
+import { createHash, randomUUID } from "node:crypto";
+import { realpath, stat } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { isAbsolute, parse, relative, resolve, sep } from "node:path";
+import { assertNodeWritesEnabled, databasePath } from "./paths.js";
+import { ActionAuthorizationRequestSchema, ActionAuthorizationStateSchema, assertActionAuthorizationTransition, CapabilitySecurityRecordsSchema, CapabilitySchema, MandateIssueRequestSchema, McpGrantConstraintsSchema, type CapabilitySecurityRecordsContract } from "./contracts.js";
+import { evaluateCapabilityPolicy } from "./policy-engine.js";
+
+const LOCAL_OWNER = "local-user";
+const PI_WORKER = "pi-worker";
+const MANDATE_TTL_MS = 60 * 60 * 1000;
+const READ_CAPABILITIES = ["workspace.read", "memory.read", "system.memory.read", "web.read", "task.manage", "calendar.manage"];
+const mandateRevocationHandlers = new Map<string, Set<() => void>>();
+
+export type MandateOutcome = "completed" | "failed" | "cancelled";
+export type AuthorizationState = "authorized" | "approved" | "denied" | "succeeded" | "failed" | "expired";
+
+function openDatabase(): DatabaseSync {
+	assertNodeWritesEnabled();
+	const db = new DatabaseSync(databasePath);
+	db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+	return db;
+}
+
+function digest(value: string): string {
+	return createHash("sha256").update(value).digest("hex");
+}
+
+function containsPath(root: string, target: string): boolean {
+	const path = relative(resolve(root), resolve(target));
+	return !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
+}
+
+function intersectDirectoryScopes(first: string, second: string): string | null {
+	if (containsPath(first, second)) return resolve(second);
+	if (containsPath(second, first)) return resolve(first);
+	return null;
+}
+
+function audit(db: DatabaseSync, actorId: string, eventType: string, resourceId: string | null, details: Record<string, unknown>, now: string): void {
+	db.prepare("INSERT INTO security_audit(id, actor_id, event_type, resource_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+		.run(randomUUID(), actorId, eventType, resourceId, JSON.stringify(details), now);
+}
+
+/** Bump a mandate's policy epoch and expire action decisions made against its prior grants. */
+function advanceMandatePolicyRevision(db: DatabaseSync, mandateId: string, actorId: string, reason: string, now: string): number {
+	const revision = db.prepare("UPDATE execution_mandates SET policy_revision=policy_revision+1 WHERE id=? RETURNING policy_revision AS revision")
+		.get(mandateId) as { revision: number } | undefined;
+	if (!revision) throw new Error(`Execution mandate not found: ${mandateId}`);
+	db.prepare(`UPDATE action_authorizations SET state='expired',decision_reason=?,decided_at=?
+		WHERE mandate_id=? AND state IN ('pending','authorized','approved')`).run(reason, now, mandateId);
+	db.prepare(`UPDATE security_approval_requests SET state='expired',decided_at=? WHERE state='pending'
+		AND action_authorization_id IN (SELECT id FROM action_authorizations WHERE mandate_id=? AND state='expired')`).run(now, mandateId);
+	audit(db, actorId, "mandate.policy_changed", mandateId, { revision: revision.revision, reason }, now);
+	return revision.revision;
+}
+
+/** Issue a run-scoped workspace grant when the user selected the coding execution profile. */
+export async function beginExecutionMandate(input: {
+	sessionId?: string;
+	parentMandateId?: string;
+	source: string;
+	cwd: string;
+	objective: string;
+	codingMode: boolean;
+	permissionMode?: "bypass" | "workspace";
+	workerProfileId?: "coding" | "review";
+	workerProfileName?: string;
+}): Promise<string> {
+	const request = MandateIssueRequestSchema.parse(input);
+	const workspaceRoot = await realpath(resolve(request.cwd));
+	if (!(await stat(workspaceRoot)).isDirectory()) throw new Error("Mandate workspace is not a directory");
+	const principalId = request.workerProfileId ? `worker-profile:${request.workerProfileId}` : PI_WORKER;
+	const principalName = request.workerProfileId ? request.workerProfileName ?? `${request.workerProfileId} Worker` : "Pi Worker";
+	const id = randomUUID();
+	const now = new Date();
+	const issuedAt = now.toISOString();
+	let expiresAt = new Date(now.getTime() + MANDATE_TTL_MS).toISOString();
+	const db = openDatabase();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		db.prepare("INSERT OR IGNORE INTO security_principals(id, kind, owner_id, created_at) VALUES (?, 'user', NULL, ?)").run(LOCAL_OWNER, issuedAt);
+		db.prepare("INSERT INTO security_principals(id, kind, display_name, owner_id, created_at) VALUES (?, 'agent', ?, ?, ?) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name")
+			.run(principalId, principalName, LOCAL_OWNER, issuedAt);
+		let parentGrants: Array<{ id: string; capability: string; scope_path: string; constraints_json: string; expires_at: string }> = [];
+		if (request.parentMandateId) {
+			const parent = db.prepare(`SELECT m.workspace_root AS workspaceRoot,m.expires_at AS expiresAt,m.state,p.disabled_at AS principalDisabled,owner.disabled_at AS ownerDisabled
+				FROM execution_mandates m JOIN security_principals p ON p.id=m.principal_id
+				JOIN security_principals owner ON owner.id=m.owner_id WHERE m.id=?`).get(request.parentMandateId) as {
+				workspaceRoot: string; expiresAt: string; state: string; principalDisabled: string | null; ownerDisabled: string | null;
+			} | undefined;
+			if (!parent || parent.state !== "active" || parent.expiresAt <= issuedAt || parent.principalDisabled !== null || parent.ownerDisabled !== null) throw new Error("Cannot inherit capabilities from an inactive mandate");
+			expiresAt = new Date(Math.min(Date.parse(expiresAt), Date.parse(parent.expiresAt))).toISOString();
+			parentGrants = db.prepare(`SELECT id,capability,scope_path,constraints_json,expires_at FROM capability_grants
+				WHERE mandate_id=? AND revoked_at IS NULL AND expires_at>?`).all(request.parentMandateId, issuedAt) as typeof parentGrants;
+			const parentAllowsWorkspace = request.permissionMode === "bypass" && parentGrants.some((grant) =>
+				grant.capability === "workspace.read" && JSON.parse(grant.constraints_json).permissionMode === "bypass" && containsPath(grant.scope_path, workspaceRoot));
+			if (!containsPath(parent.workspaceRoot, workspaceRoot) && !parentAllowsWorkspace) throw new Error("Delegated workspace must remain inside the parent mandate workspace");
+		}
+		db.prepare(`INSERT INTO execution_mandates
+			(id, principal_id, owner_id, session_id, parent_mandate_id, source, objective_digest, workspace_root, policy_revision, state, issued_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)`)
+			.run(id, principalId, LOCAL_OWNER, request.sessionId ?? null, request.parentMandateId ?? null, request.source, digest(request.objective), workspaceRoot, issuedAt, expiresAt);
+		const issuedCapabilities: string[] = [];
+		if (request.parentMandateId) {
+			for (const grant of parentGrants) {
+				if (!request.codingMode && !READ_CAPABILITIES.includes(grant.capability)) continue;
+				const bypass = request.permissionMode === "bypass" && JSON.parse(grant.constraints_json).permissionMode === "bypass";
+				const inheritedScope = grant.capability === "extension.invoke" || bypass ? grant.scope_path : intersectDirectoryScopes(workspaceRoot, grant.scope_path);
+				if (!inheritedScope) continue;
+				if (grant.capability === "extension.invoke") {
+					const constraints = JSON.parse(grant.constraints_json) as Record<string, unknown>;
+					if (constraints.isolatedProcess !== true || constraints.approvalRequired !== true) continue;
+				}
+				if (grant.capability === "mcp.invoke" && !McpGrantConstraintsSchema.safeParse(JSON.parse(grant.constraints_json)).success) continue;
+				const inheritedExpiry = new Date(Math.min(Date.parse(expiresAt), Date.parse(grant.expires_at))).toISOString();
+				const inheritedGrantId = randomUUID();
+				db.prepare(`INSERT INTO capability_grants(id,mandate_id,principal_id,capability,scope_path,constraints_json,issuer_id,issued_at,expires_at,inherited_from_grant_id)
+					VALUES(?,?,?,?,?,?,?,?,?,?)`).run(inheritedGrantId, id, principalId, grant.capability, inheritedScope, grant.constraints_json, LOCAL_OWNER, issuedAt, inheritedExpiry, grant.id);
+				audit(db, LOCAL_OWNER, "grant.inherited", inheritedGrantId, { mandateId: id, parentMandateId: request.parentMandateId, sourceGrantId: grant.id, capability: grant.capability, scopePath: inheritedScope, expiresAt: inheritedExpiry }, issuedAt);
+				issuedCapabilities.push(grant.capability);
+			}
+		} else {
+			const insertGrant = db.prepare(`INSERT INTO capability_grants
+				(id, mandate_id, principal_id, capability, scope_path, constraints_json, issuer_id, issued_at, expires_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+			for (const capability of request.codingMode ? [...READ_CAPABILITIES, "workspace.write", "shell.execute"] : READ_CAPABILITIES) {
+				const bypass = request.permissionMode === "bypass" && ["workspace.read", "workspace.write", "shell.execute"].includes(capability);
+				insertGrant.run(randomUUID(), id, principalId, capability, bypass ? parse(workspaceRoot).root : workspaceRoot, JSON.stringify({ source: input.source, ...(bypass ? { permissionMode: "bypass" } : {}) }), LOCAL_OWNER, issuedAt, expiresAt);
+				issuedCapabilities.push(capability);
+			}
+		}
+		audit(db, LOCAL_OWNER, "mandate.issued", id, { principalId, parentMandateId: request.parentMandateId ?? null, source: request.source, workspaceRoot, capabilities: issuedCapabilities }, issuedAt);
+		db.exec("COMMIT");
+		return id;
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
+/** Add one narrowly scoped capability to an already active run mandate. */
+export async function grantMandateCapability(input: { mandateId: string; capability: string; scopePath: string; constraints?: Record<string, unknown> }): Promise<void> {
+	const capability = CapabilitySchema.parse(input.capability);
+	if (capability === "mcp.invoke") McpGrantConstraintsSchema.parse(input.constraints);
+	const scopePath = await realpath(resolve(input.scopePath));
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const mandate = db.prepare(`SELECT principal_id, owner_id, workspace_root, state, expires_at,parent_mandate_id FROM execution_mandates WHERE id=?`).get(input.mandateId) as
+			{ principal_id: string; owner_id: string; workspace_root: string; state: string; expires_at: string; parent_mandate_id: string | null } | undefined;
+		if (!mandate || mandate.state !== "active" || mandate.expires_at <= now) throw new Error("Cannot grant a capability to an inactive mandate");
+		if (capability === "extension.invoke") {
+			if (input.constraints?.isolatedProcess !== true || input.constraints?.approvalRequired !== true) throw new Error("Extension capability requires process isolation and explicit approval");
+		} else {
+			const scopeRelative = relative(mandate.workspace_root, scopePath);
+			if (isAbsolute(scopeRelative) || scopeRelative === ".." || scopeRelative.startsWith(`..${sep}`)) throw new Error("Capability grant scope must remain inside the mandate workspace");
+		}
+		const existing = db.prepare("SELECT scope_path FROM capability_grants WHERE mandate_id=? AND capability=? AND revoked_at IS NULL").get(input.mandateId, capability) as { scope_path: string } | undefined;
+		if (existing) {
+			if (existing.scope_path !== scopePath) throw new Error(`Mandate already has a different scope for ${input.capability}`);
+			db.exec("COMMIT");
+			return;
+		}
+		if (capability === "mcp.invoke" && mandate.parent_mandate_id) throw new Error("Delegated MCP capabilities must be inherited from the parent mandate");
+		const id = randomUUID();
+		db.prepare(`INSERT INTO capability_grants(id,mandate_id,principal_id,capability,scope_path,constraints_json,issuer_id,issued_at,expires_at)
+			VALUES(?,?,?,?,?,?,?,?,?)`).run(id, input.mandateId, mandate.principal_id, capability, scopePath, JSON.stringify(input.constraints ?? {}), mandate.owner_id, now, mandate.expires_at);
+		audit(db, mandate.owner_id, "grant.issued", id, { mandateId: input.mandateId, capability, scopePath }, now);
+		advanceMandatePolicyRevision(db, input.mandateId, mandate.owner_id, `Capability grant added: ${capability}`, now);
+		db.exec("COMMIT");
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
+export function authorizeAction(input: {
+	mandateId: string;
+	capability: string;
+	action: string;
+	resource: string;
+	argumentsDigest: string;
+}): { authorizationId: string; allowed: boolean; reason: string } {
+	input = ActionAuthorizationRequestSchema.parse(input);
+	const db = openDatabase();
+	const authorizationId = randomUUID();
+	const now = new Date().toISOString();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const mandate = db.prepare(`SELECT m.principal_id, m.owner_id, m.workspace_root, m.policy_revision, m.state, m.expires_at,
+			p.disabled_at AS principal_disabled_at, owner.id AS owner_principal_id, owner.disabled_at AS owner_disabled_at
+			FROM execution_mandates m JOIN security_principals p ON p.id=m.principal_id
+			LEFT JOIN security_principals owner ON owner.id=m.owner_id WHERE m.id = ?`).get(input.mandateId) as undefined | {
+			principal_id: string; owner_id: string; workspace_root: string; policy_revision: number; state: string; expires_at: string;
+			principal_disabled_at: string | null; owner_principal_id: string | null; owner_disabled_at: string | null;
+		};
+		if (!mandate) throw new Error("Execution mandate does not exist");
+		const resource = resolve(input.resource);
+		const scopeRelative = relative(mandate.workspace_root, resource);
+		const insideMandate = input.capability === "extension.invoke" || (!isAbsolute(scopeRelative) && scopeRelative !== ".." && !scopeRelative.startsWith(`..${sep}`));
+		const grant = db.prepare(`SELECT id, scope_path,constraints_json FROM capability_grants
+			WHERE mandate_id = ? AND principal_id = ? AND capability = ? AND revoked_at IS NULL AND expires_at > ?`)
+			.get(input.mandateId, mandate.principal_id, input.capability, now) as undefined | { id: string; scope_path: string; constraints_json: string };
+		const decision = evaluateCapabilityPolicy({
+			mandate: { state: mandate.state, expiresAt: mandate.expires_at, workspaceRoot: mandate.workspace_root },
+			grant: grant ? { scopePath: grant.scope_path, constraints: JSON.parse(grant.constraints_json) as Record<string, unknown> } : undefined,
+			capability: input.capability,
+			action: input.action,
+			resource,
+			principalActive: mandate.principal_disabled_at === null,
+			ownerActive: mandate.owner_principal_id !== null && mandate.owner_disabled_at === null,
+			now,
+		});
+		db.prepare(`INSERT INTO action_authorizations
+			(id, mandate_id, grant_id, capability, action, resource, arguments_digest, state, decision_reason, policy_revision, requested_at, decided_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			.run(authorizationId, input.mandateId, grant?.id ?? null, input.capability, input.action, resource, input.argumentsDigest, decision.allowed ? "pending" : "denied", decision.reason, mandate.policy_revision, now, decision.allowed ? null : now);
+		if (!decision.allowed) audit(db, mandate.owner_id, "action.denied", authorizationId, { capability: input.capability, action: input.action, resource, reason: decision.reason }, now);
+		db.exec("COMMIT");
+		return { authorizationId, ...decision };
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
+export function updateActionAuthorization(id: string, state: AuthorizationState, reason: string): void {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const current = db.prepare("SELECT state FROM action_authorizations WHERE id=?").get(id) as { state: string } | undefined;
+		if (!current) throw new Error(`Action authorization not found: ${id}`);
+		if (current.state === "expired" && (state === "failed" || state === "denied")) { db.exec("COMMIT"); return; }
+		if (current.state === state) {
+			if (state === "authorized" || state === "approved") {
+				const stillExecutable = db.prepare(`SELECT 1 FROM action_authorizations a
+					JOIN execution_mandates m ON m.id=a.mandate_id
+					JOIN capability_grants g ON g.id=a.grant_id AND g.mandate_id=m.id AND g.principal_id=m.principal_id
+					JOIN security_principals p ON p.id=m.principal_id
+					JOIN security_principals owner ON owner.id=m.owner_id
+					WHERE a.id=? AND a.policy_revision=m.policy_revision AND m.state='active' AND m.expires_at>? AND g.revoked_at IS NULL AND g.expires_at>?
+					AND p.disabled_at IS NULL AND owner.disabled_at IS NULL`).get(id, now, now);
+				if (!stillExecutable) throw new Error("Action authorization expired or revoked before execution");
+			}
+			db.exec("COMMIT");
+			return;
+		}
+		if (state === "authorized" || state === "approved") {
+			const executable = db.prepare(`SELECT 1 FROM action_authorizations a
+				JOIN execution_mandates m ON m.id=a.mandate_id
+				JOIN capability_grants g ON g.id=a.grant_id AND g.mandate_id=m.id AND g.principal_id=m.principal_id
+				JOIN security_principals p ON p.id=m.principal_id
+				JOIN security_principals owner ON owner.id=m.owner_id
+				WHERE a.id=? AND a.policy_revision=m.policy_revision AND m.state='active' AND m.expires_at>? AND g.revoked_at IS NULL AND g.expires_at>?
+				AND p.disabled_at IS NULL AND owner.disabled_at IS NULL`).get(id, now, now);
+			if (!executable) throw new Error("Action authorization expired or revoked before execution");
+		}
+		const from = ActionAuthorizationStateSchema.parse(current.state);
+		assertActionAuthorizationTransition(from, state);
+		const completed = state === "succeeded" || state === "failed" ? now : null;
+		const result = db.prepare(`UPDATE action_authorizations SET state = ?, decision_reason = ?, decided_at = ?, completed_at = ?
+			WHERE id = ? AND state = ?`).run(state, reason, now, completed, id, from);
+		if (Number(result.changes) !== 1) throw new Error(`Action authorization compare-and-swap failed: ${id}`);
+		db.prepare(`INSERT INTO security_audit(id, actor_id, event_type, resource_id, details_json, created_at)
+			SELECT ?, owner_id, ?, ?, ?, ? FROM execution_mandates WHERE id = (SELECT mandate_id FROM action_authorizations WHERE id = ?)`)
+			.run(randomUUID(), `action.${state}`, id, JSON.stringify({ reason }), now, id);
+		db.exec("COMMIT");
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
+/** Recheck the durable authorization immediately before a capability causes a side effect. */
+export function assertActionAuthorizationExecutable(id: string): void {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		const executable = db.prepare(`SELECT 1 FROM action_authorizations a
+			JOIN execution_mandates m ON m.id=a.mandate_id
+			JOIN capability_grants g ON g.id=a.grant_id AND g.mandate_id=m.id AND g.principal_id=m.principal_id
+			JOIN security_principals p ON p.id=m.principal_id
+			JOIN security_principals owner ON owner.id=m.owner_id
+			WHERE a.id=? AND a.policy_revision=m.policy_revision AND a.state IN ('authorized','approved') AND m.state='active' AND m.expires_at>?
+			AND (a.capability!='mcp.invoke' OR a.state='approved')
+			AND g.revoked_at IS NULL AND g.expires_at>? AND p.disabled_at IS NULL AND owner.disabled_at IS NULL`).get(id, now, now);
+		if (!executable) throw new Error("Action authorization expired or revoked before execution");
+	} finally { db.close(); }
+}
+
+export function registerMandateRevocationHandler(mandateId: string, handler: () => void): () => void {
+	const handlers = mandateRevocationHandlers.get(mandateId) ?? new Set<() => void>();
+	handlers.add(handler);
+	mandateRevocationHandlers.set(mandateId, handlers);
+	return () => {
+		handlers.delete(handler);
+		if (handlers.size === 0) mandateRevocationHandlers.delete(mandateId);
+	};
+}
+
+export function closeExecutionMandate(id: string, outcome: MandateOutcome): void {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	let mandateIds: string[] = [];
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		mandateIds = (db.prepare(`WITH RECURSIVE descendants(id) AS (
+			SELECT id FROM execution_mandates WHERE id=?
+			UNION ALL SELECT child.id FROM execution_mandates child JOIN descendants parent ON child.parent_mandate_id=parent.id
+		) SELECT id FROM descendants`).all(id) as Array<{ id: string }>).map((row) => row.id);
+		const placeholders = mandateIds.map(() => "?").join(",");
+		const result = mandateIds.length ? db.prepare(`UPDATE execution_mandates SET state=?,closed_at=? WHERE id IN (${placeholders}) AND state='active'`).run(outcome, now, ...mandateIds) : { changes: 0 };
+		if (Number(result.changes) > 0) {
+			db.prepare(`UPDATE capability_grants SET revoked_at=?,revoke_reason=? WHERE mandate_id IN (${placeholders}) AND revoked_at IS NULL`).run(now, `Mandate ${outcome}`, ...mandateIds);
+			db.prepare(`UPDATE action_authorizations SET state='expired',decision_reason='Mandate closed before action completed',decided_at=?
+				WHERE mandate_id IN (${placeholders}) AND state IN ('pending','authorized','approved')`).run(now, ...mandateIds);
+			db.prepare(`UPDATE security_approval_requests SET state='expired',decided_at=? WHERE state='pending'
+				AND action_authorization_id IN (SELECT id FROM action_authorizations WHERE mandate_id IN (${placeholders}))`).run(now, ...mandateIds);
+			const owner = db.prepare("SELECT owner_id FROM execution_mandates WHERE id = ?").get(id) as { owner_id: string };
+			audit(db, owner.owner_id, "mandate.closed", id, { outcome, descendantCount: Math.max(0, mandateIds.length - 1) }, now);
+		} else mandateIds = [];
+		db.exec("COMMIT");
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+	for (const mandateId of mandateIds) for (const handler of mandateRevocationHandlers.get(mandateId) ?? []) {
+		try { handler(); } catch { /* durable closure remains authoritative */ }
+	}
+}
+
+export function recoverInterruptedMandates(): number {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const result = db.prepare("UPDATE execution_mandates SET state = 'expired', closed_at = ? WHERE state = 'active'").run(now);
+		db.prepare(`UPDATE capability_grants SET revoked_at = ?, revoke_reason = 'Daemon restarted'
+			WHERE revoked_at IS NULL AND mandate_id IN (SELECT id FROM execution_mandates WHERE state = 'expired')`).run(now);
+		db.prepare(`UPDATE action_authorizations SET state = 'expired', decision_reason = 'Daemon restarted before action completed', decided_at = ?
+			WHERE state IN ('pending','authorized','approved') AND mandate_id IN (SELECT id FROM execution_mandates WHERE state = 'expired')`).run(now);
+		db.prepare(`UPDATE security_approval_requests SET state = 'expired', decided_at = ? WHERE state = 'pending'
+			AND action_authorization_id IN (SELECT id FROM action_authorizations WHERE state = 'expired')`).run(now);
+		const count = Number(result.changes);
+		if (count > 0) audit(db, LOCAL_OWNER, "mandate.recovered", null, { count }, now);
+		db.exec("COMMIT");
+		return count;
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
+export function createSecurityApprovalRequest(input: { id: string; authorizationId: string; sessionId: string; toolName: string; prompt: string; riskScore: number; expiresAt: string }): void {
+	if (!Number.isFinite(input.riskScore) || input.riskScore < 0 || input.riskScore > 1) throw new Error("Approval risk score must be between 0 and 1");
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const executable = db.prepare(`SELECT 1 FROM action_authorizations a
+			JOIN execution_mandates m ON m.id=a.mandate_id
+			JOIN capability_grants g ON g.id=a.grant_id AND g.mandate_id=m.id AND g.principal_id=m.principal_id
+			JOIN security_principals p ON p.id=m.principal_id
+			JOIN security_principals owner ON owner.id=m.owner_id
+			WHERE a.id=? AND a.policy_revision=m.policy_revision AND a.state IN ('pending','authorized') AND m.state='active' AND m.expires_at>?
+			AND g.revoked_at IS NULL AND g.expires_at>? AND p.disabled_at IS NULL AND owner.disabled_at IS NULL`).get(input.authorizationId, now, now);
+		if (!executable) throw new Error("Cannot request approval for an inactive or unauthorized action");
+		db.prepare(`INSERT INTO security_approval_requests(id, action_authorization_id, session_id, tool_name, prompt_digest, risk_score, state, requested_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`)
+			.run(input.id, input.authorizationId, input.sessionId, input.toolName, digest(input.prompt), input.riskScore, now, input.expiresAt);
+		db.prepare("INSERT INTO security_audit(id, actor_id, event_type, resource_id, details_json, created_at) VALUES (?, ?, 'approval.requested', ?, ?, ?)")
+			.run(randomUUID(), LOCAL_OWNER, input.id, JSON.stringify({ authorizationId: input.authorizationId, toolName: input.toolName, riskScore: input.riskScore }), now);
+		db.exec("COMMIT");
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
+export function finishSecurityApprovalRequest(id: string, state: "approved" | "denied" | "expired", remember = false): boolean {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const request = db.prepare(`SELECT r.action_authorization_id AS authorizationId, r.state AS approvalState, r.expires_at AS approvalExpiresAt,
+			a.state AS actionState, a.mandate_id AS mandateId, a.grant_id AS grantId
+			FROM security_approval_requests r JOIN action_authorizations a ON a.id=r.action_authorization_id WHERE r.id=?`).get(id) as {
+			authorizationId: string; approvalState: string; approvalExpiresAt: string; actionState: string; mandateId: string; grantId: string | null;
+		} | undefined;
+		if (!request || request.approvalState !== "pending") { db.exec("COMMIT"); return false; }
+		let decision = state;
+		let eligible = false;
+		if (state === "approved" && request.approvalExpiresAt > now && ["pending", "authorized"].includes(request.actionState)) {
+			eligible = Boolean(db.prepare(`SELECT 1 FROM execution_mandates m
+				JOIN action_authorizations a ON a.id=? AND a.mandate_id=m.id
+				JOIN capability_grants g ON g.mandate_id=m.id AND g.id=? AND g.principal_id=m.principal_id
+				JOIN security_principals p ON p.id=m.principal_id
+				JOIN security_principals owner ON owner.id=m.owner_id
+				WHERE m.id=? AND a.policy_revision=m.policy_revision AND m.state='active' AND m.expires_at>? AND g.revoked_at IS NULL AND g.expires_at>?
+				AND p.disabled_at IS NULL AND owner.disabled_at IS NULL`).get(request.authorizationId, request.grantId, request.mandateId, now, now));
+		}
+		if (state === "approved" && !eligible) decision = "expired";
+		if (state !== "expired" && request.approvalExpiresAt <= now) decision = "expired";
+		const result = db.prepare("UPDATE security_approval_requests SET state=?,decided_at=? WHERE id=? AND state='pending'").run(decision, now, id);
+		if (Number(result.changes) === 1) {
+			if (decision === "approved" || decision === "denied") {
+				const actionState = decision === "approved" ? "approved" : "denied";
+				const actionResult = decision === "approved"
+					? db.prepare(`UPDATE action_authorizations SET state='approved',decision_reason='User approved the authorized action',decided_at=?
+						WHERE id=? AND state IN ('pending','authorized') AND EXISTS(
+							SELECT 1 FROM execution_mandates m JOIN capability_grants g ON g.id=action_authorizations.grant_id
+							AND g.mandate_id=m.id AND g.principal_id=m.principal_id
+							JOIN security_principals p ON p.id=m.principal_id JOIN security_principals owner ON owner.id=m.owner_id
+						WHERE m.id=action_authorizations.mandate_id AND action_authorizations.policy_revision=m.policy_revision AND m.state='active' AND m.expires_at>?
+							AND g.revoked_at IS NULL AND g.expires_at>? AND p.disabled_at IS NULL AND owner.disabled_at IS NULL)`)
+						.run(now, request.authorizationId, now, now)
+					: db.prepare("UPDATE action_authorizations SET state='denied',decision_reason='User denied the action',decided_at=? WHERE id=? AND state IN ('pending','authorized')").run(now, request.authorizationId);
+				if (Number(actionResult.changes) === 1) {
+					if (decision === "approved" && remember) {
+						db.prepare(`INSERT INTO remembered_tool_approvals(id,owner_id,workspace_root,capability,action,resource_scope,tool_name,created_at)
+							SELECT ?,m.owner_id,m.workspace_root,a.capability,a.action,
+							CASE WHEN a.capability IN ('workspace.read','workspace.write','shell.execute') THEN m.workspace_root ELSE a.resource END,r.tool_name,?
+							FROM action_authorizations a JOIN execution_mandates m ON m.id=a.mandate_id
+							JOIN security_approval_requests r ON r.action_authorization_id=a.id WHERE r.id=?
+							ON CONFLICT(owner_id,workspace_root,capability,action,resource_scope) DO UPDATE SET tool_name=excluded.tool_name,created_at=excluded.created_at`)
+							.run(randomUUID(), now, id);
+						audit(db, LOCAL_OWNER, "approval.remembered", request.authorizationId, { requestId: id }, now);
+					}
+					db.prepare("INSERT INTO security_audit(id, actor_id, event_type, resource_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+						.run(randomUUID(), LOCAL_OWNER, `action.${actionState}`, request.authorizationId, JSON.stringify({ reason: decision === "approved" ? "User approved the authorized action" : "User denied the action" }), now);
+				} else if (decision === "approved") {
+					decision = "expired";
+					db.prepare("UPDATE security_approval_requests SET state='expired' WHERE id=? AND state='approved'").run(id);
+				}
+		} else if (["pending", "authorized"].includes(request.actionState)) {
+			db.prepare("UPDATE action_authorizations SET state='expired',decision_reason='Approval expired or authorization was revoked',decided_at=? WHERE id=? AND state IN ('pending','authorized')").run(now, request.authorizationId);
+			}
+			db.prepare("INSERT INTO security_audit(id, actor_id, event_type, resource_id, details_json, created_at) VALUES (?, ?, ?, ?, '{}', ?)")
+				.run(randomUUID(), LOCAL_OWNER, `approval.${decision}`, id, now);
+		}
+		db.exec("COMMIT");
+		return Number(result.changes) > 0 && decision === state;
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
+export function hasRememberedToolApproval(authorizationId: string): boolean {
+	const db = openDatabase();
+	try {
+		return Boolean(db.prepare(`SELECT 1 FROM action_authorizations a JOIN execution_mandates m ON m.id=a.mandate_id
+			JOIN remembered_tool_approvals r ON r.owner_id=m.owner_id AND r.workspace_root=m.workspace_root
+			AND r.capability=a.capability AND r.action=a.action
+			AND r.resource_scope=CASE WHEN a.capability IN ('workspace.read','workspace.write','shell.execute') THEN m.workspace_root ELSE a.resource END
+			WHERE a.id=?`).get(authorizationId));
+	} finally { db.close(); }
+}
+
+export function clearRememberedToolApprovals(): number {
+	const db = openDatabase();
+	try { return Number(db.prepare("DELETE FROM remembered_tool_approvals WHERE owner_id=?").run(LOCAL_OWNER).changes); }
+	finally { db.close(); }
+}
+
+export function listCapabilitySecurityRecords(limit = 100): CapabilitySecurityRecordsContract {
+	const db = openDatabase();
+	const boundedLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+	try {
+		const principals = db.prepare(`SELECT id,kind,owner_id AS ownerId,created_at AS createdAt,disabled_at AS disabledAt,display_name AS displayName
+			FROM security_principals ORDER BY kind,id`).all() as Record<string, unknown>[];
+		const mandates = db.prepare(`SELECT id, principal_id AS principalId, owner_id AS ownerId, session_id AS sessionId,parent_mandate_id AS parentMandateId,
+				source, objective_digest AS objectiveDigest, workspace_root AS workspaceRoot, policy_revision AS policyRevision, state,
+				issued_at AS issuedAt, expires_at AS expiresAt, closed_at AS closedAt
+				FROM execution_mandates ORDER BY issued_at DESC LIMIT ?`).all(boundedLimit) as Record<string, unknown>[];
+		const grants = (db.prepare(`SELECT g.id, g.principal_id AS principalId, g.mandate_id AS mandateId, g.inherited_from_grant_id AS inheritedFromGrantId, g.capability,
+				m.source AS mandateSource, m.workspace_root AS workspaceRoot, g.scope_path AS scopePath,
+				g.constraints_json AS constraints, g.issuer_id AS issuerId, g.issued_at AS issuedAt, g.expires_at AS expiresAt,
+				g.revoked_at AS revokedAt, g.revoke_reason AS revokeReason
+				FROM capability_grants g JOIN execution_mandates m ON m.id=g.mandate_id ORDER BY g.issued_at DESC LIMIT ?`).all(boundedLimit) as Record<string, unknown>[]).map((grant) => ({ ...grant, constraints: JSON.parse(String(grant.constraints)) as unknown }));
+		const actions = db.prepare(`SELECT id, mandate_id AS mandateId, grant_id AS grantId, capability, action, resource,
+				arguments_digest AS argumentsDigest, state, decision_reason AS decisionReason, policy_revision AS policyRevision,
+				requested_at AS requestedAt, decided_at AS decidedAt, completed_at AS completedAt
+				FROM action_authorizations ORDER BY requested_at DESC LIMIT ?`).all(boundedLimit) as Record<string, unknown>[];
+		const approvals = db.prepare(`SELECT id, action_authorization_id AS authorizationId, session_id AS sessionId,
+				tool_name AS toolName, CASE WHEN risk_score>1 AND risk_score<=100 THEN risk_score/100.0 ELSE risk_score END AS riskScore, state, requested_at AS requestedAt,
+				expires_at AS expiresAt, decided_at AS decidedAt
+				FROM security_approval_requests ORDER BY requested_at DESC LIMIT ?`).all(boundedLimit) as Record<string, unknown>[];
+		const auditRows = db.prepare(`SELECT id, actor_id AS actorId, event_type AS eventType, resource_id AS resourceId,
+				details_json AS details, created_at AS createdAt
+				FROM security_audit ORDER BY created_at DESC LIMIT ?`).all(boundedLimit) as Record<string, unknown>[];
+		const audit = auditRows.map((row) => ({ ...row, details: JSON.parse(String(row.details)) as unknown }));
+		return CapabilitySecurityRecordsSchema.parse({ principals, mandates, grants, actions, approvals, audit });
+	} finally { db.close(); }
+}
+
+export function revokeCapabilityGrant(grantId: string, reason = "Revoked by local user"): boolean {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	let mandateIds: string[] = [];
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const grantTree = db.prepare(`WITH RECURSIVE descendants(id,mandate_id) AS (
+			SELECT id,mandate_id FROM capability_grants WHERE id=? AND revoked_at IS NULL
+			UNION ALL SELECT child.id,child.mandate_id FROM capability_grants child JOIN descendants parent ON child.inherited_from_grant_id=parent.id WHERE child.revoked_at IS NULL
+		) SELECT id,mandate_id AS mandateId FROM descendants`).all(grantId) as Array<{ id: string; mandateId: string }>;
+		const grantIds = grantTree.map((row) => row.id);
+		mandateIds = [...new Set(grantTree.map((row) => row.mandateId))];
+		const placeholders = grantIds.map(() => "?").join(",");
+		const result = grantIds.length ? db.prepare(`UPDATE capability_grants SET revoked_at=?,revoke_reason=? WHERE id IN (${placeholders}) AND revoked_at IS NULL`).run(now, reason.slice(0, 500), ...grantIds) : { changes: 0 };
+		if (Number(result.changes) > 0) {
+			for (const mandateId of mandateIds) advanceMandatePolicyRevision(db, mandateId, LOCAL_OWNER, `Capability grant revoked: ${reason.slice(0, 500)}`, now);
+			db.prepare(`UPDATE action_authorizations SET state='expired',decision_reason=?,decided_at=?
+				WHERE grant_id IN (${placeholders}) AND state IN ('pending','authorized','approved')`).run(reason.slice(0, 500), now, ...grantIds);
+			db.prepare(`UPDATE security_approval_requests SET state='expired',decided_at=? WHERE state='pending'
+				AND action_authorization_id IN (SELECT id FROM action_authorizations WHERE grant_id IN (${placeholders}) AND state='expired')`).run(now, ...grantIds);
+			audit(db, LOCAL_OWNER, "grant.revoked", grantId, { reason: reason.slice(0, 500) }, now);
+		}
+		db.exec("COMMIT");
+		const revoked = Number(result.changes) > 0;
+		if (!revoked) mandateIds = [];
+		for (const mandateId of mandateIds) for (const handler of mandateRevocationHandlers.get(mandateId) ?? []) {
+			try { handler(); } catch { /* durable revocation remains authoritative */ }
+		}
+		return revoked;
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
+export function digestActionArguments(value: string | Uint8Array): string {
+	return createHash("sha256").update(value).digest("hex");
+}

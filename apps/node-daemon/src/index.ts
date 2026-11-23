@@ -1,0 +1,2141 @@
+import { activeTaskRuns } from "./task-runtime-control.js";
+import { createConnection, createServer, type Socket } from "node:net";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFile, chmod, mkdir, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { parseClientRequest, type ClientRequest, type ServerMessage, type SessionInfo } from "./protocol.js";
+import { dataDir, socketPath } from "./paths.js";
+import { initializeNodeDatabase } from "./database.js";
+import { readMcpConfigurationText, saveMcpConfigurationText } from "./mcp-config.js";
+import { admitGatewayExecution, attachGatewayExecutionMandate, finishGatewayExecution, getGatewayExecution, listGatewayExecutions, recoverInterruptedGatewayExecutions, type GatewayExecution } from "./gateway-execution-ops.js";
+import { assertActionAuthorizationExecutable, authorizeAction, beginExecutionMandate, closeExecutionMandate, createSecurityApprovalRequest, digestActionArguments, finishSecurityApprovalRequest, listCapabilitySecurityRecords, recoverInterruptedMandates, registerMandateRevocationHandler, revokeCapabilityGrant, updateActionAuthorization } from "./authorization-ops.js";
+import { createWorldIdentityLink, deleteWorldRetentionPolicy, getWorldEntity, listRuntimeEvents, listWorkspaceWorldSummaries, listWorldObservations, listWorldRetentionPolicies, pruneExpiredWorldObservations, recordWorldObservation, revokeWorldIdentityLink, upsertWorldRetentionPolicy, worldEntityIdFor } from "./world-model-ops.js";
+import { startWorldSensors } from "./world-sensors.js";
+import { clearRememberedToolApprovals } from "./authorization-ops.js";
+import { tryAutomaticToolApproval } from "./approval-policy.js";
+import { recordConversationTraceEvent } from "./conversation-trace-ops.js";
+import { createRuntimeCommand, executeIdempotentRuntimeCommand, recoverPendingRuntimeCommands, startRuntimeEventDispatcher, subscribeRuntimeEvent } from "./runtime-events.js";
+import { deleteRuntimeTriggerRule, evaluateRuntimeTriggerEvent, listRuntimeTriggerRules, startRuntimeTriggerEvaluator, upsertRuntimeTriggerRule } from "./trigger-ops.js";
+import { executeRuntimeTriggerAction } from "./runtime-trigger-actions.js";
+import { appendAgentMessage, appendCompaction, deleteAgentHistory, getConversation, getSessionEvents, inspectLastUserTurnForRetry, readAgentHistory, rollbackToLastUserMessage } from "./journal.js";
+import { compactPiHistory, listPiCommands, respondToPiUi, runPiTurn } from "./agent/pi.js";
+import { autoCompactIfNeeded } from "./agent/auto-compact.js";
+import { loadAetherPiModelConfig, parseModelReference } from "./agent/model-config.js";
+import { configureVisionFallback, deleteModelProvider, getAppSettings, getProviderModelConfig, getUserProfile, getVisionFallback, saveModelProvider, saveUserProfile, setConversationModel, setConversationThinkingLevel, updateAppSettings } from "./conversation-config.js";
+import { applyDiffHunks as applyWorkspaceDiffHunks, defaultWorkspacePath, getGitStatus, getRepositoryMap, getSymbolReferences, getWorkspaceSummary, gitOperation, indexWorkspaceCode, readWorkspaceFile, searchCodeSymbols, searchWorkspaceCode } from "./workspace.js";
+import { advanceTaskSchedule, cancelTaskRun, claimTaskResume, claimTaskRun, createStepRun, createTask as createStoredTask, deleteTask as deleteStoredTask, finishStepRun, finishTaskRun, getTask as getStoredTask, getTaskRunResourceBudget, getTaskStepCheckpointLineage, listDueTasks, listStepRuns, listTaskRunTraceEvents, listTasks as listStoredTasks, readRunLog, recordTaskRunCpuMillis, recordTaskRunMemorySample, recordTaskRunTraceEvent, recordTaskRunUsage, recoverInterruptedTaskRuns, resolveTaskStepReview, setTaskPaused as setStoredTaskPaused } from "./task-ops.js";
+import { DEFAULT_PI_RUN_BUDGET } from "./agent/run-governance.js";
+import { restoreMemoryRevision, memoryGovernanceRecords, configureMemoryAccess, memoryRevisionHistory, deleteMemoryEntry, getMemoryHub, listArchivedMemory, maintainMemory, recordConversationMemory, restoreArchivedMemory, saveMemoryHandbook, triggerMemoryConsolidation, writeMemoryEntry } from "./memory-ops.js";
+import { getConversationCapabilities, installConversationPackage, installSkill, removeConversationPackage, removeSkill } from "./capability-ops.js";
+import { getTodayBriefing } from "./proactive-ops.js";
+import { getTechFeed } from "./tech-feed-ops.js";
+import { checkJevCommand, checkJevFilePath, evaluateJevTask, processJevOutput } from "./jev-ops.js";
+import { getJevDreamerStatus, triggerJevDreaming } from "./jev-dreamer.js";
+import { clearJevRuntimeBlocks, getJevRuntimeTelemetry, recordJevAuditEvent } from "./jev-runtime.js";
+import { finishGatewayAction, getSafetyStatus, initializePersistedGlobalKillSwitch, initializePersistedTokenBudget, reserveGatewayAction, setPersistedGlobalKillSwitch } from "./safety-ops.js";
+import { executeReadOnlyGatewayAction } from "./gateway-read-ops.js";
+import { evaluateDecision } from "./decision-ops.js";
+import { acceptHarnessSkill, evolveHarness, runHarnessBenchmark } from "./harness-ops.js";
+import { listOfficialHarnessTasks, runOfficialHarnessBenchmark } from "./official-harness-ops.js";
+import { predictNextMessage } from "./composer-predictions.js";
+import { cloudClearAuth, cloudClearPassphrase, cloudRegisterProject, cloudSetAuth, cloudSetPassphrase, cloudStatus, cloudSyncNow, startCloudSyncLoop } from "./cloud-ops.js";
+import { continueAutoPilot, discardAutoPilot, dispatchTicketTaskRun, getAutoPilotStatus, mergeAutoPilot, prepareTicketTaskRecovery, queueTicketTaskRun, recoverAutoPilotTasks, recoverQueuedAutoPilotTasks, startAutoPilot, stopAutoPilotTask } from "./autopilot-ops.js";
+import { installProviderStreamTrace } from "./provider-stream-trace.js";
+import { getConfiguredWorkerProfiles, saveWorkerProfileIdentities } from "./worker-profile-config.js";
+import { createVideo, generateImage, getMediaCapabilities, getVideo } from "./media-ops.js";
+import { batchProbeProviderModels, fetchProviderRemoteModels, getProviderAuthStatus, pingModelProvider, probeModelCapabilities, providerLogin, providerLogout } from "./provider-ops.js";
+import { acknowledgeSuperagentNotification, closeSuperagentTicket, enqueueSuperagentFollowUp, ensureTicketMonitor, listSuperagentEvaluations, listSuperagentNotifications, listSuperagentTickets, manageSuperagentInput, recoverInterruptedSuperagentTickets, recoverQueuedSuperagentTickets, reviewSuperagentEvaluation, stopSuperagentTicket, submitSuperagentTicket } from "./work-ops.js";
+import { createFilesystemCapabilityTools, type JevApprovalRequest } from "./agent/capability-gateway.js";
+import { routeSwarmCommand, settleCoordinatorTurn, swarmAcknowledge, swarmActivity, swarmAdopt, swarmAdoptions, swarmAdd, swarmDiscard, swarmKill, swarmPark, swarmPost, swarmRead, swarmRelease, swarmSnapshot, swarmStatus, swarmWait, swarmWorktrees, withSwarmTools } from "./swarm-ops.js";
+import { beginLanPairing, getLanStatus, publishLanEvent, revokeLanDevices, setLanEnabled, startLanServer, stopLanServer } from "./lan.js";
+import type { PiSessionControl } from "./agent/pi.js";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { claimActionCardExecution, deletePersonalGoal, deletePersonalMemory, dismissActionCard, finishActionCardExecution, getActionCard, listActionCards, listMemoryEntries, listPersonalGoals, listPersonalMemories, listTasks, updatePersonalGoalProgress, upsertPersonalGoal, upsertPersonalMemory } from "./storage.js";
+import type { ImageContent } from "@earendil-works/pi-ai";
+import { forgetApprovalSocket, replayPendingApprovalEvents, type PendingApprovalEvent } from "./approval-event-replay.js";
+import { admitConversationSubmission, claimInterruptedConversationSubmission, getConversationSubmission, recoverInterruptedConversationSubmissions, setConversationSubmissionStatus } from "./submission-ops.js";
+import {
+	createSession as persistNewSession,
+	deleteSession as removeSessionMetadata,
+	listSessions as readSessionSnapshot,
+	renameSession as renameStoredSession,
+	updateSessionWorkspace as updateStoredWorkspace,
+	updateSessionModel as updateStoredModel,
+	updateSessionThinkingLevel as updateStoredThinkingLevel,
+} from "./sessions.js";
+
+const productionSocketPath = join(dataDir, "aether.sock");
+const startedAt = Date.now();
+const MAX_FRAME_CHARS = 64 * 1024 * 1024;
+const server = createServer((socket) => handleConnection(socket));
+const subscriptions = new Map<Socket, Set<string>>();
+type ActiveTurn = { controller: AbortController; control?: PiSessionControl; submissionIds: Set<string>; kind?: "gateway" };
+const activeTurns = new Map<string, ActiveTurn>();
+const pendingJevApprovals = new Map<string, PendingApprovalEvent & { resolve: (approved: boolean, remember?: boolean) => void }>();
+const activeDispatches = new Map<string, AbortController>();
+
+let taskSchedulerBusy = false;
+let taskSchedulerTimer: NodeJS.Timeout | undefined;
+
+type TaskStepDefinition = { id: string; title: string; prompt: string; dependsOn: string[] };
+
+async function requestJevApproval(sessionId: string, request: JevApprovalRequest, signal: AbortSignal): Promise<boolean> {
+	if (signal.aborted) return Promise.resolve(false);
+	const automatic = await tryAutomaticToolApproval(request, sessionId);
+	if (signal.aborted) return false;
+	if (automatic !== undefined) return automatic;
+	const requestId = randomUUID();
+	const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+	createSecurityApprovalRequest({ id: requestId, authorizationId: request.authorizationId, sessionId, toolName: request.toolName, prompt: request.prompt, riskScore: request.riskScore, expiresAt });
+	return new Promise((resolve) => {
+		let settled = false;
+		const finish = (approved: boolean, state: "approved" | "denied" | "expired" = approved ? "approved" : "denied", remember = false) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal.removeEventListener("abort", onAbort);
+			pendingJevApprovals.delete(requestId);
+			try {
+				const persisted = finishSecurityApprovalRequest(requestId, state, approved && remember && request.allowRemember !== false);
+				resolve(approved && persisted);
+			} catch (error) {
+				console.error(`[security] approval decision persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+				resolve(false);
+			}
+		};
+		const onAbort = () => finish(false, "expired");
+		const timer = setTimeout(() => finish(false, "expired"), 5 * 60 * 1000);
+		const event = {
+			type: "jev_confirmation_requested", requestId, toolName: request.toolName,
+			prompt: request.prompt, reasons: request.reasons, arguments: request.arguments,
+			allowRemember: request.allowRemember !== false,
+			riskScore: request.riskScore, expiresAt,
+		};
+		pendingJevApprovals.set(requestId, { sessionId, event, deliveredTo: new Set(), resolve: (approved, remember) => finish(approved, approved ? "approved" : "denied", remember) });
+		signal.addEventListener("abort", onAbort, { once: true });
+		emitSessionEvent(sessionId, event);
+	});
+}
+
+function respondToJevApproval(sessionId: string, requestId: string, approved: boolean, remember = false): boolean {
+	const pending = pendingJevApprovals.get(requestId);
+	if (!pending || pending.sessionId !== sessionId) return false;
+	pending.resolve(approved, remember);
+	return true;
+}
+
+function orderTaskSteps(value: unknown): TaskStepDefinition[] {
+	if (value === undefined || value === null) return [];
+	if (!Array.isArray(value)) throw new Error("Task steps must be an array");
+	const steps = value.map((raw, index): TaskStepDefinition => {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`Invalid task step at index ${index}`);
+		const step = raw as Record<string, unknown>;
+		const id = typeof step.id === "string" ? step.id.trim() : "";
+		const prompt = typeof step.prompt === "string" ? step.prompt.trim() : "";
+		if (!id || !prompt) throw new Error(`Task step ${index + 1} requires an id and prompt`);
+		return {
+			id,
+			title: typeof step.title === "string" && step.title.trim() ? step.title.trim() : id,
+			prompt,
+			dependsOn: Array.isArray(step.dependsOn) ? step.dependsOn.filter((item): item is string => typeof item === "string") : [],
+		};
+	});
+	const ids = new Set<string>();
+	for (const step of steps) {
+		if (ids.has(step.id)) throw new Error(`Duplicate task step id: ${step.id}`);
+		ids.add(step.id);
+	}
+	for (const step of steps) for (const dependency of step.dependsOn) {
+		if (!ids.has(dependency)) throw new Error(`Task step ${step.id} depends on unknown step ${dependency}`);
+	}
+	const ordered: TaskStepDefinition[] = [];
+	const completed = new Set<string>();
+	while (ordered.length < steps.length) {
+		const next = steps.find((step) => !completed.has(step.id) && step.dependsOn.every((dependency) => completed.has(dependency)));
+		if (!next) throw new Error("Task steps contain a dependency cycle");
+		ordered.push(next);
+		completed.add(next.id);
+	}
+	return ordered;
+}
+
+function boundedTaskCheckpoint(messages: AgentMessage[], fallbackText: string): AgentMessage[] {
+	if (Buffer.byteLength(JSON.stringify(messages)) <= 2 * 1024 * 1024) return messages;
+	return [{ role: "user", content: `[Earlier step checkpoint abbreviated to fit the 2 MiB recovery limit.]\n${fallbackText.slice(-40_000)}`, timestamp: Date.now() }];
+}
+
+function taskTurnBudget(runId: string): { maxDurationMs: number; maxToolCalls: number; maxTotalTokens: number; maxMemoryMb: number; maxCpuSeconds: number } {
+	const resources = getTaskRunResourceBudget(runId);
+	const remainingMs = resources.maxDurationMs - resources.elapsedMs;
+	const remainingTools = resources.maxToolCalls - resources.totalToolCallsUsed;
+	const remainingTokens = resources.maxTotalTokens - resources.totalTokensUsed;
+	const remainingCpuSeconds = resources.maxCpuSeconds - resources.totalCpuMillisUsed / 1000;
+	if (remainingMs <= 0) throw new Error(`Task run exceeded its ${resources.maxDurationMs}ms duration quota`);
+	if (remainingTools <= 0) throw new Error(`Task run exceeded its ${resources.maxToolCalls}-tool-call quota`);
+	if (remainingTokens <= 0) throw new Error(`Task run exceeded its ${resources.maxTotalTokens}-token quota`);
+	if (remainingCpuSeconds <= 0) throw new Error(`Task run exceeded its ${resources.maxCpuSeconds} CPU-second quota`);
+	return {
+		maxDurationMs: Math.min(DEFAULT_PI_RUN_BUDGET.maxDurationMs, remainingMs),
+		maxToolCalls: Math.min(DEFAULT_PI_RUN_BUDGET.maxToolCalls, remainingTools),
+		maxTotalTokens: Math.min(DEFAULT_PI_RUN_BUDGET.maxTotalTokens, remainingTokens),
+		maxMemoryMb: resources.maxMemoryMb,
+		maxCpuSeconds: remainingCpuSeconds,
+	};
+}
+
+function taskLimitReason(message: string): string | undefined {
+	if (/token budget|token quota/i.test(message)) return "token_budget";
+	if (/tool-call budget|tool-call quota/i.test(message)) return "tool_call_budget";
+	if (/time budget|duration quota/i.test(message)) return "duration_budget";
+	if (/RSS limit|memory budget/i.test(message)) return "memory_budget";
+	if (/CPU-second budget|CPU-time quota/i.test(message)) return "cpu_budget";
+	return undefined;
+}
+
+async function runTaskWorker(task: Record<string, unknown>, runId: string, controller: AbortController, resumeFromRunId?: string): Promise<void> {
+	const cwd = typeof task.cwd === "string" ? task.cwd : process.cwd();
+	const runDir = join(dataDir, "runs");
+	const stdoutPath = join(runDir, `${runId}.stdout.log`);
+	const stderrPath = join(runDir, `${runId}.stderr.log`);
+	await mkdir(runDir, { recursive: true, mode: 0o700 });
+	activeTaskRuns.set(runId, controller);
+	recordTaskTrace(runId, "", { type: "task_run_started" });
+	try {
+		const prompt = typeof task.prompt === "string" ? task.prompt.trim() : "";
+		if ((task.schedule as { action?: string })?.action === "notify") {
+			finishTaskRun(runId, { status: "succeeded", result: prompt, exitCode: 0 });
+			recordTaskTrace(runId, "", { type: "task_run_succeeded" });
+			emitSessionEvent(runId, { type: "desktop_notification", title: String(task.title), message: prompt, taskId: task.id });
+			return;
+		}
+		const steps = orderTaskSteps(task.steps);
+		const checkpoints = resumeFromRunId ? new Map(getTaskStepCheckpointLineage(resumeFromRunId).map((step) => [step.stepId, step])) : new Map();
+		if (steps.length === 0 && !prompt) throw new Error("Task prompt is empty");
+		const tools = await createFilesystemCapabilityTools(cwd);
+		const modelText = typeof task.model === "string" ? task.model : undefined;
+		const model = modelText ? parseModelReference(modelText, (await loadAetherPiModelConfig()).providers) ?? modelText : undefined;
+		const summaries: string[] = [];
+		let lastMemorySampleAt = 0;
+		let peakMemorySample = 0;
+		let lastPersistedMemoryPeak = 0;
+		const persistMemoryPeak = () => {
+			if (peakMemorySample <= lastPersistedMemoryPeak) return;
+			lastPersistedMemoryPeak = peakMemorySample;
+			recordTaskRunMemorySample(runId, peakMemorySample);
+		};
+		const reportMemorySample = (rssBytes: number) => {
+			peakMemorySample = Math.max(peakMemorySample, rssBytes);
+			const now = Date.now();
+			if (now - lastMemorySampleAt < 5_000 && peakMemorySample - lastPersistedMemoryPeak < 16 * 1024 * 1024) return;
+			lastMemorySampleAt = now;
+			persistMemoryPeak();
+		};
+		const createCpuSampleReporter = () => {
+			let lastCpuMillis = 0;
+			return (cpuSeconds: number) => {
+				const currentCpuMillis = Math.max(lastCpuMillis, Math.trunc(cpuSeconds * 1000));
+				const delta = currentCpuMillis - lastCpuMillis;
+				lastCpuMillis = currentCpuMillis;
+				if (delta > 0) recordTaskRunCpuMillis(runId, delta);
+			};
+		};
+		if (steps.length === 0) {
+			const checkpoint = checkpoints.get("__task__");
+			if (checkpoint?.status === "succeeded") summaries.push("Single-prompt task step was verified complete before resume.");
+			else {
+				const stepRunId = createStepRun(runId, "__task__");
+				try {
+					const { maxMemoryMb, maxCpuSeconds, ...turnBudget } = taskTurnBudget(runId);
+					const result = await runPiTurn({ cwd, prompt, tools, codingMode: true, executionSource: "task_runtime", signal: controller.signal, uiSessionId: stepRunId, budget: turnBudget, maxMemoryMb, maxCpuSeconds, onMemorySample: reportMemorySample, onCpuSample: createCpuSampleReporter(), onUsage: (usage) => recordTaskRunUsage(runId, usage), ...(model ? { model } : {}), onEvent: (event) => { recordTaskTrace(runId, stepRunId, event); emitSessionEvent(runId, event); } });
+					persistMemoryPeak();
+					summaries.push(result.text);
+					await appendFile(stdoutPath, `${result.text}\n`, { encoding: "utf8", mode: 0o600 });
+					finishStepRun(stepRunId, "succeeded", undefined, boundedTaskCheckpoint(result.newMessages, result.text));
+				} catch (error) {
+					persistMemoryPeak();
+					finishStepRun(stepRunId, controller.signal.aborted ? "cancelled" : "failed", error instanceof Error ? error.message : String(error));
+					throw error;
+				}
+			}
+		} else {
+			await appendFile(stdoutPath, `--- Task workflow: ${steps.length} steps ---\n`, { encoding: "utf8", mode: 0o600 });
+			let history: AgentMessage[] = [];
+			for (const [index, step] of steps.entries()) {
+				if (controller.signal.aborted) throw controller.signal.reason ?? new Error("Task run cancelled");
+				const checkpoint = checkpoints.get(step.id);
+				if (checkpoint?.status === "succeeded") {
+					history = [...history, ...(checkpoint.resultMessages as AgentMessage[])];
+					summaries.push(`Step '${step.title}' was verified complete before resume.`);
+					await appendFile(stdoutPath, `\n>>> [Step ${index + 1}/${steps.length}: ${step.title} (${step.id})] skipped; restored from verified checkpoint <<<\n`, { encoding: "utf8", mode: 0o600 });
+					continue;
+				}
+				const stepRunId = createStepRun(runId, step.id);
+				await appendFile(stdoutPath, `\n>>> [Step ${index + 1}/${steps.length}: ${step.title} (${step.id})] <<<\nPrompt: ${step.prompt}\n\n`, { encoding: "utf8", mode: 0o600 });
+				try {
+					const { maxMemoryMb, maxCpuSeconds, ...turnBudget } = taskTurnBudget(runId);
+					const result = await runPiTurn({ cwd, prompt: step.prompt, tools, codingMode: true, executionSource: "task_runtime", history, signal: controller.signal, uiSessionId: stepRunId, budget: turnBudget, maxMemoryMb, maxCpuSeconds, onMemorySample: reportMemorySample, onCpuSample: createCpuSampleReporter(), onUsage: (usage) => recordTaskRunUsage(runId, usage), ...(model ? { model } : {}), onEvent: (event) => { recordTaskTrace(runId, stepRunId, event); emitSessionEvent(runId, event); } });
+					persistMemoryPeak();
+					const output = result.text.trim();
+					summaries.push(`Step '${step.title}': ${output}`);
+					await appendFile(stdoutPath, `${output}\n`, { encoding: "utf8", mode: 0o600 });
+					finishStepRun(stepRunId, "succeeded", undefined, boundedTaskCheckpoint(result.newMessages, output));
+					history = [...history, { role: "user", content: step.prompt, timestamp: Date.now() }, ...result.newMessages];
+				} catch (error) {
+					persistMemoryPeak();
+					const reason = error instanceof Error ? error.message : String(error);
+					const cancelled = controller.signal.aborted;
+					finishStepRun(stepRunId, cancelled ? "cancelled" : "failed", reason);
+					await appendFile(stderrPath, `\n[Step ${step.title} ${cancelled ? "Cancelled" : "Failed"}] ${reason}\n`, { encoding: "utf8", mode: 0o600 });
+					throw new Error(`Step '${step.title}' ${cancelled ? "cancelled" : "failed"}: ${reason}`);
+				}
+			}
+		}
+		const summary = summaries.join("\n\n");
+		finishTaskRun(runId, { status: "succeeded", result: summary, exitCode: 0 });
+		recordTaskTrace(runId, "", { type: "task_run_succeeded" });
+		emitSessionEvent(runId, { type: "desktop_notification", title: "任务完成", message: String(task.title), taskId: task.id });
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		await appendFile(stderrPath, `${message}\n`, { encoding: "utf8", mode: 0o600 }).catch(() => undefined);
+		const limitReason = taskLimitReason(message);
+		finishTaskRun(runId, controller.signal.aborted ? { status: "cancelled", error: message, exitCode: -1 } : { status: "failed", error: message, exitCode: 1, ...(limitReason ? { limitReason } : {}) });
+		recordTaskTrace(runId, "", { type: controller.signal.aborted ? "task_run_cancelled" : "task_run_failed" });
+		emitSessionEvent(runId, { type: "desktop_notification", title: controller.signal.aborted ? "任务已取消" : "任务执行失败", message: `${String(task.title)}\n${message.slice(0, 200)}`, taskId: task.id });
+	} finally {
+		activeTaskRuns.delete(runId);
+		try { advanceTaskSchedule(String(task.id ?? "")); }
+		catch (error) { console.error(`[task-scheduler] could not advance ${String(task.id ?? "")}: ${error instanceof Error ? error.message : String(error)}`); }
+	}
+}
+
+async function dispatchDueTasks(): Promise<void> {
+	if (taskSchedulerBusy) return;
+	taskSchedulerBusy = true;
+	try {
+		for (const task of listDueTasks()) {
+			const taskId = String(task.id ?? "");
+			try {
+				const { run, isNew } = claimTaskRun(taskId, "scheduled");
+				if (isNew) void runTaskWorker(task, String(run.id), new AbortController());
+			} catch (error) {
+				console.error(`[task-scheduler] failed to dispatch ${taskId}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+	} catch (error) {
+		console.error(`[task-scheduler] polling failed: ${error instanceof Error ? error.message : String(error)}`);
+	} finally { taskSchedulerBusy = false; }
+}
+
+function emitSessionEvent(sessionId: string, event: unknown): void {
+	try { recordConversationTraceEvent(sessionId, event); }
+	catch (error) { console.warn(`[conversation-trace] failed to persist lifecycle event: ${error instanceof Error ? error.message : String(error)}`); }
+	const message: ServerMessage = { type: "event", sessionId, event };
+	const frame = `${JSON.stringify(message)}\n`;
+	const approvalEvent = event && typeof event === "object" ? event as { type?: unknown; requestId?: unknown } : undefined;
+	const pendingApproval = approvalEvent?.type === "jev_confirmation_requested" && typeof approvalEvent.requestId === "string"
+		? pendingJevApprovals.get(approvalEvent.requestId)
+		: undefined;
+	const globalNotification = approvalEvent?.type === "desktop_notification" || approvalEvent?.type === "jev_confirmation_requested";
+	for (const [socket, sessionIds] of subscriptions) {
+		if ((sessionIds.has(sessionId) || (globalNotification && sessionIds.has("*"))) && !socket.destroyed) {
+			socket.write(frame);
+			pendingApproval?.deliveredTo.add(socket);
+		}
+	}
+	publishLanEvent(sessionId, event);
+}
+
+function recordTaskTrace(runId: string, stepRunId: string, event: unknown): void {
+	try { recordTaskRunTraceEvent(runId, stepRunId, event); }
+	catch (error) { console.warn(`[task-trace] failed to persist lifecycle event: ${error instanceof Error ? error.message : String(error)}`); }
+}
+
+async function readSessions(): Promise<SessionInfo[]> {
+	return (await readSessionSnapshot()).map((session) => ({
+			...session,
+		running: activeTurns.has(session.sessionId) || activeDispatches.has(session.sessionId),
+		dispatching: activeDispatches.has(session.sessionId),
+	}));
+}
+
+async function runConversationDispatch(sessionId: string, message: string, mentions: Array<{ model: string; label: string }>, cwd: string, controller: AbortController): Promise<void> {
+	try {
+		await appendAgentMessage(sessionId, { role: "user", content: message, timestamp: Date.now() });
+		emitSessionEvent(sessionId, { type: "dispatch_member_start", label: "你", sessionId: "user" });
+		const config = await loadAetherPiModelConfig();
+		const results = await Promise.all(mentions.map(async ({ model, label }) => {
+			if (controller.signal.aborted) return;
+			emitSessionEvent(sessionId, { type: "dispatch_member_start", label, model });
+			try {
+				const modelRef = parseModelReference(model, config.providers);
+				if (!modelRef) throw new Error(`Unknown model: ${model}`);
+					const prompt = `You are a delegated agent named ${label}. Answer the user's request independently and concisely. Do not claim you changed files.\n\nUser request:\n${message}`;
+					const execution = await executeReadOnlyGatewayAction({
+						executionId: `dispatch:${sessionId}:${randomUUID()}`,
+						sessionId,
+						cwd,
+						action: `agent-dispatch:${label}`,
+						context: prompt,
+						model: modelRef,
+						signal: controller.signal,
+						constraint: { timeoutMs: 60_000 },
+						estimatedTokens: 2_048,
+						onCheckpointMessage: async (assistantMessage) => { if (assistantMessage.role !== "system") await appendAgentMessage(sessionId, assistantMessage); },
+					});
+				if (controller.signal.aborted) return;
+					if (!execution.success) throw new Error(execution.message);
+					const answer = execution.message.trim() || "（此 agent 未返回文本）";
+				const content = `**${label} · ${model}**\n\n${answer}`;
+				emitSessionEvent(sessionId, { type: "dispatch_member_done", label, model, failed: false, text: content });
+			} catch (error) {
+				if (controller.signal.aborted) return;
+				const reason = error instanceof Error ? error.message : String(error);
+				const content = `**${label} · ${model}**\n\n（${reason}）`;
+				emitSessionEvent(sessionId, { type: "dispatch_member_done", label, model, failed: true, text: content });
+			}
+		}));
+		void results;
+	} catch (error) {
+		if (!controller.signal.aborted) emitSessionEvent(sessionId, { type: "pi_error", message: error instanceof Error ? error.message : String(error) });
+	} finally {
+		activeDispatches.delete(sessionId);
+		emitSessionEvent(sessionId, { type: "dispatch_done", cancelled: controller.signal.aborted });
+	}
+}
+
+async function startLanPrompt(sessionId: string, prompt: string): Promise<Record<string, unknown>> {
+	const session = (await readSessions()).find((item) => item.sessionId === sessionId);
+	if (!session) throw new Error(`unknown session: ${sessionId}`);
+	if (activeTurns.has(sessionId) || activeDispatches.has(sessionId)) throw new Error("session is already processing");
+	const controller = new AbortController();
+	const turn: ActiveTurn = { controller, submissionIds: new Set() };
+	activeTurns.set(sessionId, turn);
+	try {
+		const history = await readAgentHistory(sessionId);
+		const modelConfig = await loadAetherPiModelConfig();
+		const modelChoice = session.model ? parseModelReference(session.model, modelConfig.providers) ?? session.model : undefined;
+		await appendAgentMessage(sessionId, { role: "user", content: prompt, timestamp: Date.now() });
+		void (async () => {
+			try {
+				const tools = await withSwarmTools(sessionId, await createFilesystemCapabilityTools(session.cwd));
+				const result = await runPiTurn({ cwd: session.cwd, prompt, history, tools, codingMode: true, ...(modelChoice ? { model: modelChoice } : {}), ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}), requestToolApproval: (request) => requestJevApproval(sessionId, request, controller.signal), signal: controller.signal, onSessionControl: (control) => { turn.control = control; }, onEvent: (event) => emitSessionEvent(sessionId, event), uiSessionId: sessionId, onUiRequest: (event) => emitSessionEvent(sessionId, event) });
+				for (const message of result.newMessages) await appendAgentMessage(sessionId, message);
+				await recordConversationMemory({ sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: result.text }).catch((error) => console.warn(`[memory] could not save continuity digest for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+				emitSessionEvent(sessionId, { type: "pi_turn_complete", text: result.text });
+				emitSessionEvent(sessionId, { type: "agent_settled", status: "succeeded" });
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				emitSessionEvent(sessionId, { type: "pi_error", message: reason });
+				emitSessionEvent(sessionId, { type: "agent_settled", status: "failed", reason });
+			} finally { activeTurns.delete(sessionId); }
+		})();
+		return { type: "prompt", status: "started", sessionId };
+	} catch (error) {
+		activeTurns.delete(sessionId);
+		throw error;
+	}
+}
+
+function extractUserPromptParts(userMessage: AgentMessage): { prompt: string; images: ImageContent[] } {
+	if (userMessage.role !== "user") return { prompt: "", images: [] };
+	const blocks: Array<{ type?: string; text?: unknown; [key: string]: unknown }> = Array.isArray(userMessage.content)
+		? userMessage.content as unknown as Array<{ type?: string; text?: unknown; [key: string]: unknown }>
+		: [{ type: "text", text: userMessage.content }];
+	const prompt = blocks.filter((block) => block.type === "text" && typeof block.text === "string").map((block) => String(block.text)).join("");
+	const images = blocks.filter((block) => block.type === "image") as unknown as ImageContent[];
+	return { prompt, images };
+}
+
+function getRecoverableSubmissionPrompt(history: AgentMessage[], expectedDigest: string): { prompt: string; images: ImageContent[] } | undefined {
+	const checkpoint = history.at(-1);
+	if (!checkpoint || (checkpoint.role !== "user" && checkpoint.role !== "toolResult")) return undefined;
+	const userMessage = [...history].reverse().find((message) => message.role === "user");
+	if (!userMessage) return undefined;
+	const { prompt, images } = extractUserPromptParts(userMessage);
+	const digest = createHash("sha256").update(JSON.stringify({ prompt, images })).digest("hex");
+	return digest === expectedDigest ? { prompt, images } : undefined;
+}
+
+/** Continue a durable Pi transcript only when its last checkpoint is a user or completed tool result. */
+async function resumeInterruptedConversationSubmission(sessionId: string, submissionId: string, prompt: string, images: ImageContent[], history: AgentMessage[]): Promise<void> {
+	const session = (await readSessions()).find((item) => item.sessionId === sessionId);
+	if (!session) {
+		setConversationSubmissionStatus(sessionId, submissionId, "failed", "The conversation no longer exists.");
+		return;
+	}
+	const controller = new AbortController();
+	const turn: ActiveTurn = { controller, submissionIds: new Set([submissionId]) };
+	activeTurns.set(sessionId, turn);
+	try {
+		const modelConfig = await loadAetherPiModelConfig();
+		const modelChoice = session.model ? parseModelReference(session.model, modelConfig.providers) ?? session.model : undefined;
+		const tools = await withSwarmTools(sessionId, await createFilesystemCapabilityTools(session.cwd));
+		const result = await runPiTurn({
+			cwd: session.cwd,
+			prompt,
+			images,
+			history,
+			tools,
+			continueFromCheckpoint: true,
+			codingMode: true,
+			...(modelChoice ? { model: modelChoice } : {}),
+			...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+			requestToolApproval: (approval) => requestJevApproval(sessionId, approval, controller.signal),
+			signal: controller.signal,
+			onCheckpointMessage: async (message) => { if (message.role !== "system") await appendAgentMessage(sessionId, message); },
+			onSessionControl: (control) => { turn.control = control; },
+			onEvent: (event) => emitSessionEvent(sessionId, event),
+			uiSessionId: sessionId,
+			onUiRequest: (event) => emitSessionEvent(sessionId, event),
+		});
+		await recordConversationMemory({ sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: result.text }).catch((error) => console.warn(`[memory] could not save continuity digest for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+		setConversationSubmissionStatus(sessionId, submissionId, "succeeded");
+		emitSessionEvent(sessionId, { type: "pi_turn_complete", text: result.text, resumed: true });
+		emitSessionEvent(sessionId, { type: "agent_settled", status: "succeeded" });
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		setConversationSubmissionStatus(sessionId, submissionId, controller.signal.aborted ? "cancelled" : "failed", reason);
+		emitSessionEvent(sessionId, { type: "pi_error", message: reason });
+		emitSessionEvent(sessionId, { type: "agent_settled", status: "failed", reason });
+	} finally {
+		activeTurns.delete(sessionId);
+	}
+}
+
+function parseImages(value: unknown): ImageContent[] {
+	if (!Array.isArray(value)) return [];
+	const images: ImageContent[] = [];
+	let totalBytes = 0;
+	for (const item of value) {
+		if (images.length >= 8 || !item || typeof item !== "object") break;
+		const image = item as Record<string, unknown>;
+		if (image.type !== "image" || typeof image.data !== "string" || typeof image.mimeType !== "string") continue;
+		if (!image.mimeType.startsWith("image/") || image.data.length === 0 || image.data.length > 8 * 1024 * 1024) continue;
+		totalBytes += image.data.length;
+		if (totalBytes > 24 * 1024 * 1024) break;
+		images.push({ type: "image", data: image.data, mimeType: image.mimeType });
+	}
+	return images;
+}
+
+function routePrompt(prompt: string, hasWorkspace: boolean): Record<string, unknown> {
+	const text = prompt.trim();
+	const decision = (mode: string, tier: string, confidence: number, requiresWorkspace: boolean, reason: string) => ({ mode, recommended_tier: tier, confidence, requires_workspace: requiresWorkspace, reason });
+	if (!text) return decision("chat", "fast", 0.95, false, "Empty prompt defaults to lightweight chat");
+	if (/(全栈重构|全面重构|架构重构|迁移到|模块重写|性能优化专项|深度分析整个项目)|\b(refactor the entire|rewrite architecture|migrate from .* to|deep architecture review)\b/i.test(text)) {
+		return decision("code", "max", 0.96, true, "Detected heavy architectural refactoring intent");
+	}
+	const chatPatterns = [/^(你好|您好|hi|hello|hey|在吗|在不在)[\s!！?？~.]*$/i, /^(谢谢|多谢|thanks|thank you|ok|好的|收到|了解|明白)[\s!！?？~.]*$/i, /(解释一下|是什么|为什么|怎么理解|区别是什么|对比|聊聊|讲个笑话|写首诗|翻译|介绍一下)/i, /\b(explain|what is|why is|difference between|compare|tell me about|translate)\b/i];
+	const codePatterns = [/(重构|写一个|实现|改bug|修复|编写|报错|代码|函数|组件|接口|单测|构建|编译|依赖|安装|部署|提交|分支)/i, /(跑不起来|跑一下|跑试试|试试看|运行一下|跑下|跑通|启不来|打不开)/i, /(加个|做个|弄个|搞个|补个).*(弹窗|按钮|页面|功能|接口|样式|组件|卡片|列表|表单|路由|输入框)/i, /\.(ts|tsx|js|jsx|py|rs|go|c|cpp|h|java|swift|json|ya?ml|html|css|vue|svelte)\b/i, /```[a-z0-9_-]*\n[\s\S]*?\n```/i];
+	if (chatPatterns.some((pattern) => pattern.test(text)) && !codePatterns.some((pattern) => pattern.test(text))) return decision("chat", "fast", 0.95, false, "Matched conversational inquiry or explanation");
+	const matches = codePatterns.filter((pattern) => pattern.test(text)).length;
+	if (matches) return decision("code", matches >= 2 || text.length > 100 ? "thinking" : "fast", Math.min(0.98, 0.8 + matches * 0.05), true, `Detected technical engineering keywords (score=${matches})`);
+	if (hasWorkspace && text.length > 10) return decision("code", "fast", 0.7, true, "Contextual fallback: user has an active code workspace");
+	return decision("chat", "fast", 0.75, false, "Standard informational query fallback");
+}
+
+function respond(socket: Socket, id: string, data: unknown): void {
+	const message: ServerMessage = { type: "response", id, ok: true, data };
+	socket.write(`${JSON.stringify(message)}\n`);
+}
+
+function fail(socket: Socket, id: string, message: string): void {
+	const response: ServerMessage = { type: "response", id, ok: false, error: message };
+	socket.write(`${JSON.stringify(response)}\n`);
+}
+
+function handleConnection(socket: Socket): void {
+	subscriptions.set(socket, new Set());
+	socket.on("close", () => { subscriptions.delete(socket); forgetApprovalSocket(socket, pendingJevApprovals.values()); });
+	// Electron renderer reloads can close IPC requests while SQLite/app ops are
+	// still finishing. Treat a peer disconnect as a per-connection failure.
+	socket.on("error", () => { subscriptions.delete(socket); forgetApprovalSocket(socket, pendingJevApprovals.values()); });
+	socket.setEncoding("utf8");
+	let pending = "";
+	socket.on("data", (chunk: string) => {
+		pending += chunk;
+		if (pending.length > MAX_FRAME_CHARS) {
+			fail(socket, "", "request frame exceeds 64 MB");
+			socket.destroy();
+			return;
+		}
+		for (;;) {
+			const newline = pending.indexOf("\n");
+			if (newline < 0) break;
+			const line = pending.slice(0, newline).trim();
+			pending = pending.slice(newline + 1);
+			if (line) void handleRequest(socket, line);
+		}
+	});
+}
+
+async function handleRequest(socket: Socket, line: string): Promise<void> {
+	let request: ClientRequest;
+	try {
+		request = parseClientRequest(JSON.parse(line) as unknown);
+	} catch {
+		fail(socket, "", "invalid JSON request");
+		return;
+	}
+	const id = request.id;
+	try {
+		switch (request.type) {
+			case "health": {
+				const sessions = await readSessions();
+				respond(socket, id, {
+					ok: true,
+					pid: process.pid,
+					version: "0.1.0-node-preview",
+					cliMtimeMs: 0,
+					cliPath: "",
+					sessionCount: sessions.length,
+					runningCount: activeTurns.size,
+					uptimeMs: Date.now() - startedAt,
+				});
+				break;
+			}
+			case "list_sessions": {
+				const sessions = await readSessions();
+				respond(socket, id, { sessions });
+				break;
+			}
+			case "create_session": {
+				const session = await persistNewSession(request);
+				respond(socket, id, { sessionId: session.sessionId });
+				break;
+			}
+			case "rename_session": {
+				const session = await renameStoredSession(request.sessionId, request.name);
+				respond(socket, id, { session });
+				break;
+			}
+			case "update_session_workspace": {
+				const session = await updateStoredWorkspace(request.sessionId, request.cwd);
+				respond(socket, id, { session });
+				break;
+			}
+			case "delete_session": {
+					if (activeTurns.has(request.sessionId) || activeDispatches.has(request.sessionId)) throw new Error("cannot delete a session with an active turn");
+				const deleted = await removeSessionMetadata(request.sessionId);
+				if (deleted) await deleteAgentHistory(request.sessionId);
+				respond(socket, id, { deleted, sessionId: request.sessionId });
+				break;
+			}
+			case "subscribe": {
+				subscriptions.get(socket)?.add(request.sessionId);
+				respond(socket, id, { subscribed: true, sessionId: request.sessionId });
+				replayPendingApprovalEvents(request.sessionId, socket, pendingJevApprovals.values());
+				break;
+			}
+			case "unsubscribe": {
+				subscriptions.get(socket)?.delete(request.sessionId);
+				respond(socket, id, { subscribed: false, sessionId: request.sessionId });
+				break;
+			}
+			case "stop_session": {
+				const turn = activeTurns.get(request.sessionId);
+				const dispatch = activeDispatches.get(request.sessionId);
+				if (!turn && !dispatch) throw new Error("session is not running");
+				turn?.controller.abort(new Error("Stopped by user"));
+				dispatch?.abort(new Error("Stopped by user"));
+				respond(socket, id, { stopped: true, sessionId: request.sessionId });
+				break;
+			}
+			case "rpc": {
+				const command = request.command as Record<string, unknown>;
+				if (!command || typeof command !== "object" || Array.isArray(command)) {
+					throw new Error("rpc command must be an object");
+				}
+				if (command.type === "abort") {
+					const turn = activeTurns.get(request.sessionId);
+					const dispatch = activeDispatches.get(request.sessionId);
+					turn?.controller.abort(new Error("Aborted by user"));
+					dispatch?.abort(new Error("Aborted by user"));
+					respond(socket, id, { aborted: Boolean(turn || dispatch), sessionId: request.sessionId });
+					break;
+				}
+				if (activeDispatches.has(request.sessionId)) throw new Error("conversation dispatch is already running");
+				if (activeTurns.get(request.sessionId)?.kind === "gateway") throw new Error("conversation is executing a gateway action");
+				if (command.type === "retry") {
+					const session = (await readSessions()).find((item) => item.sessionId === request.sessionId);
+					if (!session) throw new Error(`unknown session: ${request.sessionId}`);
+					const submissionId = typeof command.submissionId === "string" && command.submissionId.trim()
+						? command.submissionId.trim()
+						: randomUUID();
+					const targetEntryId = typeof command.targetEntryId === "string" && command.targetEntryId.trim()
+						? command.targetEntryId.trim()
+						: undefined;
+					const inspection = await inspectLastUserTurnForRetry(request.sessionId);
+					const payloadDigest = createHash("sha256")
+						.update(JSON.stringify({ type: "retry", userEntryId: inspection.userEntryId, targetEntryId: targetEntryId ?? null }))
+						.digest("hex");
+					const prior = getConversationSubmission(request.sessionId, submissionId);
+					if (prior) {
+						if (prior.payloadDigest !== payloadDigest) throw new Error("Conversation submission id was reused with different content");
+						respond(socket, id, {
+							type: "retry",
+							status: "duplicate",
+							duplicate: true,
+							submissionId,
+							sessionId: request.sessionId,
+							userEntryId: inspection.userEntryId,
+							removedEntryIds: [],
+							...(prior.error ? { error: prior.error } : {}),
+						});
+						break;
+					}
+					if (activeTurns.has(request.sessionId)) throw new Error("session is already processing");
+					if (inspection.hasTrailingCompaction) throw new Error("Cannot retry across a compaction boundary");
+					if (targetEntryId && !inspection.trailingMessageIds.has(targetEntryId)) {
+						throw new Error("Can only retry the latest assistant turn");
+					}
+					const admission = admitConversationSubmission({ sessionId: request.sessionId, submissionId, payloadDigest });
+					if (admission.duplicate) {
+						respond(socket, id, {
+							type: "retry",
+							status: "duplicate",
+							duplicate: true,
+							submissionId,
+							sessionId: request.sessionId,
+							userEntryId: inspection.userEntryId,
+							removedEntryIds: [],
+							...(admission.submission.error ? { error: admission.submission.error } : {}),
+						});
+						break;
+					}
+					const controller = new AbortController();
+					const turn: ActiveTurn = { controller, submissionIds: new Set([submissionId]) };
+					activeTurns.set(request.sessionId, turn);
+					try {
+						const rollback = await rollbackToLastUserMessage(request.sessionId, { targetEntryId, reason: "retry" });
+						const { prompt, images } = extractUserPromptParts(rollback.userMessage);
+						const storedModel = session.model;
+						const modelChoice = typeof command.model === "string" ? command.model
+							: storedModel ? parseModelReference(storedModel, (await loadAetherPiModelConfig()).providers) ?? storedModel
+							: undefined;
+						setConversationSubmissionStatus(request.sessionId, submissionId, "running");
+						emitSessionEvent(request.sessionId, {
+							type: "turn_retrying",
+							sessionId: request.sessionId,
+							userEntryId: rollback.userEntryId,
+							removedEntryIds: rollback.removedEntryIds,
+							submissionId,
+						});
+						respond(socket, id, {
+							type: "retry",
+							status: "started",
+							submissionId,
+							sessionId: request.sessionId,
+							userEntryId: rollback.userEntryId,
+							removedEntryIds: rollback.removedEntryIds,
+						});
+						const routed = prompt.trim() ? await routeSwarmCommand(request.sessionId, prompt) : { kind: "none" as const };
+						if (routed.kind === "status" || routed.kind === "guard") {
+							setConversationSubmissionStatus(request.sessionId, submissionId, "succeeded");
+							emitSessionEvent(request.sessionId, { type: "pi_turn_complete", text: routed.text });
+							emitSessionEvent(request.sessionId, { type: "agent_settled", status: "succeeded" });
+							activeTurns.delete(request.sessionId);
+							break;
+						}
+						const contextPrompt = routed.kind === "requirement" ? routed.brief : prompt;
+						void (async () => {
+							try {
+								const tools = await withSwarmTools(request.sessionId, await createFilesystemCapabilityTools(session.cwd));
+								const result = await runPiTurn({
+									cwd: session.cwd,
+									prompt: contextPrompt,
+									images,
+									history: rollback.history,
+									tools,
+									continueFromCheckpoint: true,
+									codingMode: true,
+									...(modelChoice ? { model: modelChoice } : {}),
+									...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+									requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller.signal),
+									signal: controller.signal,
+									onCheckpointMessage: async (message) => {
+										if (message.role === "system") return;
+										await appendAgentMessage(request.sessionId, message);
+									},
+									onSessionControl: (control) => { turn.control = control; },
+									onEvent: (event) => emitSessionEvent(request.sessionId, event),
+									uiSessionId: request.sessionId,
+									onUiRequest: (event) => emitSessionEvent(request.sessionId, event),
+								});
+								const swarmSummary = await settleCoordinatorTurn(request.sessionId, {
+									onEvent: (event) => emitSessionEvent(request.sessionId, event),
+								}).catch((error) => {
+									console.warn(`[swarm] could not settle coordinator turn for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+									return null;
+								});
+								const finalText = swarmSummary ?? result.text;
+								await recordConversationMemory({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt || "[image attachment]", assistantAnswer: finalText }).catch((error) => console.warn(`[memory] could not save continuity digest for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+								for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, "succeeded");
+								emitSessionEvent(request.sessionId, { type: "pi_turn_complete", text: finalText });
+								emitSessionEvent(request.sessionId, { type: "agent_settled", status: "succeeded" });
+							} catch (error) {
+								const reason = error instanceof Error ? error.message : String(error);
+								for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, controller.signal.aborted ? "cancelled" : "failed", reason);
+								emitSessionEvent(request.sessionId, {
+									type: "pi_error",
+									message: reason,
+								});
+								emitSessionEvent(request.sessionId, { type: "agent_settled", status: "failed", reason });
+							} finally {
+								activeTurns.delete(request.sessionId);
+							}
+						})();
+					} catch (error) {
+						activeTurns.delete(request.sessionId);
+						for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, "failed", error instanceof Error ? error.message : String(error));
+						throw error;
+					}
+					break;
+				}
+				if (!["prompt", "follow_up", "steer"].includes(String(command.type))) {
+					throw new Error(`unsupported Pi command: ${String(command.type)}`);
+				}
+				const prompt = typeof command.message === "string" ? command.message : "";
+				if (!prompt.trim()) throw new Error("prompt command requires a non-empty message");
+				const images = parseImages(command.images);
+				const submissionId = command.type === "prompt"
+					? (typeof command.submissionId === "string" && command.submissionId.trim() ? command.submissionId.trim() : randomUUID())
+					: undefined;
+				const payloadDigest = submissionId
+					? createHash("sha256").update(JSON.stringify({ prompt, images })).digest("hex")
+					: undefined;
+				if (submissionId && payloadDigest) {
+					const prior = getConversationSubmission(request.sessionId, submissionId);
+					if (prior) {
+						if (prior.payloadDigest !== payloadDigest) throw new Error("Conversation submission id was reused with different content");
+						if (prior.status === "interrupted") {
+							if (activeTurns.has(request.sessionId)) {
+								respond(socket, id, { type: "prompt", status: "started", duplicate: true, submissionId, sessionId: request.sessionId });
+								break;
+							}
+							const history = await readAgentHistory(request.sessionId);
+							const safeCheckpoint = getRecoverableSubmissionPrompt(history, payloadDigest);
+							if (!safeCheckpoint) {
+								respond(socket, id, { type: "prompt", status: "interrupted", duplicate: true, submissionId, error: "中断点位于未完成的 assistant/tool 调用。请先检查工作区和授权动作记录，确认结果后再重新发送。", sessionId: request.sessionId });
+								break;
+							}
+							if (claimInterruptedConversationSubmission(request.sessionId, submissionId)) {
+								void resumeInterruptedConversationSubmission(request.sessionId, submissionId, safeCheckpoint.prompt, safeCheckpoint.images, history);
+							}
+							respond(socket, id, { type: "prompt", status: "started", duplicate: true, resumed: true, submissionId, sessionId: request.sessionId });
+							break;
+						}
+						const status = prior.status === "succeeded" ? "already_completed"
+							: prior.status === "failed" || prior.status === "cancelled" ? prior.status : "started";
+						respond(socket, id, { type: "prompt", status, duplicate: true, submissionId, ...(prior.error ? { error: prior.error } : {}), sessionId: request.sessionId });
+						break;
+					}
+				}
+				const currentTurn = activeTurns.get(request.sessionId);
+				if (currentTurn) {
+					const behavior = command.type === "steer" ? "steer"
+						: command.type === "follow_up" || command.whenBusy === "queue" ? "followUp"
+						: command.whenBusy === "steer" ? "steer"
+						: undefined;
+					if (!behavior) throw new Error("session is already processing");
+					if (!currentTurn.control) throw new Error("Pi session is still starting; retry shortly");
+					if (submissionId && payloadDigest) {
+						const admission = admitConversationSubmission({ sessionId: request.sessionId, submissionId, payloadDigest });
+						if (admission.duplicate) {
+							const prior = admission.submission;
+						const status = prior.status === "succeeded" ? "already_completed"
+							: prior.status === "failed" || prior.status === "cancelled" || prior.status === "interrupted" ? prior.status : "started";
+							respond(socket, id, { type: "prompt", status, duplicate: true, submissionId, ...(prior.error ? { error: prior.error } : {}), sessionId: request.sessionId });
+							break;
+						}
+						currentTurn.submissionIds.add(submissionId);
+						setConversationSubmissionStatus(request.sessionId, submissionId, "running");
+					}
+					let disposition: string;
+					try {
+						disposition = behavior === "steer"
+							? await currentTurn.control.steer(prompt, images)
+							: await currentTurn.control.followUp(prompt, images);
+					} catch (error) {
+						if (submissionId && payloadDigest) {
+							currentTurn.submissionIds.delete(submissionId);
+							setConversationSubmissionStatus(request.sessionId, submissionId, "failed", error instanceof Error ? error.message : String(error));
+						}
+						throw error;
+					}
+					respond(socket, id, { type: command.type, status: disposition, sessionId: request.sessionId });
+					break;
+				}
+				if (command.type === "steer") throw new Error("cannot steer a session that is not running");
+				const session = (await readSessions()).find((item) => item.sessionId === request.sessionId);
+				if (!session) throw new Error(`unknown session: ${request.sessionId}`);
+				if (submissionId && payloadDigest) {
+					const admission = admitConversationSubmission({ sessionId: request.sessionId, submissionId, payloadDigest });
+					if (admission.duplicate) {
+						const prior = admission.submission;
+						const status = prior.status === "succeeded" ? "already_completed"
+							: prior.status === "failed" || prior.status === "cancelled" || prior.status === "interrupted" ? prior.status : "started";
+						respond(socket, id, { type: "prompt", status, duplicate: true, submissionId, ...(prior.error ? { error: prior.error } : {}), sessionId: request.sessionId });
+						break;
+					}
+				}
+
+				const controller = new AbortController();
+				const turn: ActiveTurn = { controller, submissionIds: new Set(submissionId ? [submissionId] : []) };
+				activeTurns.set(request.sessionId, turn);
+				try {
+					let history = await readAgentHistory(request.sessionId);
+					const storedModel = session.model;
+					const modelChoice = typeof command.model === "string" ? command.model
+						: storedModel ? parseModelReference(storedModel, (await loadAetherPiModelConfig()).providers) ?? storedModel
+						: undefined;
+					const submittedMessage: AgentMessage = {
+						role: "user",
+						content: [...images, { type: "text", text: prompt }],
+						timestamp: Date.now(),
+					};
+					const submittedEntryId = await appendAgentMessage(request.sessionId, submittedMessage);
+					let initialUserEventPending = true;
+					if (submissionId) setConversationSubmissionStatus(request.sessionId, submissionId, "running");
+					respond(socket, id, { type: "prompt", status: "started", ...(submissionId ? { submissionId } : {}), sessionId: request.sessionId });
+					// /swarm <需求> 交给协调者，由它决定拆几个 agent；/swarm 单条只报状态。
+					const routed = await routeSwarmCommand(request.sessionId, prompt);
+					if (routed.kind === "status" || routed.kind === "guard") {
+						if (submissionId) setConversationSubmissionStatus(request.sessionId, submissionId, "succeeded");
+						emitSessionEvent(request.sessionId, { type: "pi_turn_complete", text: routed.text });
+						emitSessionEvent(request.sessionId, { type: "agent_settled", status: "succeeded" });
+						break;
+					}
+					const turnPrompt = routed.kind === "requirement" ? routed.brief : prompt;
+					void (async () => {
+						try {
+							// A conversation that outgrew the budget is compacted before the turn, so the
+							// request carries a summarized history instead of megabytes of transcript.
+							history = await autoCompactIfNeeded(request.sessionId, session, history, {
+								onEvent: (event) => emitSessionEvent(request.sessionId, event),
+							});
+							const tools = await withSwarmTools(request.sessionId, await createFilesystemCapabilityTools(session.cwd));
+							const result = await runPiTurn({
+								cwd: session.cwd,
+								prompt: turnPrompt,
+								images,
+								history,
+								tools,
+								codingMode: true,
+								...(modelChoice ? { model: modelChoice } : {}),
+								...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+								requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller.signal),
+								signal: controller.signal,
+								onCheckpointMessage: async (message) => {
+									if (message.role === "system") return;
+									await appendAgentMessage(request.sessionId, message);
+								},
+								onSessionControl: (control) => { turn.control = control; },
+								onEvent: (event) => {
+									if (initialUserEventPending && (event.type === "message_start" || event.type === "message_end") && event.message.role === "user") {
+										// Pi creates its own input timestamp after tool setup. Keep the desktop event
+										// tied to the prompt already committed to the journal before that setup.
+										emitSessionEvent(request.sessionId, { ...event, message: { ...submittedMessage, entryId: submittedEntryId } });
+										if (event.type === "message_end") initialUserEventPending = false;
+										return;
+									}
+									emitSessionEvent(request.sessionId, event);
+								},
+								uiSessionId: request.sessionId,
+								onUiRequest: (event) => emitSessionEvent(request.sessionId, event),
+							});
+							// A swarm coordinator runs its turn here rather than through a member wake, so nothing
+							// acknowledged it afterwards: it stayed "working" and every worker report addressed to it
+							// was dropped as "busy". Settling parks it and, when reports already landed, runs the one
+							// consolidation turn whose text becomes the answer the user sees.
+							const swarmSummary = await settleCoordinatorTurn(request.sessionId, {
+								onEvent: (event) => emitSessionEvent(request.sessionId, event),
+							}).catch((error) => {
+								console.warn(`[swarm] could not settle coordinator turn for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+								return null;
+							});
+							const finalText = swarmSummary ?? result.text;
+							await recordConversationMemory({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText }).catch((error) => console.warn(`[memory] could not save continuity digest for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+							for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, "succeeded");
+							emitSessionEvent(request.sessionId, { type: "pi_turn_complete", text: finalText });
+							// The desktop chat lifecycle still consumes the daemon's settled
+							// event. Pi emits `agent_end`, which is not that UI contract; without
+							// this bridge the spinner remains active after the model has replied.
+							emitSessionEvent(request.sessionId, { type: "agent_settled", status: "succeeded" });
+						} catch (error) {
+							const reason = error instanceof Error ? error.message : String(error);
+							for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, controller.signal.aborted ? "cancelled" : "failed", reason);
+							emitSessionEvent(request.sessionId, {
+								type: "pi_error",
+								message: reason,
+							});
+							// Surface API/config/tool failures in the chat and clear the
+							// optimistic streaming state instead of leaving a silent spinner.
+							emitSessionEvent(request.sessionId, { type: "agent_settled", status: "failed", reason });
+						} finally {
+							activeTurns.delete(request.sessionId);
+						}
+					})();
+				} catch (error) {
+					activeTurns.delete(request.sessionId);
+					for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, "failed", error instanceof Error ? error.message : String(error));
+					throw error;
+				}
+				break;
+			}
+			case "app": {
+				const op = request.op as Record<string, unknown> | null;
+				if (!op || typeof op !== "object") throw new Error("app request requires an operation object");
+				const name = typeof op?.name === "string" ? op.name : typeof op?.method === "string" ? op.method : "";
+				switch (name) {
+					case "predict_next_message":
+						respond(socket, id, await predictNextMessage(op));
+						break;
+					case "cloud_set_auth": respond(socket, id, await cloudSetAuth(op)); break;
+					case "cloud_clear_auth": respond(socket, id, await cloudClearAuth()); break;
+					case "cloud_set_passphrase": respond(socket, id, await cloudSetPassphrase(op.passphrase)); break;
+					case "cloud_clear_passphrase": respond(socket, id, await cloudClearPassphrase()); break;
+					case "cloud_register_project": respond(socket, id, await cloudRegisterProject(op.path)); break;
+					case "cloud_sync_now": respond(socket, id, await cloudSyncNow()); break;
+					case "cloud_status": respond(socket, id, await cloudStatus()); break;
+					case "superagent_submit":
+						respond(socket, id, await submitSuperagentTicket(typeof op.conversationId === "string" ? op.conversationId : "", typeof op.text === "string" ? op.text : "", typeof op.cwd === "string" ? op.cwd : "", typeof op.profileId === "string" ? op.profileId : "auto"));
+						break;
+					case "list_superagent_worker_profiles":
+						respond(socket, id, { profiles: await getConfiguredWorkerProfiles() });
+						break;
+					case "save_superagent_worker_profiles":
+						respond(socket, id, { profiles: await saveWorkerProfileIdentities(op.profiles) });
+						break;
+					case "swarm_status": respond(socket, id, await swarmStatus(String(op.sessionId ?? ""))); break;
+					case "swarm_snapshot": respond(socket, id, await swarmSnapshot(String(op.sessionId ?? ""))); break;
+					case "swarm_activity": respond(socket, id, await swarmActivity(String(op.sessionId ?? ""))); break;
+					case "swarm_add": respond(socket, id, await swarmAdd(String(op.sessionId ?? ""), { name: String(op.member ?? ""), brief: String(op.brief ?? ""), ...(typeof op.model === "string" ? { model: op.model } : {}), ...(Array.isArray(op.channels) ? { channels: op.channels.map(String) } : {}) })); break;
+					case "swarm_kill": respond(socket, id, await swarmKill(String(op.sessionId ?? ""), String(op.member ?? ""))); break;
+					case "swarm_worktrees": respond(socket, id, await swarmWorktrees(String(op.sessionId ?? ""))); break;
+					case "swarm_adoptions": respond(socket, id, await swarmAdoptions(typeof op.limit === "number" ? op.limit : undefined)); break;
+					case "swarm_adopt": respond(socket, id, await swarmAdopt(String(op.sessionId ?? ""), String(op.member ?? ""))); break;
+					case "swarm_discard": respond(socket, id, await swarmDiscard(String(op.sessionId ?? ""), String(op.member ?? ""))); break;
+					case "swarm_post": respond(socket, id, await swarmPost(String(op.sessionId ?? ""), String(op.text ?? ""), typeof op.channel === "string" ? op.channel : undefined)); break;
+					case "swarm_read": respond(socket, id, await swarmRead(String(op.sessionId ?? ""), { ...(typeof op.since === "number" ? { since: op.since } : {}), ...(typeof op.channel === "string" ? { channel: op.channel } : {}), ...(typeof op.limit === "number" ? { limit: op.limit } : {}) })); break;
+					case "swarm_wait": respond(socket, id, await swarmWait(String(op.sessionId ?? ""), { ...(typeof op.since === "number" ? { since: op.since } : {}), ...(typeof op.mentionsOnly === "boolean" ? { mentionsOnly: op.mentionsOnly } : {}), ...(typeof op.timeoutMs === "number" ? { timeoutMs: op.timeoutMs } : {}) })); break;
+					case "swarm_ack": respond(socket, id, await swarmAcknowledge(String(op.sessionId ?? ""), typeof op.seq === "number" ? op.seq : undefined)); break;
+					case "swarm_release": respond(socket, id, await swarmRelease(String(op.sessionId ?? ""))); break;
+					case "swarm_park": respond(socket, id, await swarmPark(String(op.sessionId ?? ""))); break;
+					case "ack_superagent_notification":
+						respond(socket, id, acknowledgeSuperagentNotification(typeof op.sequence === "number" ? op.sequence : 0, typeof op.threadId === "string" ? op.threadId : ""));
+						break;
+					case "superagent_manage_input": {
+						const result = manageSuperagentInput(typeof op.ticketId === "string" ? op.ticketId : "", typeof op.inputId === "string" ? op.inputId : "", typeof op.text === "string" ? op.text : "");
+						respond(socket, id, { accepted: result.accepted, duplicate: result.duplicate });
+						break;
+					}
+					case "superagent_follow_up":
+						respond(socket, id, await enqueueSuperagentFollowUp(typeof op.ticketId === "string" ? op.ticketId : "", typeof op.conversationId === "string" ? op.conversationId : "", typeof op.inputId === "string" ? op.inputId : "", typeof op.text === "string" ? op.text : ""));
+						break;
+					case "superagent_close_ticket":
+						respond(socket, id, closeSuperagentTicket(typeof op.ticketId === "string" ? op.ticketId : ""));
+						break;
+					case "stop_superagent_ticket":
+						respond(socket, id, stopSuperagentTicket(typeof op.ticketId === "string" ? op.ticketId : ""));
+						break;
+					case "get_provider_auth_status":
+						respond(socket, id, await getProviderAuthStatus());
+						break;
+					case "provider_login":
+						respond(socket, id, await providerLogin(typeof op.provider === "string" ? op.provider : "", typeof op.authType === "string" ? op.authType : "api_key"));
+						break;
+					case "provider_logout":
+						respond(socket, id, await providerLogout(typeof op.provider === "string" ? op.provider : ""));
+						break;
+					case "ping_model_provider":
+						respond(socket, id, await pingModelProvider(op));
+						break;
+					case "fetch_provider_remote_models":
+						respond(socket, id, await fetchProviderRemoteModels(op));
+						break;
+					case "probe_model_capabilities":
+						respond(socket, id, await probeModelCapabilities(op));
+						break;
+					case "batch_probe_provider_models":
+						respond(socket, id, await batchProbeProviderModels(op));
+						break;
+					case "get_media_capabilities":
+						respond(socket, id, await getMediaCapabilities());
+						break;
+					case "generate_image":
+						respond(socket, id, await generateImage(op));
+						break;
+					case "create_video":
+						respond(socket, id, await createVideo(op));
+						break;
+					case "get_video":
+						respond(socket, id, await getVideo(op));
+						break;
+					case "get_tech_feed":
+						respond(socket, id, await getTechFeed({
+							topic: op.topic === "ai-agent" || op.topic === "ai" || op.topic === "tech" || op.topic === "all" ? op.topic : undefined,
+							forceRefresh: op.forceRefresh === true,
+							limit: typeof op.limit === "number" ? op.limit : undefined,
+						}));
+						break;
+					case "execute_action_card": {
+						const cardId = typeof op.id === "string" ? op.id : "";
+						const card = getActionCard(cardId);
+						if (!card) { respond(socket, id, { success: false, message: "Action card not found", tokensUsed: 0, durationMs: 0 }); break; }
+						const startedAt = new Date().toISOString();
+						if (!claimActionCardExecution(cardId, startedAt)) {
+							respond(socket, id, { success: false, message: "Action card is already running or has been finalized", tokensUsed: 0, durationMs: 0 });
+							break;
+						}
+						const started = Date.now();
+						const payload = card.payload && typeof card.payload === "object" ? card.payload as Record<string, unknown> : {};
+						const cwd = typeof payload.cwd === "string" ? payload.cwd : defaultWorkspacePath();
+						try {
+							if (!isAbsolute(cwd) || !existsSync(cwd)) throw new Error("Action card workspace must be an existing absolute directory");
+							const actionType = typeof card.actionType === "string" ? card.actionType : "action";
+						const prompt = typeof payload.prompt === "string" && payload.prompt.trim()
+							? payload.prompt.trim()
+							: `Carry out this read-only action card: ${String(card.title ?? "")}. Summary: ${String(card.summary ?? "")}. Context: ${JSON.stringify(payload)}. Inspect the workspace and report findings. Do not change files.`;
+							const execution = await executeReadOnlyGatewayAction({
+								executionId: `action-card:${cardId}`,
+								cwd,
+								action: `action-card:${actionType}`,
+								context: `${prompt}\n\nAction type: ${actionType}. This is a read-only task; do not modify the workspace.`,
+								constraint: { timeoutMs: 60_000 },
+								estimatedTokens: 2_000,
+							});
+							if (!execution.success) throw new Error(execution.message);
+							const answer = execution.message;
+							const tokensUsed = execution.tokensUsed;
+							const durationMs = Date.now() - started;
+							finishActionCardExecution(cardId, true, answer, null, tokensUsed, durationMs, new Date().toISOString());
+							respond(socket, id, { success: true, message: answer, tokensUsed, durationMs });
+						} catch (error) {
+							const durationMs = Date.now() - started;
+							const message = error instanceof Error ? error.message : String(error);
+							finishActionCardExecution(cardId, false, null, message, 0, durationMs, new Date().toISOString());
+							respond(socket, id, { success: false, message, tokensUsed: 0, durationMs });
+						}
+						break;
+					}
+					case "execute_through_gateway": {
+						const request = op.request && typeof op.request === "object" ? op.request as Record<string, unknown> : {};
+						const started = Date.now();
+						const readOnly = request.isReadOnly === true && request.permission === "read_only";
+						const write = request.isReadOnly === false && request.permission === "write";
+						if (!readOnly && !write) {
+							respond(socket, id, { success: false, message: "Gateway permission must be read_only or write and match isReadOnly.", result: null, tokensUsed: 0, durationMs: Date.now() - started });
+							break;
+						}
+						const context = typeof request.context === "string" ? request.context.trim() : "";
+						let cwd = typeof request.cwd === "string" && request.cwd.trim() ? resolve(request.cwd) : defaultWorkspacePath();
+						if (!context || Buffer.byteLength(context) > 32_000) throw new Error("Gateway requires non-empty context (at most 32000 bytes)");
+						const action = typeof request.action === "string" && request.action.trim() ? request.action.trim() : "proactive:card";
+						const sessionId = typeof request.sessionId === "string" && request.sessionId.trim() ? request.sessionId.trim() : undefined;
+						if (write) {
+							if (!sessionId) {
+								respond(socket, id, { success: false, message: "Write execution requires a conversation session for interactive approval.", result: null, tokensUsed: 0, durationMs: Date.now() - started });
+								break;
+							}
+							const session = (await readSessions()).find((candidate) => candidate.sessionId === sessionId);
+							if (!session || (typeof request.cwd === "string" && request.cwd.trim() && await realpath(session.cwd) !== await realpath(cwd))) {
+								respond(socket, id, { success: false, message: "Write execution requires a session bound to the requested workspace.", result: null, tokensUsed: 0, durationMs: Date.now() - started });
+								break;
+							}
+							cwd = resolve(session.cwd);
+						}
+						if (!isAbsolute(cwd) || !existsSync(cwd)) throw new Error("Gateway requires an existing workspace");
+						const executionId = typeof request.executionId === "string" ? request.executionId : randomUUID();
+						const payloadDigest = digestActionArguments(JSON.stringify({ sessionId, cwd, action, context, readOnly, constraint: request.constraint ?? null, estimatedTokens: request.estimatedTokens ?? null }));
+						if (readOnly) {
+							const execution = await executeReadOnlyGatewayAction({ executionId, sessionId, cwd, action, context,
+								constraint: request.constraint, estimatedTokens: typeof request.estimatedTokens === "number" ? request.estimatedTokens : undefined });
+							respond(socket, id, execution);
+							break;
+						}
+						const replayExecution = (execution: GatewayExecution) => respond(socket, id, {
+							...(execution.result ?? { success: false, message: execution.status === "interrupted" ? "Execution was interrupted by daemon restart. Review its mandate and action records before submitting a new execution." : "Execution is still running.", result: null, tokensUsed: 0, durationMs: 0 }),
+							executionId, status: execution.status, mandateId: execution.mandateId, duplicate: true,
+						});
+						const existingExecution = getGatewayExecution(executionId, payloadDigest);
+						if (existingExecution) { replayExecution(existingExecution); break; }
+						if (write && (activeTurns.has(sessionId!) || activeDispatches.has(sessionId!))) throw new Error("conversation is already processing a request");
+						const reservation = reserveGatewayAction(readOnly);
+						if (!reservation.ok) {
+							respond(socket, id, { success: false, message: reservation.reason, result: null, tokensUsed: 0, durationMs: Date.now() - started });
+							break;
+						}
+						let admitted: boolean;
+						try { admitted = admitGatewayExecution(executionId, payloadDigest, sessionId); }
+						catch (error) { finishGatewayAction(false); throw error; }
+						if (!admitted) {
+							finishGatewayAction("cancelled");
+							replayExecution(getGatewayExecution(executionId, payloadDigest)!);
+							break;
+						}
+						const constraint = request.constraint && typeof request.constraint === "object" ? request.constraint as Record<string, unknown> : {};
+						const timeoutMs = typeof constraint.timeoutMs === "number" ? Math.max(1_000, Math.min(60_000, constraint.timeoutMs)) : 60_000;
+						const controller = new AbortController();
+						const gatewayTurn: ActiveTurn = { controller, submissionIds: new Set(), kind: "gateway" };
+						if (write) activeTurns.set(sessionId!, gatewayTurn);
+						const timer = setTimeout(() => controller.abort(new Error("Gateway action timed out")), timeoutMs);
+						let used = 0;
+						let mandateId: string | undefined;
+						let authorizationId: string | undefined;
+						let authorizationApproved = false;
+						let mandateOutcome: "completed" | "failed" | "cancelled" = "failed";
+						let unregisterRevocation: (() => void) | undefined;
+						const closeGatewayMandate = () => {
+							if (!mandateId) return true;
+							unregisterRevocation?.();
+							try { closeExecutionMandate(mandateId, mandateOutcome); mandateId = undefined; return true; }
+							catch (error) { console.error(`[security] gateway mandate close failed: ${error instanceof Error ? error.message : String(error)}`); return false; }
+						};
+						try {
+							if (write) {
+								mandateId = await beginExecutionMandate({ sessionId, source: "gateway_write", cwd, objective: `${action}\n\n${context}`, codingMode: true });
+								attachGatewayExecutionMandate(executionId, mandateId);
+								unregisterRevocation = registerMandateRevocationHandler(mandateId, () => controller.abort(new Error("Gateway authorization revoked")));
+								const authorization = authorizeAction({ mandateId, capability: "workspace.write", action: `gateway:${action}`, resource: cwd, argumentsDigest: digestActionArguments(JSON.stringify({ action, context }) ?? "{}") });
+								if (!authorization.allowed) throw new Error(`Capability Gateway denied write execution: ${authorization.reason}`);
+								authorizationId = authorization.authorizationId;
+								const approved = await requestJevApproval(sessionId!, {
+									authorizationId,
+									toolName: "execute_through_gateway",
+									prompt: `Allow “${action}” to modify files or run commands in ${cwd}?`,
+									reasons: ["This is a write-capable autonomous execution. Review the requested context and workspace before approving."],
+									riskScore: 0.6,
+									arguments: { action, cwd, context: context.slice(0, 2_000) },
+								}, controller.signal);
+								if (!approved) throw new Error("Write execution was denied, expired, or could not be approved.");
+								assertActionAuthorizationExecutable(authorizationId);
+								authorizationApproved = true;
+							}
+							const prompt = write
+								? `Authorized personal execution action (${action}). Make only the changes requested by the user, then inspect the affected files or command results and report what was verified.\n\n${context}`
+								: `Read-only personal execution action (${action}):\n\n${context}\n\nInspect relevant workspace context and report findings. Do not modify files or run commands.`;
+							const result = await runPiTurn({
+								cwd,
+								prompt,
+								executionSource: write ? "gateway_write" : "gateway_read",
+								tools: await createFilesystemCapabilityTools(cwd),
+								signal: controller.signal,
+				budget: {
+					maxDurationMs: timeoutMs,
+					maxToolCalls: 15,
+					maxTotalTokens: typeof request.estimatedTokens === "number" && Number.isFinite(request.estimatedTokens)
+						? Math.max(1, Math.min(15_000, Math.trunc(request.estimatedTokens))) : 2_000,
+					maxRepeatedToolCalls: 3,
+				},
+								...(write ? {
+									codingMode: true,
+									parentMandateId: mandateId,
+									uiSessionId: sessionId,
+									requestToolApproval: (approval: JevApprovalRequest) => requestJevApproval(sessionId!, approval, controller.signal),
+									onEvent: (event: Parameters<typeof emitSessionEvent>[1]) => emitSessionEvent(sessionId!, event),
+									onUiRequest: (event: unknown) => emitSessionEvent(sessionId!, event),
+								} : {}),
+							});
+							const message = result.text.slice(0, 64_000);
+							used = result.messages.reduce((total, item) => total + ("usage" in item && typeof item.usage?.totalTokens === "number" ? item.usage.totalTokens : 0), 0);
+							if (authorizationId) updateActionAuthorization(authorizationId, "succeeded", "Approved gateway action completed and verification report returned");
+							mandateOutcome = "completed";
+							if (!closeGatewayMandate()) throw new Error("Gateway action finished, but its mandate could not be closed safely.");
+							const response = { success: true, message, result: message, tokensUsed: used, durationMs: Date.now() - started };
+							finishGatewayExecution(executionId, "succeeded", response);
+							finishGatewayAction(true);
+							respond(socket, id, { ...response, executionId, status: "succeeded" });
+						} catch (error) {
+							if (authorizationId && authorizationApproved) {
+								try { updateActionAuthorization(authorizationId, controller.signal.aborted ? "expired" : "failed", error instanceof Error ? error.message : String(error)); }
+								catch (auditError) { console.error(`[security] gateway authorization finalization failed: ${auditError instanceof Error ? auditError.message : String(auditError)}`); }
+							}
+							if (controller.signal.aborted) mandateOutcome = "cancelled";
+							closeGatewayMandate();
+							finishGatewayAction(controller.signal.aborted || (write && !authorizationApproved) ? "cancelled" : false);
+							const status = controller.signal.aborted ? "cancelled" : "failed";
+							const response = { success: false, message: error instanceof Error ? error.message : String(error), result: null, tokensUsed: 0, durationMs: Date.now() - started };
+							finishGatewayExecution(executionId, status, response);
+							respond(socket, id, { ...response, executionId, status });
+						} finally {
+							clearTimeout(timer);
+							closeGatewayMandate();
+							if (write && activeTurns.get(sessionId!) === gatewayTurn) activeTurns.delete(sessionId!);
+							if (write) emitSessionEvent(sessionId!, { type: "agent_settled", status: mandateOutcome === "completed" ? "succeeded" : "failed" });
+						}
+						break;
+					}
+					case "get_today_briefing":
+						respond(socket, id, await getTodayBriefing());
+						break;
+					case "list_superagent_notifications":
+						respond(socket, id, listSuperagentNotifications(typeof op.after === "number" ? op.after : 0, typeof op.threadId === "string" ? op.threadId : undefined));
+						break;
+					case "list_superagent_tickets":
+						respond(socket, id, listSuperagentTickets(typeof op.state === "string" ? op.state : undefined));
+						break;
+					case "list_superagent_evaluations":
+						respond(socket, id, listSuperagentEvaluations());
+						break;
+					case "superagent_review_evaluation":
+						respond(socket, id, reviewSuperagentEvaluation(typeof op.evalId === "string" ? op.evalId : "", op.dismiss === true));
+						break;
+					case "conversation_dispatch": {
+						const conversationId = typeof op.conversationId === "string" ? op.conversationId : "";
+						const text = typeof op.text === "string" ? op.text.trim() : "";
+						const session = (await readSessions()).find((item) => item.sessionId === conversationId);
+						if (!session) throw new Error("conversation_dispatch requires an existing conversation");
+						if (!text) throw new Error("message cannot be empty");
+						if (activeTurns.has(conversationId) || activeDispatches.has(conversationId)) throw new Error("conversation is already processing a request");
+						const mentions = Array.isArray(op.mentions) ? op.mentions.flatMap((item) => {
+							if (!item || typeof item !== "object") return [];
+							const mention = item as Record<string, unknown>;
+						const model = typeof mention.model === "string" ? mention.model.trim() : "";
+						return model ? [{ model, label: typeof mention.label === "string" && mention.label.trim() ? mention.label.trim() : model }] : [];
+						}) : [];
+						if (!mentions.length) throw new Error("no agents were selected for dispatch");
+						const controller = new AbortController();
+						activeDispatches.set(conversationId, controller);
+						respond(socket, id, { accepted: true });
+						void runConversationDispatch(conversationId, text, mentions, session.cwd, controller);
+						break;
+					}
+					case "get_provider_balance":
+						respond(socket, id, null);
+						break;
+					case "lan_status":
+						respond(socket, id, await getLanStatus());
+						break;
+					case "lan_set_enabled":
+						respond(socket, id, await setLanEnabled(op.enabled === true));
+						break;
+					case "lan_begin_pairing":
+						respond(socket, id, await beginLanPairing());
+						break;
+					case "lan_revoke_devices":
+						respond(socket, id, revokeLanDevices());
+						break;
+					case "classify_user_reaction": {
+						const feedback = typeof op.feedback === "string" ? op.feedback.toLocaleLowerCase() : "";
+						const repetitive = op.isRepetitive === true;
+						const category = ["bug", "报错", "崩溃", "失败", "fix"].some((term) => feedback.includes(term)) ? "bug_or_error"
+							: ["以后", "始终", "默认", "总是", "习惯"].some((term) => feedback.includes(term)) || repetitive ? "preference_change"
+							: "requirement_change";
+						respond(socket, id, { category });
+						break;
+					}
+					case "world_record_observation": {
+						if (!op.observation || typeof op.observation !== "object" || Array.isArray(op.observation)) throw new Error("observation must be an object");
+						const command = createRuntimeCommand({ id, name: "world.record_observation", principalId: "local-user", idempotencyKey: typeof op.idempotencyKey === "string" ? op.idempotencyKey : undefined, payload: op.observation as Parameters<typeof recordWorldObservation>[0] });
+						respond(socket, id, executeIdempotentRuntimeCommand(command, recordWorldObservation));
+						break;
+					}
+					case "world_get_entity":
+						respond(socket, id, getWorldEntity(typeof op.entityId === "string" ? op.entityId : ""));
+						break;
+					case "world_get_workspace_state": {
+						const workspace = typeof op.workspace === "string" && op.workspace.trim() ? resolve(op.workspace) : "";
+						respond(socket, id, workspace ? getWorldEntity(worldEntityIdFor("workspace_path", workspace)) : null);
+						break;
+					}
+					case "world_list_workspace_summaries":
+						respond(socket, id, listWorkspaceWorldSummaries(typeof op.limit === "number" ? op.limit : 50));
+						break;
+					case "world_list_observations":
+						respond(socket, id, listWorldObservations({ ...(typeof op.entityId === "string" ? { entityId: op.entityId } : {}), ...(typeof op.limit === "number" ? { limit: op.limit } : {}) }));
+						break;
+					case "world_retention_list_policies":
+						respond(socket, id, listWorldRetentionPolicies());
+						break;
+					case "world_retention_upsert_policy": {
+						const policy = op.policy && typeof op.policy === "object" ? op.policy as Record<string, unknown> : {};
+						if (typeof policy.entityType !== "string" || typeof policy.authorizationScope !== "string" || typeof policy.retentionMs !== "number") throw new Error("Retention policy requires entityType, authorizationScope, and retentionMs");
+						respond(socket, id, upsertWorldRetentionPolicy({ entityType: policy.entityType, authorizationScope: policy.authorizationScope, retentionMs: policy.retentionMs }));
+						break;
+					}
+					case "world_retention_delete_policy":
+						respond(socket, id, { deleted: deleteWorldRetentionPolicy(String(op.entityType ?? ""), String(op.authorizationScope ?? "")) });
+						break;
+					case "world_link_identity": {
+						const linkId = createWorldIdentityLink({ sourceNamespace: String(op.sourceNamespace ?? ""), sourceKey: String(op.sourceKey ?? ""), entityId: String(op.entityId ?? ""), ...(typeof op.confidence === "number" ? { confidence: op.confidence } : {}), ...(typeof op.evidenceObservationId === "string" ? { evidenceObservationId: op.evidenceObservationId } : {}) });
+						respond(socket, id, { linkId });
+						break;
+					}
+					case "world_revoke_identity_link":
+						respond(socket, id, { revoked: revokeWorldIdentityLink(String(op.linkId ?? ""), typeof op.reason === "string" ? op.reason : undefined) });
+						break;
+					case "list_runtime_events":
+						respond(socket, id, listRuntimeEvents(typeof op.limit === "number" ? op.limit : 100));
+						break;
+					case "runtime_trigger_list_rules":
+						respond(socket, id, listRuntimeTriggerRules());
+						break;
+					case "runtime_trigger_upsert_rule": {
+						if (!op.rule || typeof op.rule !== "object" || Array.isArray(op.rule)) throw new Error("rule must be an object");
+						respond(socket, id, upsertRuntimeTriggerRule(op.rule as Parameters<typeof upsertRuntimeTriggerRule>[0]));
+						break;
+					}
+					case "runtime_trigger_delete_rule":
+						respond(socket, id, { deleted: deleteRuntimeTriggerRule(String(op.ruleId ?? "")) });
+						break;
+					case "security_records":
+						respond(socket, id, listCapabilitySecurityRecords(typeof op.limit === "number" ? op.limit : 100));
+						break;
+					case "list_gateway_executions":
+						respond(socket, id, { executions: listGatewayExecutions(typeof op.limit === "number" ? op.limit : 20) });
+						break;
+					case "revoke_capability_grant": {
+						const grantId = typeof op.grantId === "string" ? op.grantId : "";
+						if (!grantId) throw new Error("grantId is required");
+						respond(socket, id, { revoked: revokeCapabilityGrant(grantId, typeof op.reason === "string" ? op.reason : undefined) });
+						break;
+					}
+					case "jev_route":
+						respond(socket, id, routePrompt(typeof op.prompt === "string" ? op.prompt : "", op.has_workspace !== false));
+						break;
+					case "jev_status":
+						{
+							const settings = await getAppSettings();
+						const configured = settings.jev && typeof settings.jev === "object" ? settings.jev as Record<string, unknown> : {};
+						const policy = { defenseMode: typeof configured.defenseMode === "string" ? configured.defenseMode : "bypass", safetyGate: configured.safetyGate !== false, leakHunter: configured.leakHunter !== false, tokenCompressor: configured.tokenCompressor !== false, loopBreaker: configured.loopBreaker !== false, stopDecider: configured.stopDecider !== false, source: "app_settings.json", reload: "live" };
+						respond(socket, id, { status: "Ready", engine: "Node SafetyGate + Pi tool observer", modelLoaded: false, policy, coverage: { contractVersion: 1, native: false, pi: true, piDurable: true }, ready: true, telemetry: await getJevRuntimeTelemetry() });
+						}
+						break;
+					case "jev_record_event":
+						await recordJevAuditEvent(typeof op.event_type === "string" ? op.event_type : "unknown", typeof op.command === "string" ? op.command : "", typeof op.reason === "string" ? op.reason : "", { backend: typeof op.backend === "string" ? op.backend : "daemon", sessionId: typeof op.sessionId === "string" ? op.sessionId : undefined, toolCallId: typeof op.toolCallId === "string" ? op.toolCallId : undefined, toolName: typeof op.toolName === "string" ? op.toolName : undefined, workingDirectory: typeof op.workingDirectory === "string" ? op.workingDirectory : undefined });
+						respond(socket, id, { recorded: true });
+						break;
+					case "jev_process_output": {
+						const result = await processJevOutput(typeof op.output === "string" ? op.output : "");
+						respond(socket, id, result);
+						break;
+					}
+					case "jev_evaluate_task":
+						respond(socket, id, await evaluateJevTask(typeof op.goal === "string" ? op.goal : "", typeof op.command === "string" ? op.command : "", typeof op.output === "string" ? op.output : "", typeof op.successes === "number" ? Math.max(0, Math.trunc(op.successes)) : 1));
+						break;
+					case "jev_clear_blocks":
+						respond(socket, id, await clearJevRuntimeBlocks());
+						break;
+					case "jev_dreamer_status":
+						respond(socket, id, await getJevDreamerStatus());
+						break;
+					case "jev_respond_confirmation":
+						respond(socket, id, { accepted: respondToJevApproval(typeof op.sessionId === "string" ? op.sessionId : "", typeof op.requestId === "string" ? op.requestId : "", op.approved === true, op.remember === true) });
+						break;
+					case "clear_remembered_tool_approvals":
+						respond(socket, id, { cleared: clearRememberedToolApprovals() });
+						break;
+					case "jev_trigger_dreaming":
+						respond(socket, id, await triggerJevDreaming());
+						break;
+					case "get_safety_status":
+						respond(socket, id, getSafetyStatus());
+						break;
+					case "set_global_kill_switch":
+						if (typeof op.enabled !== "boolean") throw new Error("set_global_kill_switch requires a boolean enabled value");
+						respond(socket, id, setPersistedGlobalKillSwitch(op.enabled));
+						break;
+					case "jev_check_command":
+						respond(socket, id, await checkJevCommand(typeof op.command === "string" ? op.command : "", typeof op.cwd === "string" ? op.cwd : undefined));
+						break;
+					case "jev_check_file_path":
+						respond(socket, id, await checkJevFilePath(typeof op.path === "string" ? op.path : ""));
+						break;
+					case "evaluate_decision": {
+						const input = op.metrics && typeof op.metrics === "object" ? op.metrics as Record<string, unknown> : {};
+						const result = evaluateDecision(input);
+						respond(socket, id, { ...result, discreteAction: result.action });
+						break;
+					}
+					case "rollback_preference": {
+						const prefId = typeof op.id === "string" ? op.id : "";
+						const revisionId = typeof op.revisionId === "string" ? op.revisionId : "";
+						if (!prefId || !revisionId) throw new Error("Preference rollback requires a memory id and revision id");
+						const entry=memoryGovernanceRecords(defaultWorkspacePath()).find((item)=>String(item.id)===prefId&&String(item.type)==="personal"&&String(item.key)==="preference");
+						if(!entry) throw new Error("Preference memory not found");
+						const result=restoreMemoryRevision(prefId,revisionId,defaultWorkspacePath(),String(op.version??entry.version),{type:"rollback",scope:"global",evidence:[`preference_rollback:${revisionId}`]});
+						respond(socket, id, { success: true, rolledBackId: prefId, ...result });
+						break;
+					}
+					case "spawn_subagent": {
+						const goal = typeof op.goal === "string" ? op.goal.trim() : "";
+						const role = typeof op.role === "string" && op.role.trim() ? op.role.trim() : "Codebase Explorer";
+						const cwd = resolve(typeof op.cwd === "string" && op.cwd.trim() ? op.cwd : defaultWorkspacePath());
+						if (!goal || Buffer.byteLength(goal) > 32_000) throw new Error("goal must be non-empty and at most 32000 bytes");
+						const timeout = typeof op.timeout_secs === "number" && Number.isFinite(op.timeout_secs) ? Math.max(0, Math.min(3600, Math.trunc(op.timeout_secs))) : 0;
+						const tools = await createFilesystemCapabilityTools(cwd);
+						const prompt = `You are an ephemeral read-only subagent. Role: ${role}. Explore the workspace to answer the goal. Do not modify files or claim changes. Return a concise, evidence-based summary with relevant file paths.\n\nGoal:\n${goal}`;
+						const result = await runPiTurn({ cwd, prompt, tools, ...(timeout > 0 ? { signal: AbortSignal.timeout(timeout * 1000) } : {}) });
+						respond(socket, id, { success: true, role, goal, summary: result.text.trim() });
+						break;
+					}
+					case "write_memory":
+					case "write_memory_entry": {
+						const result = writeMemoryEntry({ cwd: typeof op.cwd === "string" ? op.cwd : ".", type: typeof op.type === "string" ? op.type : typeof op.memoryType === "string" ? op.memoryType : "context", key: typeof op.key === "string" ? op.key : "", value: typeof op.value === "string" ? op.value : "", body: typeof op.body === "string" ? op.body : undefined, scope: typeof op.scope === "string" ? op.scope : "project" });
+						respond(socket, id, result);
+						break;
+					}
+					case "delete_memory":
+					case "delete_memory_entry": {
+						const result = deleteMemoryEntry({ cwd: typeof op.cwd === "string" ? op.cwd : ".", type: typeof op.type === "string" ? op.type : typeof op.memoryType === "string" ? op.memoryType : "context", key: typeof op.key === "string" ? op.key : "", scope: typeof op.scope === "string" ? op.scope : "project" });
+						respond(socket, id, result);
+						break;
+					}
+					case "list_archived_memory":
+						respond(socket, id, listArchivedMemory(typeof op.cwd === "string" ? op.cwd : ".", typeof op.scope === "string" ? op.scope : undefined));
+						break;
+					case "restore_archived_memory": {
+						const entry = op.entry && typeof op.entry === "object" ? op.entry as Parameters<typeof restoreArchivedMemory>[0]["entry"] : {};
+						respond(socket, id, restoreArchivedMemory({ cwd: typeof op.cwd === "string" ? op.cwd : ".", scope: typeof op.scope === "string" ? op.scope : undefined, entry }));
+						break;
+					}
+					case "restore_memory_revision": {
+						const cwd=String(op.cwd ?? defaultWorkspacePath());
+						respond(socket,id,restoreMemoryRevision(String(op.memoryId ?? ""),String(op.revisionId ?? ""),cwd,String(op.version ?? ""),{type:"rollback",scope:"project",scopeId:cwd,evidence:[`user_restore_revision:${String(op.revisionId??"")}`]}));
+						break;
+					}
+					case "memory_governance":
+						respond(socket,id,memoryGovernanceRecords(String(op.cwd ?? defaultWorkspacePath())));
+						break;
+					case "set_memory_access":
+						respond(socket,id,configureMemoryAccess(String(op.memoryId ?? ""),String(op.ownerAgent ?? ""),String(op.visibility ?? ""),Array.isArray(op.agents) ? op.agents.map(String) : []));
+						break;
+					case "memory_revision_history":
+						respond(socket,id,memoryRevisionHistory(String(op.memoryId ?? ""),String(op.cwd ?? defaultWorkspacePath())));
+						break;
+					case "maintain_memory":
+						respond(socket, id, maintainMemory(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath()));
+						break;
+					case "save_memory_handbook":
+						respond(socket, id, await saveMemoryHandbook(typeof op.content === "string" ? op.content : ""));
+						break;
+					case "trigger_memory_consolidation":
+						respond(socket, id, await triggerMemoryConsolidation());
+						break;
+					case "get_memory_hub":
+						respond(socket, id, await getMemoryHub(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath()));
+						break;
+					case "list_tasks": {
+						const { tasks, runs } = listStoredTasks();
+						respond(socket, id, { tasks: tasks.map((task) => ({ task, runs: runs.filter((run) => run.taskId === task.id) })) });
+						break;
+					}
+					case "prune_stopped_instances": {
+						const sessions = await readSessions();
+						let deleted = 0;
+						for (const session of sessions) {
+							if (session.running || activeTurns.has(session.sessionId)) continue;
+							if (await removeSessionMetadata(session.sessionId)) { await deleteAgentHistory(session.sessionId); deleted += 1; }
+						}
+						respond(socket, id, { deleted, total: deleted });
+						break;
+					}
+					case "create_task": {
+						const input = op.input && typeof op.input === "object" ? op.input as Parameters<typeof createStoredTask>[0] : {};
+						respond(socket, id, createStoredTask(input));
+						break;
+					}
+					case "set_task_paused":
+						respond(socket, id, setStoredTaskPaused(typeof op.taskId === "string" ? op.taskId : "", op.paused === true));
+						break;
+					case "delete_task":
+						respond(socket, id, { deleted: deleteStoredTask(typeof op.taskId === "string" ? op.taskId : "") });
+						break;
+					case "run_task": {
+						const taskId = typeof op.taskId === "string" ? op.taskId : "";
+						const task = getStoredTask(taskId);
+						if (!task) throw new Error(`Task not found: ${taskId}`);
+						if ((task.schedule as { kind?: string })?.kind === "ticket") {
+							const run = queueTicketTaskRun(task);
+							const dispatch = dispatchTicketTaskRun(run);
+							ensureTicketMonitor(dispatch.ticketId, dispatch.assignmentId);
+							respond(socket, id, run);
+							break;
+						}
+						const { run, isNew } = claimTaskRun(taskId, "manual");
+						if (isNew) void runTaskWorker(task, String(run.id), new AbortController());
+						respond(socket, id, run);
+						break;
+					}
+					case "resume_task_run": {
+						const runId = typeof op.runId === "string" ? op.runId : "";
+						const continuation = claimTaskResume(runId, prepareTicketTaskRecovery);
+						if (continuation.run.trigger === "superagent") {
+							const dispatch = dispatchTicketTaskRun(continuation.run);
+							ensureTicketMonitor(dispatch.ticketId, dispatch.assignmentId);
+						} else if (continuation.isNew) void runTaskWorker(continuation.task, String(continuation.run.id), new AbortController(), runId);
+						respond(socket, id, continuation.run);
+						break;
+					}
+					case "cancel_run": {
+						const runId = typeof op.runId === "string" ? op.runId : "";
+						activeTaskRuns.get(runId)?.abort(new Error("Task run cancelled by user"));
+						const run = cancelTaskRun(runId);
+						if (run?.status === "cancelled" && run.trigger === "superagent") stopAutoPilotTask(String(run.taskId).slice("ticket-".length), runId);
+						respond(socket, id, run);
+						break;
+					}
+					case "step_runs":
+						respond(socket, id, listStepRuns(typeof op.runId === "string" ? op.runId : ""));
+						break;
+					case "task_run_events":
+						respond(socket, id, listTaskRunTraceEvents(typeof op.runId === "string" ? op.runId : ""));
+						break;
+					case "resolve_task_step_review": {
+						const resolution = op.resolution === "completed" || op.resolution === "retry" ? op.resolution : "";
+						respond(socket, id, resolveTaskStepReview(typeof op.stepRunId === "string" ? op.stepRunId : "", resolution as "completed" | "retry", typeof op.note === "string" ? op.note : ""));
+						break;
+					}
+					case "read_run_log":
+						respond(socket, id, { text: await readRunLog(typeof op.runId === "string" ? op.runId : "", typeof op.stream === "string" ? op.stream : "stdout"), truncated: false });
+						break;
+					case "upsert_personal_memory": {
+						const memory = op.memory && typeof op.memory === "object" ? op.memory as Record<string, unknown> : {};
+						respond(socket, id, upsertPersonalMemory(memory));
+						break;
+					}
+					case "delete_personal_memory":
+						respond(socket, id, { success: deletePersonalMemory(typeof op.id === "string" ? op.id : "") });
+						break;
+					case "upsert_personal_goal": {
+						const goal = op.goal && typeof op.goal === "object" ? op.goal as Record<string, unknown> : {};
+						respond(socket, id, upsertPersonalGoal(goal));
+						break;
+					}
+					case "update_personal_goal_progress":
+						respond(socket, id, { success: updatePersonalGoalProgress(typeof op.id === "string" ? op.id : "", typeof op.progress === "number" ? op.progress : 0, typeof op.status === "string" ? op.status : undefined) });
+						break;
+					case "delete_personal_goal":
+						respond(socket, id, { success: deletePersonalGoal(typeof op.id === "string" ? op.id : "") });
+						break;
+					case "dismiss_action_card":
+						respond(socket, id, { success: dismissActionCard(typeof op.id === "string" ? op.id : "") });
+						break;
+					case "get_session_events":
+						respond(socket, id, await getSessionEvents(typeof op.instanceId === "string" ? op.instanceId : "", typeof op.limit === "number" ? op.limit : 20));
+						break;
+					case "compact_conversation": {
+						const sessionId = typeof op.instanceId === "string" ? op.instanceId : "";
+						if (!sessionId) throw new Error("compact_conversation requires instanceId");
+						if (activeTurns.has(sessionId)) throw new Error("Cannot compact a conversation while it is running");
+						const session = (await readSessions()).find((item) => item.sessionId === sessionId);
+						if (!session) throw new Error(`unknown session: ${sessionId}`);
+						const config = await loadAetherPiModelConfig();
+						const model = session.model ? parseModelReference(session.model, config.providers) : undefined;
+						const result = await compactPiHistory({
+							cwd: session.cwd,
+							history: await readAgentHistory(sessionId),
+							...(model ? { model } : {}),
+							...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+							...(typeof op.customInstructions === "string" && op.customInstructions.trim() ? { customInstructions: op.customInstructions.trim() } : {}),
+						});
+						if (result.status === "compacted") {
+							await appendCompaction(sessionId, result.summary, result.droppedUserTurns);
+							emitSessionEvent(sessionId, { type: "compaction_finished", summaryChars: result.summaryChars, droppedUserTurns: result.droppedUserTurns });
+						}
+						respond(socket, id, result);
+						break;
+					}
+					case "respond_conversation_ui": {
+						const sessionId = typeof op.instanceId === "string" ? op.instanceId : "";
+						const response = op.response && typeof op.response === "object" ? op.response as Record<string, unknown> : {};
+						respond(socket, id, respondToPiUi(sessionId, response));
+						break;
+					}
+					case "get_conversation_capabilities":
+					case "reload_conversation_capabilities":
+						respond(socket, id, await getConversationCapabilities(typeof op.instanceId === "string" ? op.instanceId : undefined));
+						break;
+					case "get_mcp_config":
+						respond(socket, id, await readMcpConfigurationText());
+						break;
+					case "save_mcp_config":
+						if (typeof op.content !== "string") throw new Error("MCP configuration content is required");
+						await saveMcpConfigurationText(op.content);
+						respond(socket, id, await getConversationCapabilities(typeof op.instanceId === "string" ? op.instanceId : undefined));
+						break;
+					case "install_conversation_package":
+						respond(socket, id, await installConversationPackage(typeof op.source === "string" ? op.source : ""));
+						break;
+					case "remove_conversation_package":
+						respond(socket, id, await removeConversationPackage(typeof op.source === "string" ? op.source : ""));
+						break;
+					case "install_skill": {
+						const skill = op.skill && typeof op.skill === "object" ? op.skill as Record<string, unknown> : op;
+						respond(socket, id, await installSkill({ id: typeof skill.id === "string" ? skill.id : "", name: typeof skill.name === "string" ? skill.name : undefined, description: typeof skill.description === "string" ? skill.description : undefined, content: typeof skill.content === "string" ? skill.content : undefined }));
+						break;
+					}
+					case "remove_skill":
+						respond(socket, id, await removeSkill(typeof op.id === "string" ? op.id : ""));
+						break;
+					case "get_model_providers": {
+						respond(socket, id, await getProviderModelConfig());
+						break;
+					}
+					case "save_model_provider": {
+						const config = op.config && typeof op.config === "object" ? op.config as Record<string, unknown> : {};
+						respond(socket, id, await saveModelProvider(typeof op.providerId === "string" ? op.providerId : "", config));
+						break;
+					}
+					case "delete_model_provider":
+						respond(socket, id, await deleteModelProvider(typeof op.providerId === "string" ? op.providerId : ""));
+						break;
+					case "set_conversation_model": {
+						const sessionId = typeof op.instanceId === "string" ? op.instanceId : "";
+						const provider = typeof op.provider === "string" ? op.provider : "";
+						const modelId = typeof op.modelId === "string" ? op.modelId : "";
+						const active = activeTurns.get(sessionId)?.control;
+						// Persist the journal and session snapshot before switching the live Pi worker.
+						// If the worker rejects the change, restore the session snapshot so a later
+						// turn cannot silently use a model different from the one shown in history.
+						const previousSession = (await readSessions()).find((session) => session.sessionId === sessionId);
+						if (!previousSession) throw new Error(`unknown session: ${sessionId}`);
+						const previousConversation = await getConversation(sessionId);
+						const previousModel = previousConversation.state && typeof previousConversation.state === "object"
+							? (previousConversation.state as Record<string, unknown>).model as { provider?: unknown; id?: unknown } | null
+							: null;
+						const previousJournalModel = previousModel && typeof previousModel.provider === "string" && typeof previousModel.id === "string"
+							? `${previousModel.provider}/${previousModel.id}` : previousSession.model;
+						const result = await setConversationModel(sessionId, provider, modelId);
+						await updateStoredModel(sessionId, `${provider}/${modelId}`);
+						try {
+							if (active) await active.setModel(provider, modelId);
+						} catch (error) {
+							if (previousJournalModel) await updateStoredModel(sessionId, previousJournalModel).catch(() => undefined);
+							throw error;
+						}
+						respond(socket, id, result);
+						break;
+					}
+					case "set_conversation_thinking_level": {
+						const sessionId = typeof op.instanceId === "string" ? op.instanceId : "";
+						const level = typeof op.level === "string" ? op.level : "medium";
+						const active = activeTurns.get(sessionId)?.control;
+						const result = await setConversationThinkingLevel(sessionId, level, active ? (nextLevel) => active.setThinkingLevel(nextLevel) : undefined);
+						await updateStoredThinkingLevel(sessionId, level);
+						respond(socket, id, result);
+						break;
+					}
+					case "default_workspace":
+						respond(socket, id, defaultWorkspacePath());
+						break;
+					case "list_intelligence_runs": {
+						const cwd = resolve(typeof op.cwd === "string" && op.cwd.trim() ? op.cwd : defaultWorkspacePath());
+						const runs: string[] = [];
+						for (const [prefix, directory] of [["checkpoint", join(cwd, ".pi", "checkpoints")], ["task", join(cwd, ".pi", "tasks")], ["plan", join(cwd, ".aether", "plans")]] as const) {
+							try {
+								for (const entry of await readdir(directory, { withFileTypes: true })) {
+									if (!entry.isFile()) continue;
+								const extension = prefix === "plan" ? /\.(json|md)$/i : /\.json$/i;
+								if (extension.test(entry.name)) runs.push(`${prefix}:${entry.name.replace(extension, "")}`);
+								}
+							} catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+						}
+						respond(socket, id, runs.sort());
+						break;
+					}
+					case "harness_experiments": {
+						const directory = join(dataDir, "harness-lab", "experiments");
+						let experiments: Record<string, unknown>[] = [];
+						try {
+							const names = await readdir(directory);
+							experiments = await Promise.all(names.filter((name) => name.endsWith(".json")).map(async (name) => JSON.parse(await readFile(join(directory, name), "utf8")) as Record<string, unknown>));
+						} catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+						const scope = typeof op.scope === "string" ? op.scope : undefined;
+						if (scope) experiments = experiments.filter((experiment) => experiment.scope === scope);
+						experiments.sort((a, b) => String(b.created_at ?? b.createdAt ?? "").localeCompare(String(a.created_at ?? a.createdAt ?? "")));
+						respond(socket, id, { experiments });
+						break;
+					}
+					case "harness_experiment": {
+						const experimentId = typeof op.experimentId === "string" ? op.experimentId : "";
+						if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(experimentId)) throw new Error("experiment id must be a UUID");
+						const experiment = JSON.parse(await readFile(join(dataDir, "harness-lab", "experiments", `${experimentId}.json`), "utf8")) as Record<string, unknown>;
+						if (experiment.id !== experimentId) throw new Error("experiment identity does not match its file name");
+						respond(socket, id, experiment);
+						break;
+					}
+					case "harness_evolve_readonly":
+						respond(socket, id, await evolveHarness(op));
+						break;
+					case "harness_accept":
+						respond(socket, id, await acceptHarnessSkill(op.experimentId));
+						break;
+					case "harness_benchmark_run":
+						respond(socket, id, await runHarnessBenchmark(op));
+						break;
+					case "harness_official_tasks":
+						respond(socket, id, await listOfficialHarnessTasks(op.config));
+						break;
+					case "harness_official_run":
+						respond(socket, id, await runOfficialHarnessBenchmark(op));
+						break;
+					case "start_autopilot_task":
+						respond(socket, id, await startAutoPilot(op));
+						break;
+					case "get_autopilot_status":
+						respond(socket, id, await getAutoPilotStatus(op.taskId));
+						break;
+					case "merge_autopilot_task":
+						respond(socket, id, await mergeAutoPilot(op.taskId));
+						break;
+					case "discard_autopilot_task":
+						respond(socket, id, await discardAutoPilot(op.taskId));
+						break;
+					case "continue_autopilot_task":
+						respond(socket, id, await continueAutoPilot(op.taskId, op.additionalIterations));
+						break;
+					case "read_intelligence_run": {
+						const cwd = resolve(typeof op.cwd === "string" && op.cwd.trim() ? op.cwd : defaultWorkspacePath());
+						const runId = typeof op.runId === "string" ? op.runId : "";
+						const match = /^(checkpoint|task|plan):([A-Za-z0-9_-]+)$/.exec(runId);
+						if (!match) { respond(socket, id, ""); break; }
+						const [, type, name] = match;
+						const directory = type === "plan" ? join(cwd, ".aether", "plans") : join(cwd, ".pi", type === "task" ? "tasks" : "checkpoints");
+						const candidates = type === "plan" ? [join(directory, `${name}.json`), join(directory, `${name}.md`)] : [join(directory, `${name}.json`)];
+						let content = "";
+						for (const file of candidates) {
+							try { const bytes = await readFile(file); if (bytes.byteLength > 2 * 1024 * 1024) throw new Error("Intelligence run file exceeds 2 MB"); content = bytes.toString("utf8"); break; }
+							catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+						}
+						respond(socket, id, content);
+						break;
+					}
+					case "get_conversation_commands":
+						{
+							const sessionId = typeof op.instanceId === "string" ? op.instanceId : "";
+							const session = sessionId ? (await readSessions()).find((item) => item.sessionId === sessionId) : undefined;
+							respond(socket, id, await listPiCommands(session?.cwd ?? defaultWorkspacePath()));
+						}
+						break;
+					case "get_workspace_summary":
+						respond(socket, id, await getWorkspaceSummary(typeof op.cwd === "string" ? op.cwd : process.cwd()));
+						break;
+					case "code_index":
+						respond(socket, id, await indexWorkspaceCode(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath(), typeof op.max_files === "number" ? op.max_files : 1500));
+						break;
+					case "code_search":
+						respond(socket, id, await searchWorkspaceCode(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath(), typeof op.query === "string" ? op.query : "", typeof op.limit === "number" ? op.limit : 5));
+						break;
+					case "get_repo_map":
+						respond(socket, id, await getRepositoryMap(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath(), typeof op.max_depth === "number" ? op.max_depth : 4, typeof op.max_chars === "number" ? op.max_chars : 5000));
+						break;
+					case "read_workspace_file":
+						if (typeof op.path !== "string") throw new Error("read_workspace_file requires path");
+						respond(socket, id, await readWorkspaceFile(typeof op.cwd === "string" ? op.cwd : process.cwd(), op.path));
+						break;
+					case "git_status":
+						respond(socket, id, getGitStatus(typeof op.cwd === "string" ? op.cwd : process.cwd()));
+						break;
+					case "git_diff":
+					case "git_stage":
+					case "git_unstage":
+					case "git_discard":
+					case "git_commit":
+					case "git_branches":
+					case "git_checkout":
+					case "git_sync":
+					case "git_init":
+					case "git_resolve_conflict":
+						respond(socket, id, gitOperation(name, op));
+						break;
+					case "apply_diff_hunks":
+						respond(socket, id, await applyWorkspaceDiffHunks(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath(), typeof op.filename === "string" ? op.filename : "", op.hunks));
+						break;
+					case "search_code_symbols":
+						respond(socket, id, await searchCodeSymbols(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath(), typeof op.query === "string" ? op.query : "", typeof op.kind === "string" ? op.kind : undefined, typeof op.limit === "number" ? op.limit : 50));
+						break;
+					case "get_symbol_references":
+						respond(socket, id, await getSymbolReferences(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath(), typeof op.symbol === "string" ? op.symbol : ""));
+						break;
+					case "get_conversation_models":
+					case "get_available_models":
+					case "get_model_catalog": {
+						const config = await loadAetherPiModelConfig();
+						const models = config.providers.flatMap((provider) => provider.models.map((model) => ({
+							provider: provider.providerId,
+							id: model.id,
+							name: model.name,
+							api: model.api,
+							input: model.input,
+							cost: model.cost,
+							reasoning: model.reasoning,
+							supportsImages: model.input.includes("image"),
+							thinkingLevels: model.reasoning ? ["off", "low", "medium", "high"] : ["off"],
+							contextWindow: model.contextWindow,
+							maxTokens: model.maxTokens,
+							isDefault: config.defaultModel?.providerId === provider.providerId && config.defaultModel.modelId === model.id,
+						})));
+						respond(socket, id, models);
+						break;
+					}
+					case "get_app_settings": {
+						respond(socket, id, await getAppSettings());
+						break;
+					}
+					case "update_app_settings": {
+						const patch = Object.fromEntries(Object.entries(op).filter(([key]) => key !== "name"));
+						respond(socket, id, await updateAppSettings(patch));
+						break;
+					}
+					case "get_user_profile": {
+						respond(socket, id, await getUserProfile());
+						break;
+					}
+					case "save_user_profile": {
+						const patch = Object.fromEntries(Object.entries(op).filter(([key]) => key !== "name"));
+						respond(socket, id, await saveUserProfile(patch));
+						break;
+					}
+					case "list_action_cards":
+						respond(socket, id, listActionCards(typeof op.status === "string" ? op.status : undefined, typeof op.limit === "number" ? op.limit : 50));
+						break;
+					case "get_vision_fallback": {
+						let settings: Record<string, unknown> = {};
+						try { settings = JSON.parse(await readFile(join(dataDir, "agent", "settings.json"), "utf8")) as Record<string, unknown>; }
+						catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+						respond(socket, id, await getVisionFallback());
+						break;
+					}
+					case "configure_vision_fallback":
+						respond(socket, id, await configureVisionFallback({ enabled: typeof op.enabled === "boolean" ? op.enabled : undefined, provider: typeof op.provider === "string" ? op.provider : undefined, model: typeof op.model === "string" ? op.model : undefined }));
+						break;
+					case "get_vision_fallback_models":
+						respond(socket, id, [
+							{ id: "glm-5.3-flash", name: "GLM-5.3 Flash", description: "内置自建多模态视觉模型" },
+							{ id: "glm-4v-plus", name: "GLM-4V Plus", description: "智谱旗舰视觉模型" },
+							{ id: "glm-4v", name: "GLM-4V", description: "智谱多模态视觉模型" },
+						]);
+						break;
+					case "setup_status": {
+						const agentDir = join(dataDir, "agent");
+						const workspace = defaultWorkspacePath();
+						respond(socket, id, { enabled: true, agentDir, workspace, repoRoot: workspace });
+						break;
+					}
+					case "get_session_todo": {
+						const sessionId = typeof op.instanceId === "string" ? op.instanceId : "";
+						const session = (await readSessions()).find((item) => item.sessionId === sessionId);
+						if (!session || !/^[A-Za-z0-9._-]{1,128}$/.test(sessionId)) { respond(socket, id, null); break; }
+						try {
+							respond(socket, id, JSON.parse(await readFile(join(session.cwd, ".pi", "tasks", `${sessionId}.json`), "utf8")));
+						} catch (error) {
+							if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+							respond(socket, id, null);
+						}
+						break;
+					}
+					case "get_conversation_stats": {
+						const sessionId = typeof op.instanceId === "string" ? op.instanceId : "";
+						const conversation = sessionId ? await getConversation(sessionId) : { messages: [] };
+						const messages = Array.isArray(conversation.messages) ? conversation.messages as Array<Record<string, unknown>> : [];
+						let userMessages = 0, assistantMessages = 0, toolCalls = 0, toolResults = 0;
+						let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, total = 0, cost = 0, contextTokens = 0;
+						for (const message of messages) {
+							if (message.role === "user") userMessages++;
+							if (message.role === "toolResult" || message.role === "tool") toolResults++;
+							if (message.role !== "assistant") continue;
+							assistantMessages++;
+							if (Array.isArray(message.content)) toolCalls += message.content.filter((part) => part && typeof part === "object" && (part as Record<string, unknown>).type === "toolCall").length;
+							const usage = message.usage && typeof message.usage === "object" ? message.usage as Record<string, unknown> : {};
+							const n = (key: string) => typeof usage[key] === "number" ? usage[key] as number : 0;
+							input += n("input"); output += n("output"); cacheRead += n("cacheRead"); cacheWrite += n("cacheWrite"); total += n("totalTokens") || n("input") + n("output") + n("cacheRead") + n("cacheWrite");
+							contextTokens = n("input") + n("cacheRead") || contextTokens;
+							const usageCost = usage.cost && typeof usage.cost === "object" ? (usage.cost as Record<string, unknown>).total : undefined;
+							if (typeof usageCost === "number") cost += usageCost;
+						}
+						const session = (await readSessions()).find((item) => item.sessionId === sessionId);
+						const modelConfig = await loadAetherPiModelConfig();
+						const modelRef = session?.model ? parseModelReference(session.model, modelConfig.providers) : undefined;
+						const modelInfo = modelRef && modelConfig.providers.find((provider) => provider.providerId === modelRef.providerId)?.models.find((item) => item.id === modelRef.modelId);
+						const contextWindow = modelInfo?.contextWindow ?? 128_000;
+						respond(socket, id, { sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages: messages.length, tokens: { input, output, cacheRead, cacheWrite, total }, cost, contextUsage: { tokens: contextTokens, contextWindow, percent: contextTokens / contextWindow * 100 } });
+						break;
+					}
+					case "list_memory": {
+						const cwd = typeof op.cwd === "string" ? op.cwd : ".";
+						const scope = typeof op.scope === "string" ? op.scope : undefined;
+						const entries = listMemoryEntries(cwd, scope ?? "project");
+						respond(socket, id, { entries });
+						break;
+					}
+					case "memory_meta": {
+						const cwd = typeof op.cwd === "string" ? op.cwd : ".";
+						const projectCount = listMemoryEntries(cwd, "project").length;
+						const globalCount = listMemoryEntries(cwd, "global").length;
+						const archiveCount = listArchivedMemory(cwd).length;
+						const digestFiles = (await readdir(join(dataDir, "memories", "rollout_summaries"), { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+							if (error.code === "ENOENT") return [];
+							throw error;
+						})).filter((entry) => entry.isFile() && entry.name.endsWith(".md")).map((entry) => entry.name).sort().reverse();
+						respond(socket, id, { meta: {}, projectCount, globalCount, archiveCount, digestCount: digestFiles.length, latestDigest: digestFiles[0] ?? null, hasVectors: false, hasLexicon: false, features: { proactiveInject: false, softExtractEveryTurn: false, autoSessionDigest: false, promoteUserToGlobal: false, searchArchive: true } });
+						break;
+					}
+					case "get_snapshot": {
+						const [sessions, taskRows] = await Promise.all([readSessions(), Promise.resolve(listTasks())]);
+						const tasks = taskRows.map((row) => row.task);
+						const runs = taskRows.flatMap((row) => row.runs);
+						respond(socket, id, {
+							daemonRunning: true,
+							health: {
+								version: "0.1.0-node-preview",
+								uptimeMs: Date.now() - startedAt,
+								socketPath,
+								sessionsIndexed: true,
+								tasksActive: tasks.filter((task) => task.status === "active").length,
+								tasksPaused: tasks.filter((task) => task.status === "paused").length,
+								runsRunning: runs.filter((run) => run.status === "running").length,
+								runsQueued: runs.filter((run) => run.status === "queued").length,
+							},
+							instances: sessions.map((session) => ({
+								id: session.sessionId,
+								status: session.running ? "online" : "stopped",
+								mode: session.mode === "code" ? "code" : "work",
+								cwd: session.cwd,
+								label: session.name ?? null,
+								sessionId: session.sessionId,
+								sessionFile: join(dataDir, "sessions", `${session.sessionId}.jsonl`),
+								createdAt: session.createdAt,
+								lastSeenAt: session.updatedAt,
+							})),
+							tasks,
+							runs,
+						});
+						break;
+					}
+					case "list_tasks":
+						respond(socket, id, { tasks: listTasks() });
+						break;
+					case "list_personal_goals":
+						respond(socket, id, { goals: listPersonalGoals(
+							typeof op.status === "string" ? op.status : undefined,
+							typeof op.limit === "number" ? op.limit : undefined,
+						) });
+						break;
+					case "list_personal_memories": {
+						const result = listPersonalMemories({
+							category: typeof op.category === "string" ? op.category : undefined,
+							minImportance: typeof op.minImportance === "number" ? op.minImportance : undefined,
+							limit: typeof op.limit === "number" ? op.limit : undefined,
+							offset: typeof op.offset === "number" ? op.offset : undefined,
+						});
+						respond(socket, id, result);
+						break;
+					}
+					case "get_conversation":
+						if (typeof op.instanceId !== "string") throw new Error("Missing instanceId");
+						respond(socket, id, await getConversation(
+							op.instanceId,
+							typeof op.sinceEntryId === "string" ? op.sinceEntryId : undefined,
+						));
+						break;
+					default:
+					fail(socket, id, `unsupported app operation: ${name || "<missing>"}`);
+				}
+				break;
+			}
+			case "shutdown":
+			for (const turn of activeTurns.values()) turn.controller.abort(new Error("Daemon shutting down"));
+			socket.end(`${JSON.stringify({ type: "response", id, ok: true, data: { stopped: true } })}\n`);
+			void stopLanServer().finally(() => server.close(() => void removeSocketAndExit(0)));
+			break;
+		}
+	} catch (error) {
+		fail(socket, id, error instanceof Error ? error.message : String(error));
+	}
+}
+
+async function main(): Promise<void> {
+	installProviderStreamTrace();
+	await initializeNodeDatabase();
+	initializePersistedTokenBudget();
+	const killSwitchRestored = initializePersistedGlobalKillSwitch();
+	if (killSwitchRestored) console.warn("[safety] persisted global kill switch is enabled; execution remains stopped");
+	const interruptedSubmissions = recoverInterruptedConversationSubmissions();
+	if (interruptedSubmissions) console.log(`[conversation] recovered ${interruptedSubmissions} interrupted submission(s)`);
+	const recoveredCommands = recoverPendingRuntimeCommands({ "world.record_observation": recordWorldObservation });
+	if (recoveredCommands.recovered || recoveredCommands.failed) console.log(`[runtime-command] recovered ${recoveredCommands.recovered} pending command(s), ${recoveredCommands.failed} failed`);
+	const recoveredMandates = recoverInterruptedMandates();
+	const recoveredGatewayExecutions = recoverInterruptedGatewayExecutions();
+	if (recoveredGatewayExecutions) console.log(`[gateway] recovered ${recoveredGatewayExecutions} interrupted execution(s)`);
+	if (recoveredMandates) console.log(`[security] expired ${recoveredMandates} interrupted mandate(s)`);
+	const prunedObservations = pruneExpiredWorldObservations();
+	if (prunedObservations) console.log(`[world-model] pruned ${prunedObservations} expired observation(s)`);
+	const worldRetentionTimer = setInterval(() => {
+		try { const pruned = pruneExpiredWorldObservations(); if (pruned) console.log(`[world-model] pruned ${pruned} expired observation(s)`); }
+		catch (error) { console.error(`[world-model] retention failed: ${error instanceof Error ? error.message : String(error)}`); }
+	}, 15 * 60 * 1000);
+	worldRetentionTimer.unref();
+	if (resolve(socketPath) === resolve(productionSocketPath)) {
+		throw new Error("the Node daemon's preview socket must be separate from the reserved production socket");
+	}
+	await mkdir(dirname(socketPath), { recursive: true });
+	try { const recovered = recoverInterruptedTaskRuns(); if (recovered) console.log(`[task-scheduler] recovered ${recovered} interrupted run(s)`); }
+	catch (error) { console.error(`[task-scheduler] run recovery failed: ${error instanceof Error ? error.message : String(error)}`); }
+	try { const recovered = await recoverAutoPilotTasks(); if (recovered) console.log(`[autopilot] recovered ${recovered} interrupted task(s)`); }
+	catch (error) { console.error(`[autopilot] recovery failed: ${error instanceof Error ? error.message : String(error)}`); }
+	try { const recovered = await recoverQueuedAutoPilotTasks(); if (recovered) console.log(`[autopilot] requeued ${recovered} pre-execution task(s)`); }
+	catch (error) { console.error(`[autopilot] queue recovery failed: ${error instanceof Error ? error.message : String(error)}`); }
+	try { const recovered = recoverInterruptedSuperagentTickets(); if (recovered) console.log(`[superagent] recovered ${recovered} interrupted ticket(s)`); }
+	catch (error) { console.error(`[superagent] recovery failed: ${error instanceof Error ? error.message : String(error)}`); }
+	try { const recovered = await recoverQueuedSuperagentTickets(); if (recovered) console.log(`[superagent] requeued ${recovered} queued ticket(s)`); }
+	catch (error) { console.error(`[superagent] queue recovery failed: ${error instanceof Error ? error.message : String(error)}`); }
+	// Do not let event producers create fresh work until all persisted runtime state is reconciled.
+	subscribeRuntimeEvent("*", (event) => { evaluateRuntimeTriggerEvent(event); });
+	subscribeRuntimeEvent("runtime.trigger.fired", executeRuntimeTriggerAction);
+	startRuntimeEventDispatcher((event) => emitSessionEvent("*", event));
+	startWorldSensors((sessionId) => activeTurns.has(sessionId) || activeDispatches.has(sessionId));
+	startRuntimeTriggerEvaluator();
+	startCloudSyncLoop();
+	if (existsSync(socketPath)) {
+		// A daemon that died without unlinking its socket leaves the app stuck on "Node daemon did
+		// not become healthy" until someone deletes the file by hand. Probe it first: if nothing is
+		// listening, the endpoint is stale and safe to replace; a live one is still refused.
+		const live = await new Promise<boolean>((resolve) => {
+			const probe = createConnection(socketPath);
+			const settle = (value: boolean) => { probe.removeAllListeners(); probe.destroy(); resolve(value); };
+			probe.setTimeout(500, () => settle(false));
+			probe.once("connect", () => settle(true));
+			probe.once("error", () => settle(false));
+		});
+		if (live) throw new Error(`socket path already exists and is answering; another daemon owns it: ${socketPath}`);
+		try { await rm(socketPath, { force: true }); console.log(`[socket] removed stale endpoint ${socketPath}`); }
+		catch (error) { throw new Error(`socket path already exists and could not be removed: ${socketPath}: ${error instanceof Error ? error.message : String(error)}`); }
+	}
+	server.listen(socketPath, () => {
+		void chmod(socketPath, 0o600).then(() => {
+			console.log(`Node daemon listening at ${socketPath}`);
+			void startLanServer({
+				listSessions: readSessions,
+				watch: async (sessionId, since) => {
+					const [conversation, events, sessions] = await Promise.all([getConversation(sessionId), getSessionEvents(sessionId, 200), readSessions()]);
+					const sessionEvents = typeof since === "number" ? events.filter((event) => typeof event.seq !== "number" || event.seq > since) : events;
+					return { ...(conversation as Record<string, unknown>), running: sessions.find((session) => session.sessionId === sessionId)?.running === true, events: sessionEvents, cursor: events.reduce((max, event) => typeof event.seq === "number" ? Math.max(max, event.seq) : max, 0) };
+				},
+				prompt: startLanPrompt,
+				abort: (sessionId) => { const turn = activeTurns.get(sessionId); if (!turn) return false; turn.controller.abort(new Error("Aborted by paired LAN device")); return true; },
+			}).catch((error) => console.error(`[lan] startup failed: ${error instanceof Error ? error.message : String(error)}`));
+			void dispatchDueTasks();
+			taskSchedulerTimer = setInterval(() => void dispatchDueTasks(), 10_000);
+		}).catch((error: unknown) => {
+			console.error(`Could not secure daemon socket: ${String(error)}`);
+			server.close(() => void removeSocketAndExit(1));
+		});
+	});
+	server.on("error", (error) => {
+		console.error(`Node daemon failed: ${error.message}`);
+		process.exitCode = 1;
+	});
+}
+
+async function removeSocketAndExit(code: number): Promise<void> {
+	await rm(socketPath, { force: true });
+	process.exit(code);
+}
+
+process.on("SIGINT", () => { if (taskSchedulerTimer) clearInterval(taskSchedulerTimer); void stopLanServer().finally(() => server.close(() => void removeSocketAndExit(0))); });
+process.on("SIGTERM", () => { if (taskSchedulerTimer) clearInterval(taskSchedulerTimer); void stopLanServer().finally(() => server.close(() => void removeSocketAndExit(0))); });
+
+void main();

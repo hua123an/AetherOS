@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "vitest";
+
+test("mandates scope grants, record actions, revoke immediately, and recover after restart", async () => {
+	const isolatedData = await mkdtemp(join(tmpdir(), "aether-security-test-"));
+	const workspace = join(isolatedData, "workspace");
+	const outside = join(isolatedData, "outside");
+	await Promise.all([mkdir(workspace), mkdir(outside)]);
+	const workspaceRoot = await realpath(workspace);
+	const outsideRoot = await realpath(outside);
+	process.env.AETHER_DIR = join(isolatedData, "data");
+	try {
+		const [{ initializeNodeDatabase }, security] = await Promise.all([
+			import("../dist/database.js"),
+			import("../dist/authorization-ops.js"),
+		]);
+		await initializeNodeDatabase();
+		const mandateId = await security.beginExecutionMandate({ source: "test", cwd: workspace, objective: "write a test file", codingMode: true });
+		const codingMandate = await security.beginExecutionMandate({ source: "superagent_worker", cwd: workspace, objective: "implement feature", codingMode: true, workerProfileId: "coding", workerProfileName: "Builder" });
+		const codingMandateAgain = await security.beginExecutionMandate({ source: "superagent_worker", cwd: workspace, objective: "implement another feature", codingMode: true, workerProfileId: "coding", workerProfileName: "Implementation Worker" });
+		const reviewMandate = await security.beginExecutionMandate({ source: "superagent_worker", cwd: workspace, objective: "review feature", codingMode: false, workerProfileId: "review", workerProfileName: "Reviewer" });
+		const profileRecords = security.listCapabilitySecurityRecords();
+		const profileMandates = profileRecords.mandates.filter((mandate) => [codingMandate, codingMandateAgain, reviewMandate].includes(mandate.id));
+		const principalByMandate = new Map(profileMandates.map((mandate) => [mandate.id, mandate.principalId]));
+		assert.equal(principalByMandate.get(codingMandate), "worker-profile:coding");
+		assert.equal(principalByMandate.get(codingMandateAgain), "worker-profile:coding", "a profile keeps one stable principal across runs");
+		assert.equal(principalByMandate.get(reviewMandate), "worker-profile:review", "different profiles have distinct security principals");
+		assert.equal(profileRecords.principals.find((principal) => principal.id === "worker-profile:coding").displayName, "Implementation Worker", "the configured display label follows the stable principal across runs");
+		assert.equal(profileRecords.principals.find((principal) => principal.id === "worker-profile:review").displayName, "Reviewer");
+		assert.ok(profileRecords.grants.filter((grant) => grant.mandateId === codingMandate).every((grant) => grant.principalId === "worker-profile:coding"));
+		await Promise.all([codingMandate, codingMandateAgain, reviewMandate].map((id) => security.closeExecutionMandate(id, "completed")));
+		await assert.rejects(() => security.beginExecutionMandate({ source: "test", cwd: workspace, objective: "invalid profile", codingMode: true, workerProfileId: "administrator" }), /Invalid option/);
+		const readGrant = security.listCapabilitySecurityRecords().grants.find((grant) => grant.mandateId === mandateId && grant.capability === "workspace.read" && !grant.revokedAt);
+		assert.ok(readGrant, "all execution mandates receive a workspace-scoped read grant");
+		assert.equal(readGrant.mandateSource, "test", "each capability grant identifies the execution mandate that issued it");
+		assert.equal(readGrant.workspaceRoot, workspaceRoot, "each capability grant reports its execution workspace");
+		assert.equal(security.authorizeAction({ mandateId, capability: "workspace.read", action: "tool:workspace_read_file", resource: join(workspaceRoot, "README.md"), argumentsDigest: security.digestActionArguments("read") }).allowed, true);
+		const childWorkspace = join(workspaceRoot, "delegated");
+		const grandchildWorkspace = join(childWorkspace, "nested");
+		await mkdir(grandchildWorkspace, { recursive: true });
+		const childRoot = await realpath(childWorkspace);
+		const grandchildRoot = await realpath(grandchildWorkspace);
+		const childMandateId = await security.beginExecutionMandate({ parentMandateId: mandateId, source: "delegated-worker", cwd: childRoot, objective: "work on delegated subtree", codingMode: true });
+		const grandchildMandateId = await security.beginExecutionMandate({ parentMandateId: childMandateId, source: "nested-worker", cwd: grandchildRoot, objective: "work on nested subtree", codingMode: true });
+		await assert.rejects(() => security.beginExecutionMandate({ parentMandateId: mandateId, source: "escape-worker", cwd: outsideRoot, objective: "escape parent", codingMode: true }), /inside the parent mandate workspace/);
+		await assert.rejects(() => security.grantMandateCapability({ mandateId, capability: "workspace.write", scopePath: outsideRoot }), /inside the mandate workspace/);
+		await assert.rejects(() => security.grantMandateCapability({ mandateId, capability: "arbitrary.execute", scopePath: workspaceRoot }), /Invalid option/);
+		const allowed = security.authorizeAction({ mandateId, capability: "workspace.write", action: "write_file", resource: join(workspaceRoot, "src.ts"), argumentsDigest: security.digestActionArguments("example source") });
+		assert.equal(allowed.allowed, true, allowed.reason);
+		security.updateActionAuthorization(allowed.authorizationId, "authorized", "policy accepted");
+		security.updateActionAuthorization(allowed.authorizationId, "succeeded", "write completed");
+		const approvalAction = security.authorizeAction({ mandateId, capability: "shell.execute", action: "execute_command", resource: workspaceRoot, argumentsDigest: security.digestActionArguments("npm test") });
+		assert.equal(approvalAction.allowed, true);
+		security.createSecurityApprovalRequest({ id: "approval-test", authorizationId: approvalAction.authorizationId, sessionId: "session-test", toolName: "bash", prompt: "Run tests?", riskScore: 0.4, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+		assert.equal(security.finishSecurityApprovalRequest("approval-test", "approved"), true);
+		assert.equal(security.listCapabilitySecurityRecords().actions.find((action) => action.id === approvalAction.authorizationId).state, "approved", "approval and action authorization commit together");
+		security.updateActionAuthorization(approvalAction.authorizationId, "approved", "user approved");
+		security.updateActionAuthorization(approvalAction.authorizationId, "succeeded", "command completed");
+		const expiredAction = security.authorizeAction({ mandateId, capability: "shell.execute", action: "execute_command", resource: workspaceRoot, argumentsDigest: security.digestActionArguments("expired approval") });
+		security.createSecurityApprovalRequest({ id: "approval-expired", authorizationId: expiredAction.authorizationId, sessionId: "session-test", toolName: "bash", prompt: "Expired request", riskScore: 0.4, expiresAt: new Date(Date.now() - 1000).toISOString() });
+		assert.equal(security.finishSecurityApprovalRequest("approval-expired", "approved"), false, "expired approvals cannot be approved");
+		assert.ok(security.listCapabilitySecurityRecords().approvals.some((approval) => approval.id === "approval-expired" && approval.state === "expired"));
+		assert.equal(security.listCapabilitySecurityRecords().actions.find((action) => action.id === expiredAction.authorizationId).state, "expired", "expired approval also expires its pending action authorization");
+		const staleOnPolicyChange = security.authorizeAction({ mandateId, capability: "workspace.read", action: "tool:workspace_read_file", resource: join(workspaceRoot, "README.md"), argumentsDigest: security.digestActionArguments("before policy update") });
+		security.updateActionAuthorization(staleOnPolicyChange.authorizationId, "authorized", "ready before policy update");
+		const revisionBeforeGrant = security.listCapabilitySecurityRecords().mandates.find((mandate) => mandate.id === mandateId).policyRevision;
+		await security.grantMandateCapability({ mandateId, capability: "extension.invoke", scopePath: workspaceRoot, constraints: { isolatedProcess: true, approvalRequired: true } });
+		const revisionAfterGrant = security.listCapabilitySecurityRecords().mandates.find((mandate) => mandate.id === mandateId).policyRevision;
+		assert.equal(revisionAfterGrant, revisionBeforeGrant + 1, "grant changes advance the mandate policy revision");
+		assert.equal(security.listCapabilitySecurityRecords().actions.find((action) => action.id === staleOnPolicyChange.authorizationId).state, "expired", "prior action decisions expire atomically with a policy change");
+		assert.throws(() => security.assertActionAuthorizationExecutable(staleOnPolicyChange.authorizationId), /expired or revoked/);
+
+		const database = new DatabaseSync(join(process.env.AETHER_DIR, "aether.db"));
+		database.prepare("UPDATE security_principals SET disabled_at=? WHERE id='pi-worker'").run(new Date().toISOString());
+		const disabledPrincipal = security.authorizeAction({ mandateId, capability: "shell.execute", action: "execute_command", resource: workspaceRoot, argumentsDigest: security.digestActionArguments("whoami") });
+		assert.equal(disabledPrincipal.allowed, false);
+		assert.equal(disabledPrincipal.reason, "Principal disabled");
+		database.prepare("UPDATE security_principals SET disabled_at=NULL WHERE id='pi-worker'").run();
+		database.close();
+
+		const outsideScope = security.authorizeAction({ mandateId, capability: "workspace.write", action: "write_file", resource: join(outsideRoot, "secret.txt"), argumentsDigest: security.digestActionArguments("secret") });
+		assert.equal(outsideScope.allowed, false);
+		assert.match(outsideScope.reason, /outside/);
+
+		const records = security.listCapabilitySecurityRecords();
+		assert.ok(records.principals.some((principal) => principal.id === "pi-worker" && principal.kind === "agent"));
+		assert.ok(records.grants.every((grant) => grant.constraints && typeof grant.constraints === "object"), "Grant JSON is decoded and validated at the security repository boundary");
+		assert.ok(records.audit.every((event) => event.details && typeof event.details === "object"), "audit details are exposed as validated structured data");
+		const writeGrant = records.grants.find((grant) => grant.mandateId === mandateId && grant.capability === "workspace.write" && !grant.revokedAt);
+		assert.ok(writeGrant);
+		const childGrant = records.grants.find((grant) => grant.mandateId === childMandateId && grant.capability === "workspace.write");
+		const grandchildGrant = records.grants.find((grant) => grant.mandateId === grandchildMandateId && grant.capability === "workspace.write");
+		assert.equal(childGrant.scopePath, childRoot, "child grant is attenuated to its delegated workspace");
+		assert.equal(childGrant.inheritedFromGrantId, writeGrant.id);
+		assert.equal(grandchildGrant.scopePath, grandchildRoot, "nested grant remains attenuated");
+		assert.equal(grandchildGrant.inheritedFromGrantId, childGrant.id);
+		assert.ok(records.audit.some((event) => event.eventType === "grant.inherited" && event.resourceId === childGrant.id));
+		const childAction = security.authorizeAction({ mandateId: childMandateId, capability: "workspace.write", action: "write_file", resource: join(childRoot, "child.ts"), argumentsDigest: security.digestActionArguments("child") });
+		const grandchildAction = security.authorizeAction({ mandateId: grandchildMandateId, capability: "workspace.write", action: "write_file", resource: join(grandchildRoot, "grandchild.ts"), argumentsDigest: security.digestActionArguments("grandchild") });
+		assert.equal(childAction.allowed, true);
+		assert.equal(grandchildAction.allowed, true);
+		assert.equal(security.authorizeAction({ mandateId: childMandateId, capability: "workspace.write", action: "write_file", resource: join(workspaceRoot, "sibling.ts"), argumentsDigest: security.digestActionArguments("sibling") }).allowed, false);
+		const revokedBeforeDispatch = security.authorizeAction({ mandateId, capability: "workspace.write", action: "write_file", resource: join(workspaceRoot, "race.ts"), argumentsDigest: security.digestActionArguments("race") });
+		assert.equal(revokedBeforeDispatch.allowed, true);
+		security.createSecurityApprovalRequest({ id: "approval-revoked", authorizationId: revokedBeforeDispatch.authorizationId, sessionId: "session-test", toolName: "write_file", prompt: "Review a protected write", riskScore: 0.8, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+		security.updateActionAuthorization(revokedBeforeDispatch.authorizationId, "authorized", "ready to dispatch");
+		let cancelledOnRevoke = false;
+		let childCancelledOnRevoke = false;
+		let grandchildCancelledOnRevoke = false;
+		const unregisterRevocation = security.registerMandateRevocationHandler(mandateId, () => { cancelledOnRevoke = true; });
+		const unregisterChildRevocation = security.registerMandateRevocationHandler(childMandateId, () => { childCancelledOnRevoke = true; });
+		const unregisterGrandchildRevocation = security.registerMandateRevocationHandler(grandchildMandateId, () => { grandchildCancelledOnRevoke = true; });
+		assert.equal(security.revokeCapabilityGrant(writeGrant.id), true);
+		assert.equal(cancelledOnRevoke, true);
+		assert.equal(childCancelledOnRevoke, true);
+		assert.equal(grandchildCancelledOnRevoke, true);
+		unregisterRevocation();
+		unregisterChildRevocation();
+		unregisterGrandchildRevocation();
+		assert.equal(security.finishSecurityApprovalRequest("approval-revoked", "approved"), false, "a revoked action cannot receive a late approval");
+		assert.throws(() => security.assertActionAuthorizationExecutable(revokedBeforeDispatch.authorizationId), /expired or revoked/);
+		assert.throws(() => security.assertActionAuthorizationExecutable(childAction.authorizationId), /expired or revoked/);
+		assert.throws(() => security.assertActionAuthorizationExecutable(grandchildAction.authorizationId), /expired or revoked/);
+		const afterRevoke = security.authorizeAction({ mandateId, capability: "workspace.write", action: "write_file", resource: join(workspaceRoot, "later.ts"), argumentsDigest: security.digestActionArguments("later") });
+		assert.equal(afterRevoke.allowed, false);
+
+		security.closeExecutionMandate(mandateId, "completed");
+		assert.ok([childMandateId, grandchildMandateId].every((id) => security.listCapabilitySecurityRecords().mandates.find((mandate) => mandate.id === id)?.state === "completed"));
+		const interruptedId = await security.beginExecutionMandate({ source: "test-recovery", cwd: workspace, objective: "interrupted", codingMode: true });
+		assert.equal(security.recoverInterruptedMandates(), 1);
+		const afterRecovery = security.authorizeAction({ mandateId: interruptedId, capability: "workspace.write", action: "write_file", resource: join(workspaceRoot, "recovered.ts"), argumentsDigest: security.digestActionArguments("recovered") });
+		assert.equal(afterRecovery.allowed, false);
+
+		const finalRecords = security.listCapabilitySecurityRecords();
+		assert.ok(finalRecords.actions.some((action) => action.id === allowed.authorizationId && action.state === "succeeded"));
+		assert.ok(finalRecords.approvals.some((approval) => approval.id === "approval-test" && approval.state === "approved"));
+		assert.ok(finalRecords.audit.some((event) => event.eventType === "grant.revoked"));
+	} finally {
+		delete process.env.AETHER_DIR;
+		await rm(isolatedData, { recursive: true, force: true });
+	}
+});

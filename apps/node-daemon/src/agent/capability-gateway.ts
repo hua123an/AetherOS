@@ -1,0 +1,368 @@
+import { access as fsAccess, mkdir as fsMkdir, readdir, readFile, realpath, stat, writeFile as fsWriteFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { Type } from "typebox";
+import { createBashTool, createEditTool, createLocalBashOperations, createReadTool, createWriteTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { checkJevCommand, checkJevFilePath } from "../jev-ops.js";
+import { recordJevAuditEvent } from "../jev-runtime.js";
+import { assertActionAuthorizationExecutable, authorizeAction, digestActionArguments, updateActionAuthorization } from "../authorization-ops.js";
+
+const MAX_FILE_BYTES = 1024 * 1024;
+const MAX_LIST_ENTRIES = 200;
+const MAX_SEARCH_FILES = 2000;
+const MAX_SEARCH_RESULTS = 100;
+const MAX_COMMAND_CAPTURE_BYTES = 4 * 1024 * 1024;
+const COMMAND_OUTPUT_TRUNCATION_MARKER = Buffer.from("\n[command output truncated at 4 MiB]\n");
+const localBashOperations = createLocalBashOperations();
+
+/** Bound both streamed command updates and the final text returned to Pi. */
+export function createBoundedCommandOutputCapture(maxBytes = MAX_COMMAND_CAPTURE_BYTES) {
+	if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("Command output limit must be a positive safe integer");
+	const marker = COMMAND_OUTPUT_TRUNCATION_MARKER.subarray(0, Math.min(COMMAND_OUTPUT_TRUNCATION_MARKER.length, maxBytes));
+	const parts: Buffer[] = [];
+	let capturedBytes = 0;
+	let truncated = false;
+	return {
+		write(chunk: Buffer, onOutput?: (data: Buffer) => void): void {
+			if (truncated || chunk.length === 0) return;
+			const contentLimit = maxBytes - marker.length;
+			const keep = chunk.subarray(0, Math.max(0, contentLimit - capturedBytes));
+			if (keep.length) {
+				parts.push(keep);
+				capturedBytes += keep.length;
+				onOutput?.(keep);
+			}
+			if (keep.length < chunk.length) {
+				truncated = true;
+				parts.push(marker);
+				capturedBytes += marker.length;
+				onOutput?.(marker);
+			}
+		},
+		result(): string { return Buffer.concat(parts).toString("utf8"); },
+		get byteLength(): number { return capturedBytes; },
+		get wasTruncated(): boolean { return truncated; },
+	};
+}
+
+/**
+ * Read-only filesystem capabilities confined to the real cwd tree.
+ * Symlinks are resolved before every file read; directory search never follows them.
+ */
+export async function createFilesystemCapabilityTools(cwd: string): Promise<ToolDefinition[]> {
+	const root = await realpath(resolve(cwd));
+	const rootStat = await stat(root);
+	if (!rootStat.isDirectory()) throw new Error(`workspace is not a directory: ${cwd}`);
+
+	const readFileSchema = Type.Object({ path: Type.String({ description: "Workspace-relative file path" }) });
+	const readFileTool: ToolDefinition<typeof readFileSchema> = {
+		name: "workspace_read_file",
+		label: "Read workspace file",
+		description: "Read a UTF-8 text file inside the current workspace. Paths outside the workspace and files over 1 MiB are rejected.",
+		promptSnippet: "Read a workspace file",
+		parameters: readFileSchema,
+		execute: async (_callId, params) => {
+			try {
+				const target = await resolveInside(root, params.path);
+				const info = await stat(target);
+				if (!info.isFile()) return toolResult("Path is not a regular file", true);
+				if (info.size > MAX_FILE_BYTES) return toolResult(`File is larger than ${MAX_FILE_BYTES} bytes`, true);
+				const content = await readFile(target, "utf8");
+				return toolResult(content);
+			} catch (error) {
+				return toolResult(errorMessage(error), true);
+			}
+		},
+	};
+
+	const listDirectorySchema = Type.Object({ path: Type.Optional(Type.String({ description: "Workspace-relative directory path; defaults to the workspace root" })) });
+	const listDirectoryTool: ToolDefinition<typeof listDirectorySchema> = {
+		name: "workspace_list_directory",
+		label: "List workspace directory",
+		description: "List entries in a directory inside the current workspace. Symlinks are not followed and paths outside the workspace are rejected.",
+		promptSnippet: "List files in the workspace",
+		parameters: listDirectorySchema,
+		execute: async (_callId, params) => {
+			try {
+				const target = await resolveInside(root, params.path ?? ".");
+				const info = await stat(target);
+				if (!info.isDirectory()) return toolResult("Path is not a directory", true);
+				const entries = await readdir(target, { withFileTypes: true });
+				const lines = entries.slice(0, MAX_LIST_ENTRIES).map((entry) => `${entry.isDirectory() ? "dir" : entry.isFile() ? "file" : "other"}\t${entry.name}`);
+				if (entries.length > MAX_LIST_ENTRIES) lines.push(`… ${entries.length - MAX_LIST_ENTRIES} more entries omitted`);
+				return toolResult(lines.join("\n"));
+			} catch (error) {
+				return toolResult(errorMessage(error), true);
+			}
+		},
+	};
+
+	const searchTextSchema = Type.Object({
+		query: Type.String({ minLength: 1, description: "Literal text to find" }),
+		path: Type.Optional(Type.String({ description: "Workspace-relative directory to search; defaults to the workspace root" })),
+	});
+	const searchTextTool: ToolDefinition<typeof searchTextSchema> = {
+		name: "workspace_search_text",
+		label: "Search workspace text",
+		description: "Find a literal, case-insensitive text query in regular UTF-8 files under the current workspace. Symlinks, hidden directories, and files over 1 MiB are skipped.",
+		promptSnippet: "Search workspace text",
+		parameters: searchTextSchema,
+		execute: async (_callId, params) => {
+			try {
+				const start = await resolveInside(root, params.path ?? ".");
+				if (!(await stat(start)).isDirectory()) return toolResult("Search path is not a directory", true);
+				const query = params.query.toLocaleLowerCase();
+				const results: string[] = [];
+				let visited = 0;
+				const walk = async (directory: string): Promise<void> => {
+					if (results.length >= MAX_SEARCH_RESULTS || visited >= MAX_SEARCH_FILES) return;
+					let entries;
+					try { entries = await readdir(directory, { withFileTypes: true }); } catch { return; }
+					for (const entry of entries) {
+						if (results.length >= MAX_SEARCH_RESULTS || visited >= MAX_SEARCH_FILES) return;
+						if (entry.name.startsWith(".")) continue;
+						const fullPath = resolve(directory, entry.name);
+						if (entry.isSymbolicLink()) continue;
+						if (entry.isDirectory()) { await walk(fullPath); continue; }
+						if (!entry.isFile()) continue;
+						visited += 1;
+						try {
+							const info = await stat(fullPath);
+							if (info.size > MAX_FILE_BYTES) continue;
+							const content = await readFile(fullPath, "utf8");
+							const lines = content.split(/\r?\n/);
+							for (let index = 0; index < lines.length; index += 1) {
+								if (lines[index]!.toLocaleLowerCase().includes(query)) {
+									results.push(`${relative(root, fullPath)}:${index + 1}: ${lines[index]!.slice(0, 500)}`);
+									if (results.length >= MAX_SEARCH_RESULTS) break;
+								}
+							}
+						} catch { /* Ignore unreadable and non-UTF-8 files. */ }
+					}
+				};
+				await walk(start);
+				if (visited >= MAX_SEARCH_FILES) results.push(`Search stopped after ${MAX_SEARCH_FILES} files.`);
+				return toolResult(results.length ? results.join("\n") : "No matches found");
+			} catch (error) {
+				return toolResult(errorMessage(error), true);
+			}
+		},
+	};
+
+	return [readFileTool, listDirectoryTool, searchTextTool];
+}
+
+/** Official Pi coding tools with workspace confinement and the Node SafetyGate on every mutation/command. */
+export type JevApprovalRequest = { authorizationId: string; toolName: string; prompt: string; reasons: string[]; riskScore: number; arguments: unknown; allowRemember?: boolean };
+export type JevApprovalHandler = (request: JevApprovalRequest) => Promise<boolean>;
+
+export async function requestCapabilityApproval(handler: JevApprovalHandler, request: JevApprovalRequest, signal?: AbortSignal): Promise<boolean> {
+	signal?.throwIfAborted();
+	if (!signal) return handler(request);
+	return new Promise((resolve, reject) => {
+		const abort = () => { signal.removeEventListener("abort", abort); reject(signal.reason); };
+		signal.addEventListener("abort", abort, { once: true });
+		Promise.resolve().then(() => handler(request)).then(
+			(value) => { signal.removeEventListener("abort", abort); resolve(value); },
+			(error) => { signal.removeEventListener("abort", abort); reject(error); },
+		);
+	});
+}
+
+const workspaceReadTools = new Set(["read", "edit", "workspace_read_file", "workspace_list_directory", "workspace_search_text"]);
+
+/** Record every workspace read tool call against the active run mandate. */
+export function wrapWorkspaceReadCapabilities<T extends { name: string; execute: (...args: any[]) => Promise<any> }>(tools: T[], cwd: string, mandateId: string): T[] {
+	return tools.map((tool) => {
+		if (!workspaceReadTools.has(tool.name)) return tool;
+		const execute = tool.execute;
+		const wrapped = async (...args: any[]) => {
+			const params = args[1] && typeof args[1] === "object" ? args[1] as Record<string, unknown> : {};
+			const requestedPath = typeof params.path === "string" ? params.path : typeof params.file_path === "string" ? params.file_path : ".";
+			const requestedResource = resolve(cwd, requestedPath);
+			const resource = await realpath(requestedResource).catch((error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return requestedResource;
+				throw error;
+			});
+			const authorization = authorizeAction({ mandateId, capability: "workspace.read", action: `tool:${tool.name}`, resource, argumentsDigest: digestActionArguments(JSON.stringify(params) ?? "{}") });
+			if (!authorization.allowed) throw new Error(`Capability Gateway denied workspace read: ${authorization.reason}`);
+			try {
+				updateActionAuthorization(authorization.authorizationId, "authorized", "Mandate and workspace.read grant accepted");
+				assertActionAuthorizationExecutable(authorization.authorizationId);
+				const result = await execute(...args);
+				const toolError = result && typeof result === "object" && "isError" in result && result.isError === true;
+				updateActionAuthorization(authorization.authorizationId, toolError ? "failed" : "succeeded", toolError ? "Workspace read tool returned an error" : "Workspace read completed");
+				return result;
+			} catch (error) {
+				updateActionAuthorization(authorization.authorizationId, "failed", error instanceof Error ? error.message : String(error));
+				throw error;
+			}
+		};
+		return { ...tool, execute: wrapped } as T;
+	});
+}
+
+export async function createPiCodingCapabilityTools(cwd: string, mandateId: string, requestApproval?: JevApprovalHandler, permissionMode: "bypass" | "workspace" = "workspace"): Promise<ToolDefinition[]> {
+	const root = await realpath(resolve(cwd));
+	if (!(await stat(root)).isDirectory()) throw new Error(`workspace is not a directory: ${cwd}`);
+	const safePath = async (path: string, allowMissing = false): Promise<string> => {
+		const absolute = resolve(path);
+		try {
+			const resolved = await realpath(absolute);
+			if (permissionMode === "workspace") assertInside(root, resolved);
+			return resolved;
+		} catch (error) {
+			if (!allowMissing || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			let parent = dirname(absolute);
+			for (;;) {
+				try {
+					const resolvedParent = await realpath(parent);
+					if (permissionMode === "workspace") assertInside(root, resolvedParent);
+					return resolve(resolvedParent, relative(parent, absolute));
+				} catch (parentError) {
+					if ((parentError as NodeJS.ErrnoException).code !== "ENOENT") throw parentError;
+					const next = dirname(parent);
+					if (next === parent) throw new Error("Path has no existing workspace ancestor");
+					parent = next;
+				}
+			}
+		}
+	};
+	const guardedMutation = async <T>(path: string, action: string, args: string, operation: (safe: string) => Promise<T>): Promise<T> => {
+		const safe = await safePath(path, true);
+		const authorization = authorizeAction({ mandateId, capability: "workspace.write", action, resource: safe, argumentsDigest: digestActionArguments(args) });
+		if (!authorization.allowed) throw new Error(`Capability Gateway denied file mutation: ${authorization.reason}`);
+		let decision: "authorized" | "approved" | "denied" = "authorized";
+		try {
+			const verdict = await checkJevFilePath(safe, root);
+			if (verdict.action === "deny") {
+				decision = "denied";
+				await recordJevAuditEvent("blocked", safe, verdict.reason, { toolName: action });
+				throw new Error(`Jev SafetyGate denied file mutation: ${verdict.reason}`);
+			}
+			if (verdict.action === "require_confirmation") {
+				await recordJevAuditEvent("confirmation_required", safe, verdict.reasons.join("; "), { toolName: action, risk: verdict.risk_score });
+				const approved = requestApproval ? await requestApproval({ authorizationId: authorization.authorizationId, toolName: action, prompt: verdict.prompt, reasons: verdict.reasons, riskScore: verdict.risk_score, arguments: { path }, allowRemember: verdict.allowRemember }) : false;
+				if (approved) await recordJevAuditEvent("confirmation_approved", safe, "User approved the file mutation", { toolName: action });
+				if (!approved) { decision = "denied"; throw new Error(`Jev SafetyGate confirmation was denied or unavailable: ${verdict.reasons.join("; ")}`); }
+				decision = "approved";
+			}
+			updateActionAuthorization(authorization.authorizationId, decision, decision === "approved" ? "Mandate, grant, and user approval accepted" : "Mandate and grant accepted");
+			assertActionAuthorizationExecutable(authorization.authorizationId);
+			// Approval may take arbitrarily long. Re-resolve the path immediately before
+			// the side effect so a workspace directory replaced with an external symlink
+			// during that wait cannot redirect the authorized write outside the grant.
+			const executionPath = await safePath(safe, true);
+			if (executionPath !== safe) throw new Error("Workspace path changed after authorization");
+			const result = await operation(executionPath);
+			updateActionAuthorization(authorization.authorizationId, "succeeded", "Mutation completed");
+			return result;
+		} catch (error) {
+			updateActionAuthorization(authorization.authorizationId, decision === "denied" ? "denied" : "failed", error instanceof Error ? error.message : String(error));
+			throw error;
+		}
+	};
+	const guardedBash = {
+		exec: async (raw: string, requestedCwd: string, options: Parameters<typeof localBashOperations.exec>[2]) => {
+			const workingDirectory = await safePath(requestedCwd);
+			const result = await executeGatedCommand(workingDirectory, raw, { signal: options.signal, timeoutSeconds: options.timeout, onData: options.onData, requestApproval, mandateId });
+			return { exitCode: result.exitCode };
+		},
+	};
+	const readTool = createReadTool(root, { operations: {
+		readFile: async (path) => await readFile(await safePath(path)),
+		access: async (path) => await fsAccess(await safePath(path)),
+	} });
+	const writeTool = createWriteTool(root, { operations: {
+		mkdir: async (path) => {
+			const safe = await safePath(path, true);
+			const existing = await stat(safe).catch((error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return undefined;
+				throw error;
+			});
+			if (existing?.isDirectory()) return;
+			await guardedMutation(path, "mkdir", path, async (target) => { await fsMkdir(target, { recursive: true, mode: 0o700 }); });
+		},
+		writeFile: async (path, content) => await guardedMutation(path, "write_file", content, async (safe) => await fsWriteFile(safe, content, { encoding: "utf8", mode: 0o600 })),
+	} });
+	const editTool = createEditTool(root, { operations: {
+		readFile: async (path) => await readFile(await safePath(path)),
+		access: async (path) => { await fsAccess(await safePath(path), fsConstants.R_OK | fsConstants.W_OK); },
+		writeFile: async (path, content) => await guardedMutation(path, "edit_file", content, async (safe) => await fsWriteFile(safe, content, { encoding: "utf8", mode: 0o600 })),
+	} });
+	const bashTool = createBashTool(root, { operations: guardedBash });
+	return [readTool, writeTool, editTool, bashTool] as unknown as ToolDefinition[];
+}
+
+/** Execute a shell command only after the same policy check used by Pi's Bash tool. */
+export async function executeGatedCommand(
+	cwd: string,
+	rawCommand: string,
+	options: { signal?: AbortSignal; timeoutSeconds?: number; onData?: (data: Buffer) => void; requestApproval?: JevApprovalHandler; mandateId: string },
+): Promise<{ exitCode: number | null; output: string }> {
+	let command = rawCommand;
+	const workingDirectory = await realpath(resolve(cwd));
+	const authorization = authorizeAction({ mandateId: options.mandateId, capability: "shell.execute", action: "execute_command", resource: workingDirectory, argumentsDigest: digestActionArguments(rawCommand) });
+	if (!authorization.allowed) throw new Error(`Capability Gateway denied shell command: ${authorization.reason}`);
+	let decision: "authorized" | "approved" | "denied" = "authorized";
+	try {
+	let verdict = await checkJevCommand(command, workingDirectory);
+	if (verdict.action === "deny") {
+		decision = "denied";
+		await recordJevAuditEvent("blocked", command, verdict.reason, { toolName: "bash" });
+		throw new Error(`Jev SafetyGate denied command: ${verdict.reason}`);
+	}
+	if (verdict.action === "require_confirmation") {
+		await recordJevAuditEvent("confirmation_required", command, verdict.reasons.join("; "), { toolName: "bash", risk: verdict.risk_score });
+		const approved = options.requestApproval ? await options.requestApproval({ authorizationId: authorization.authorizationId, toolName: "bash", prompt: verdict.prompt, reasons: verdict.reasons, riskScore: verdict.risk_score, arguments: { command }, allowRemember: verdict.allowRemember }) : false;
+		if (approved) await recordJevAuditEvent("confirmation_approved", command, "User approved the command", { toolName: "bash" });
+		if (!approved) { decision = "denied"; throw new Error(`Jev SafetyGate confirmation was denied or unavailable: ${verdict.reasons.join("; ")}`); }
+		decision = "approved";
+	}
+	if (verdict.action === "warn") options.onData?.(Buffer.from(`Jev SafetyGate warning: ${verdict.reasons.join("; ")}\n`));
+	if (verdict.action === "modify_command") {
+		options.onData?.(Buffer.from(`Jev SafetyGate adjusted command: ${verdict.reason}\n`));
+		command = verdict.safe_command;
+		verdict = await checkJevCommand(command, workingDirectory);
+		if (verdict.action === "deny" || verdict.action === "require_confirmation" || verdict.action === "modify_command") { decision = "denied"; throw new Error(`Jev SafetyGate blocked the adjusted command: ${verdict.action === "deny" ? verdict.reason : verdict.action === "require_confirmation" ? verdict.reasons.join("; ") : "repeated command modification"}`); }
+	}
+	updateActionAuthorization(authorization.authorizationId, decision, decision === "approved" ? "Mandate, grant, and user approval accepted" : "Mandate and grant accepted");
+	assertActionAuthorizationExecutable(authorization.authorizationId);
+	if (await realpath(workingDirectory) !== workingDirectory) throw new Error("Working directory changed after authorization");
+	const capture = createBoundedCommandOutputCapture();
+	const onData = (chunk: Buffer) => capture.write(chunk, options.onData);
+	const result = await localBashOperations.exec(command, workingDirectory, {
+		onData,
+		...(options.signal ? { signal: options.signal } : {}),
+		timeout: Math.max(1, Math.min(options.timeoutSeconds ?? 60, 60)),
+	});
+	updateActionAuthorization(authorization.authorizationId, result.exitCode === 0 ? "succeeded" : "failed", `Command exited with code ${result.exitCode ?? "unknown"}`);
+	return { exitCode: result.exitCode, output: capture.result() };
+	} catch (error) {
+		updateActionAuthorization(authorization.authorizationId, decision === "denied" ? "denied" : "failed", error instanceof Error ? error.message : String(error));
+		throw error;
+	}
+}
+
+async function resolveInside(root: string, input: string): Promise<string> {
+	const candidate = resolve(root, input);
+	assertInside(root, candidate);
+	const target = await realpath(candidate);
+	assertInside(root, target);
+	return target;
+}
+
+function assertInside(root: string, target: string): void {
+	const rel = relative(root, target);
+	if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
+		throw new Error("Path is outside the workspace");
+	}
+}
+
+function toolResult(text: string, isError = false) {
+	return { content: [{ type: "text" as const, text }], details: undefined, ...(isError ? { isError: true } : {}) };
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}

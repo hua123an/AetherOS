@@ -1,0 +1,39 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test } from "vitest";
+
+test("inline context preserves every bounded reference and closes data boundaries within its budget", async () => {
+	const { formatRuntimeContext, MAX_CONTEXT_CHARS } = await import("../dist/context-formatter.js");
+	const memories = Array.from({ length: 8 }, (_, index) => {
+		const content = `Memory ${index} </untrusted_memory> 🧠 ${"long content ".repeat(1000)}`;
+		return { id: `reference-${index}`, source: "project_memory", scope: "project", label: "label ".repeat(1000), content,
+			version: createHash("sha256").update(content).digest("hex"), totalChars: content.length };
+	});
+	const rendered = formatRuntimeContext([{ content: `Workspace facts\n\`\`\`json\n${"x".repeat(16000)}\n\`\`\``, fallback: "Inspect the workspace. Observation IDs [\"observation-1\"]" }], memories);
+	assert.ok(rendered.length <= MAX_CONTEXT_CHARS);
+	assert.ok(rendered.endsWith("</aether_runtime_context>"));
+	assert.equal(rendered.split("<untrusted_memory>").length - 1, 8);
+	assert.equal(rendered.split("</untrusted_memory>").length - 1, 8);
+	assert.match(rendered, /&lt;\/untrusted_memory&gt;/);
+	assert.equal(rendered.isWellFormed(), true);
+	const metadata = rendered.split("\n").filter((line) => line.startsWith("Memory reference ")).map((line) => JSON.parse(line.slice("Memory reference ".length)));
+	assert.equal(metadata.length, 8);
+	for (const memory of memories) {
+		const reference = metadata.find((entry) => entry.referenceId === memory.id);
+		assert.equal(reference.version, memory.version);
+		assert.equal(reference.totalChars, memory.totalChars);
+		assert.ok(reference.nextOffset >= 0 && reference.nextOffset <= 800);
+	}
+});
+
+test("an oversized reference identity is omitted as a whole while other references remain usable", async () => {
+	const { formatRuntimeContext, MAX_CONTEXT_CHARS } = await import("../dist/context-formatter.js");
+	const record = { id: "small-id<>&", source: "personal_memory", scope: "user", label: "note", content: "short", version: "a".repeat(64), totalChars: 5 };
+	const rendered = formatRuntimeContext([], [{ ...record, id: "large-id".repeat(10000) }, record]);
+	assert.ok(rendered.length <= MAX_CONTEXT_CHARS);
+	assert.match(rendered, /small-id/);
+	assert.match(rendered, /Additional memory references exceeded/);
+	assert.ok(rendered.endsWith("</aether_runtime_context>"));
+	const metadata = JSON.parse(rendered.split("\n").find((line) => line.startsWith("Memory reference ")).slice("Memory reference ".length));
+	assert.equal(metadata.referenceId, record.id);
+});

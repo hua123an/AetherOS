@@ -1,0 +1,34 @@
+{
+	"name": "@aether/node-daemon",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "TypeScript daemon runtime for AetherOS using the official Pi SDK",
+	"scripts": {
+		"typecheck": "tsc --noEmit -p tsconfig.json",
+		"build": "yarn --cwd ../../packages/superagent build && tsc -p tsconfig.json",
+		"test": "npm run build && vitest run --pool=forks --maxWorkers=1 --testTimeout=15000 test/*.test.mjs",
+		"start": "node dist/index.js"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"dependencies": {
+		"@aether/superagent": "0.1.0",
+		"@earendil-works/pi-agent-core": "1.5.0",
+		"@earendil-works/pi-ai": "1.5.0",
+		"@earendil-works/pi-coding-agent": "1.5.0",
+		"@huggingface/transformers": "3.8.1",
+		"@modelcontextprotocol/sdk": "1.32.2",
+		"@noble/hashes": "1.8.0",
+		"playwright-core": "1.65.1",
+		"shell-quote": "1.12.0",
+		"typebox": "1.3.27",
+		"undici": "8.12.4",
+		"ws": "^8.21.0",
+		"zod": "^4.0.0"
+	},
+	"devDependencies": {
+		"vitest": "3.2.4"
+	}
+}
