@@ -6,6 +6,7 @@ let previousAetherDir;
 let previousDatabasePath;
 let previousPersonalBudget;
 let previousExecutionBudget;
+let previousMaxPiWorkers;
 
 beforeEach(async () => {
 	const { mkdtemp } = await import("node:fs/promises");
@@ -15,12 +16,16 @@ beforeEach(async () => {
 	previousDatabasePath = process.env.AETHER_DB_PATH;
 	previousPersonalBudget = process.env.AETHER_TOKEN_BUDGET_PERSONAL;
 	previousExecutionBudget = process.env.AETHER_TOKEN_BUDGET_EXECUTION;
+	previousMaxPiWorkers = process.env.AETHER_MAX_PI_WORKERS;
 	testDataDir = await mkdtemp(join(tmpdir(), "aether-safety-"));
 	process.env.AETHER_DIR = testDataDir;
 	// Keep this test's 30k/70k accounting scenario independent of the user's
 	// configurable production defaults (which intentionally exceed 100k).
 	process.env.AETHER_TOKEN_BUDGET_PERSONAL = "30000";
 	process.env.AETHER_TOKEN_BUDGET_EXECUTION = "70000";
+	// Pin the worker-tree ceiling to the 3 the reservation scenario asserts,
+	// so the test does not inherit the production default of 6.
+	process.env.AETHER_MAX_PI_WORKERS = "3";
 	delete process.env.AETHER_DB_PATH;
 	vi.resetModules();
 	const database = await import("../dist/database.js");
@@ -39,6 +44,8 @@ afterEach(async () => {
 	else process.env.AETHER_TOKEN_BUDGET_PERSONAL = previousPersonalBudget;
 	if (previousExecutionBudget === undefined) delete process.env.AETHER_TOKEN_BUDGET_EXECUTION;
 	else process.env.AETHER_TOKEN_BUDGET_EXECUTION = previousExecutionBudget;
+	if (previousMaxPiWorkers === undefined) delete process.env.AETHER_MAX_PI_WORKERS;
+	else process.env.AETHER_MAX_PI_WORKERS = previousMaxPiWorkers;
 	if (testDataDir) await rm(testDataDir, { recursive: true, force: true });
 });
 
