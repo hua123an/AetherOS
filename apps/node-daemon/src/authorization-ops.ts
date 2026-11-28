@@ -9,7 +9,7 @@ import { evaluateCapabilityPolicy } from "./policy-engine.js";
 const LOCAL_OWNER = "local-user";
 const PI_WORKER = "pi-worker";
 const MANDATE_TTL_MS = 60 * 60 * 1000;
-const READ_CAPABILITIES = ["workspace.read", "memory.read", "system.memory.read", "web.read", "task.manage", "calendar.manage"];
+const READ_CAPABILITIES = ["workspace.read", "memory.read", "system.memory.read", "system.screen.capture", "system.ui.control", "web.read", "task.manage", "calendar.manage"];
 const mandateRevocationHandlers = new Map<string, Set<() => void>>();
 
 export type MandateOutcome = "completed" | "failed" | "cancelled";

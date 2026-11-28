@@ -22,7 +22,7 @@ test("workspace read tools and Pi grep/find/ls require a scoped grant and enforc
 		const mandateId = await security.beginExecutionMandate({ source: "test-read", cwd: workspace, objective: "inspect files", codingMode: false });
 		const root = await realpath(workspace);
 		const grants = security.listCapabilitySecurityRecords().grants.filter((grant) => grant.mandateId === mandateId && !grant.revokedAt);
-		assert.deepEqual(grants.map((grant) => grant.capability).sort(), ["calendar.manage", "memory.read", "system.memory.read", "task.manage", "web.read", "workspace.read"]);
+		assert.deepEqual(grants.map((grant) => grant.capability).sort(), ["calendar.manage", "memory.read", "system.memory.read", "system.screen.capture", "system.ui.control", "task.manage", "web.read", "workspace.read"]);
 		const tool = { name: "workspace_read_file", execute: async (_callId, params) => params.fail
 			? { content: [{ type: "text", text: "read failed" }], isError: true }
 			: { content: [{ type: "text", text: params.path }] } };
