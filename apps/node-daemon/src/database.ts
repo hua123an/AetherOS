@@ -101,10 +101,13 @@ CREATE TABLE IF NOT EXISTS capability_grants (
 	id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES execution_mandates(id) ON DELETE CASCADE,
 	principal_id TEXT NOT NULL REFERENCES security_principals(id), capability TEXT NOT NULL,
 	scope_path TEXT NOT NULL, constraints_json TEXT NOT NULL DEFAULT '{}', issuer_id TEXT NOT NULL,
-	issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT, revoke_reason TEXT,
-	UNIQUE(mandate_id, capability)
+	issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT, revoke_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_capability_grants_scope ON capability_grants(principal_id, capability, revoked_at, expires_at);
+-- A mandate holds one extension.invoke grant per installed extension root, and exactly one
+-- grant for every other capability.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_capability_grants_single ON capability_grants(mandate_id, capability) WHERE capability <> 'extension.invoke' AND revoked_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_capability_grants_extension_scope ON capability_grants(mandate_id, capability, scope_path) WHERE capability = 'extension.invoke' AND revoked_at IS NULL;
 CREATE TABLE IF NOT EXISTS action_authorizations (
 	id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES execution_mandates(id),
 	grant_id TEXT REFERENCES capability_grants(id), capability TEXT NOT NULL, action TEXT NOT NULL,
@@ -555,6 +558,35 @@ const NODE_MIGRATIONS: NodeMigration[] = [{
 		CREATE INDEX IF NOT EXISTS idx_memory_evolution_created ON memory_evolution_log(created_at DESC);
 		`);
 	},
+}, {
+	version: 24,
+	name: "extension-grant-per-scope",
+	apply(db) {
+		// Older databases carry a table-level UNIQUE(mandate_id, capability), which SQLite
+		// cannot drop in place. Rebuild the table once so a mandate that loads several
+		// extension roots can hold one extension.invoke grant per root.
+		const current = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='capability_grants'").get() as { sql?: string } | undefined;
+		if (current?.sql?.includes("UNIQUE(mandate_id, capability)")) {
+			db.exec(`CREATE TABLE capability_grants_rebuild (
+				id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES execution_mandates(id) ON DELETE CASCADE,
+				principal_id TEXT NOT NULL REFERENCES security_principals(id), capability TEXT NOT NULL,
+				scope_path TEXT NOT NULL, constraints_json TEXT NOT NULL DEFAULT '{}', issuer_id TEXT NOT NULL,
+				issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT, revoke_reason TEXT,
+				revision INTEGER NOT NULL DEFAULT 1, epoch INTEGER NOT NULL DEFAULT 1,
+				inherited_from_grant_id TEXT REFERENCES capability_grants(id)
+			);
+			INSERT INTO capability_grants_rebuild(id,mandate_id,principal_id,capability,scope_path,constraints_json,issuer_id,issued_at,expires_at,revoked_at,revoke_reason,revision,epoch,inherited_from_grant_id)
+				SELECT id,mandate_id,principal_id,capability,scope_path,constraints_json,issuer_id,issued_at,expires_at,revoked_at,revoke_reason,revision,epoch,inherited_from_grant_id FROM capability_grants;
+			DROP TABLE capability_grants;
+			ALTER TABLE capability_grants_rebuild RENAME TO capability_grants;
+			`);
+		}
+		db.exec(`CREATE INDEX IF NOT EXISTS idx_capability_grants_scope ON capability_grants(principal_id, capability, revoked_at, expires_at);
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_capability_grants_single ON capability_grants(mandate_id, capability) WHERE capability <> 'extension.invoke' AND revoked_at IS NULL;
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_capability_grants_extension_scope ON capability_grants(mandate_id, capability, scope_path) WHERE capability = 'extension.invoke' AND revoked_at IS NULL;
+			CREATE INDEX IF NOT EXISTS idx_capability_grants_inherited ON capability_grants(inherited_from_grant_id);
+			`);
+	},
 }];
 
 /** Create the legacy-compatible SQLite schema before daemon workers touch storage. */
@@ -563,7 +595,11 @@ export async function initializeNodeDatabase(): Promise<void> {
 	await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
 	const db = new DatabaseSync(databasePath);
 	try {
-		db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+		db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
+		// A migration may rebuild a table that other tables reference, so enforcement stays off
+		// for the whole run: PRAGMA foreign_keys is a no-op inside a transaction. The pragma
+		// comes back on after the commit, and foreign_key_check guards the migration itself.
+		db.exec("PRAGMA foreign_keys = OFF;");
 		db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
 			version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL
 		)`);
@@ -584,9 +620,14 @@ export async function initializeNodeDatabase(): Promise<void> {
 				appliedVersion = migration.version;
 			}
 			db.prepare("UPDATE runtime_metadata SET value=CAST(value AS INTEGER)+1,updated_at=? WHERE key='daemon_epoch'").run(new Date().toISOString());
+			const violations = db.prepare("PRAGMA foreign_key_check").all();
+			if (violations.length > 0) throw new Error(`Migration left ${violations.length} foreign key violation(s)`);
 			db.exec("COMMIT");
 		} catch (error) { db.exec("ROLLBACK"); throw error; }
-	} finally { db.close(); }
+	} finally {
+		try { db.exec("PRAGMA foreign_keys = ON;"); } catch { /* the connection may already be broken */ }
+		db.close();
+	}
 }
 
 /** Read the process incarnation assigned during database startup. */

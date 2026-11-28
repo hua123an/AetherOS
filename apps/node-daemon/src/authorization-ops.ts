@@ -37,6 +37,16 @@ function intersectDirectoryScopes(first: string, second: string): string | null 
 	return null;
 }
 
+/** Pick the narrowest grant whose scope contains the resource; a mandate may hold one per extension root. */
+function selectGrantForResource<T extends { scope_path: string }>(grants: T[], resource: string): T | undefined {
+	let selected: T | undefined;
+	for (const grant of grants) {
+		if (!containsPath(grant.scope_path, resource)) continue;
+		if (!selected || grant.scope_path.length > selected.scope_path.length) selected = grant;
+	}
+	return selected;
+}
+
 function audit(db: DatabaseSync, actorId: string, eventType: string, resourceId: string | null, details: Record<string, unknown>, now: string): void {
 	db.prepare("INSERT INTO security_audit(id, actor_id, event_type, resource_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
 		.run(randomUUID(), actorId, eventType, resourceId, JSON.stringify(details), now);
@@ -157,9 +167,13 @@ export async function grantMandateCapability(input: { mandateId: string; capabil
 			const scopeRelative = relative(mandate.workspace_root, scopePath);
 			if (isAbsolute(scopeRelative) || scopeRelative === ".." || scopeRelative.startsWith(`..${sep}`)) throw new Error("Capability grant scope must remain inside the mandate workspace");
 		}
-		const existing = db.prepare("SELECT scope_path FROM capability_grants WHERE mandate_id=? AND capability=? AND revoked_at IS NULL").get(input.mandateId, capability) as { scope_path: string } | undefined;
+		// extension.invoke is granted once per installed extension root so a mandate can run
+		// several extensions side by side; every other capability stays single-scope.
+		const existing = capability === "extension.invoke"
+			? db.prepare("SELECT scope_path FROM capability_grants WHERE mandate_id=? AND capability=? AND scope_path=? AND revoked_at IS NULL").get(input.mandateId, capability, scopePath) as { scope_path: string } | undefined
+			: db.prepare("SELECT scope_path FROM capability_grants WHERE mandate_id=? AND capability=? AND revoked_at IS NULL").get(input.mandateId, capability) as { scope_path: string } | undefined;
 		if (existing) {
-			if (existing.scope_path !== scopePath) throw new Error(`Mandate already has a different scope for ${input.capability}`);
+			if (capability !== "extension.invoke" && existing.scope_path !== scopePath) throw new Error(`Mandate already has a different scope for ${input.capability}`);
 			db.exec("COMMIT");
 			return;
 		}
@@ -200,9 +214,12 @@ export function authorizeAction(input: {
 		const resource = resolve(input.resource);
 		const scopeRelative = relative(mandate.workspace_root, resource);
 		const insideMandate = input.capability === "extension.invoke" || (!isAbsolute(scopeRelative) && scopeRelative !== ".." && !scopeRelative.startsWith(`..${sep}`));
-		const grant = db.prepare(`SELECT id, scope_path,constraints_json FROM capability_grants
-			WHERE mandate_id = ? AND principal_id = ? AND capability = ? AND revoked_at IS NULL AND expires_at > ?`)
-			.get(input.mandateId, mandate.principal_id, input.capability, now) as undefined | { id: string; scope_path: string; constraints_json: string };
+		const grant = selectGrantForResource(
+			db.prepare(`SELECT id, scope_path,constraints_json FROM capability_grants
+				WHERE mandate_id = ? AND principal_id = ? AND capability = ? AND revoked_at IS NULL AND expires_at > ?`)
+				.all(input.mandateId, mandate.principal_id, input.capability, now) as Array<{ id: string; scope_path: string; constraints_json: string }>,
+			resource,
+		);
 		const decision = evaluateCapabilityPolicy({
 			mandate: { state: mandate.state, expiresAt: mandate.expires_at, workspaceRoot: mandate.workspace_root },
 			grant: grant ? { scopePath: grant.scope_path, constraints: JSON.parse(grant.constraints_json) as Record<string, unknown> } : undefined,
