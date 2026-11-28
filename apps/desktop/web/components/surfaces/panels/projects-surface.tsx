@@ -66,93 +66,48 @@ const matchingInstances = normalizedSearch && !workspaceMatches
 return matchingInstances.length > 0 ? [[cwd, matchingInstances] as const] : [];
 });
 return (
-		<div style={{ flex: 1, height: "100%", overflowY: "auto", padding: "24px 32px", background: "var(--bg)", color: "var(--text)" }}>
-			{/* Top Hero Bar */}
-			<div
-				style={{
-					background: "var(--bg-elevated)",
-					border: "1px solid var(--border)",
-					borderRadius: 14,
-					padding: "20px 24px",
-					marginBottom: 20,
-					display: "flex",
-					alignItems: "center",
-					justifyContent: "space-between",
-					boxShadow: "var(--shadow-soft)",
-				}}
-			>
-				<div>
-					<div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-						<div
-							style={{
-								width: 32,
-								height: 32,
-								borderRadius: 8,
-								background: "var(--accent-soft)",
-								color: "var(--accent)",
-								display: "flex",
-								alignItems: "center",
-								justifyContent: "center",
-							}}
-						>
-							<Folder size={18} />
-						</div>
-						<h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "var(--text)" }}>
-							正在进行的项目工程 (Projects & Workspaces)
-						</h2>
+		<div className="goals-page">
+			<div className="goals-container" style={{ maxWidth: 1040 }}>
+				{/* Editorial Header */}
+				<header className="goals-header">
+					<div className="goals-title-group">
+						<h1 className="goals-title">项目</h1>
+						<span className="goals-summary">
+							{groups.length} 个工作区 · {groups.reduce((sum, [, list]) => sum + list.length, 0)} 个会话
+						</span>
 					</div>
-					<p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--text-secondary)" }}>
-						多工作空间与工程上下文隔离 · 自动代码审查与会话溯源 · 随时无缝切换到任意工程进行研发
-					</p>
-				</div>
-				<div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-					<button
-						type="button"
-						style={{
-							height: 34,
-							padding: "0 14px",
-							fontSize: 12.5,
-							fontWeight: 600,
-							borderRadius: 8,
-							border: "none",
-							background: "var(--accent)",
-							color: "var(--accent-contrast, #ffffff)",
-							cursor: "pointer",
-							display: "flex",
-							alignItems: "center",
-							gap: 6,
-						}}
-						onClick={onSelectProjectFolder}
-					>
-						<FolderPlus size={14} />
-						<span>打开新工程目录</span>
-					</button>
-				</div>
-			</div>
+					<div className="goals-header-controls">
+						<input
+							type="text"
+							placeholder="过滤项目路径或名称…"
+							value={search}
+							onChange={(e) => setSearch(e.target.value)}
+							style={{
+								width: 220,
+								height: 32,
+								background: "var(--bg-subtle)",
+								border: "1px solid var(--border)",
+								borderRadius: 9,
+								padding: "0 11px",
+								color: "var(--text)",
+								fontSize: 12.5,
+								outline: "none",
+							}}
+						/>
+						<button
+							type="button"
+							className="goals-primary-btn"
+							style={{ height: 32 }}
+							onClick={onSelectProjectFolder}
+						>
+							<FolderPlus size={14} />
+							<span>打开工程目录</span>
+						</button>
+					</div>
+				</header>
 
-			{/* Filter Search Input */}
-			<div style={{ marginBottom: 18, maxWidth: 360 }}>
-				<input
-					type="text"
-					placeholder="过滤项目路径或名称..."
-					value={search}
-					onChange={(e) => setSearch(e.target.value)}
-					style={{
-						width: "100%",
-						background: "var(--bg-elevated)",
-						border: "1px solid var(--border)",
-						borderRadius: 8,
-						padding: "8px 12px",
-						color: "var(--text)",
-						fontSize: 13,
-						outline: "none",
-						boxShadow: "var(--shadow-soft)",
-					}}
-				/>
-			</div>
-
-			{/* Project Cards Grid */}
-			<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(360px, 1fr))", gap: 16 }}>
+				{/* Project Cards Grid */}
+				<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(340px, 100%), 1fr))", gap: 14 }}>
 				{groups.map(([cwd, instances]) => {
 					const parts = cwd.split(/[/\\]/).filter(Boolean);
 					const folderName = parts[parts.length - 1] || cwd;
@@ -259,6 +214,7 @@ return (
 								{instances.slice(0, 3).map((inst) => (
 									<button
 										key={inst.id}
+										className="project-session-link"
 										type="button"
 onClick={() => onOpenProject(inst.id)}
 										style={{
@@ -338,6 +294,7 @@ onClick={() => onOpenProject(inst.id)}
 <p style={{ margin: 0, fontSize: 14 }}>{normalizedSearch ? `没有匹配“${search.trim()}”的项目或会话` : "暂无项目，点击右上角“打开新工程目录”开始！"}</p>
 					</div>
 				)}
+			</div>
 			</div>
 		</div>
 	);

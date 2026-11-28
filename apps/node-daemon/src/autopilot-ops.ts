@@ -202,10 +202,17 @@ function openWorkerDatabase(readOnly = false): DatabaseSync {
 	db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
 	return db;
 }
+let publishAutoPilotTask: ((task: AutoPilotTask) => void) | undefined;
+
+export function setAutoPilotTaskPublisher(publish: (task: AutoPilotTask) => void): void {
+	publishAutoPilotTask = publish;
+}
+
 async function persist(task: AutoPilotTask): Promise<void> {
 	task.updatedAt = new Date().toISOString();
 	const db = openWorkerDatabase();
 	try { saveSuperagentWorkerRun(db, task); } finally { db.close(); }
+	publishAutoPilotTask?.(task);
 }
 async function load(taskId: string): Promise<AutoPilotTask | null> {
 	if (!validId(taskId)) throw new Error("taskId must be a UUID");

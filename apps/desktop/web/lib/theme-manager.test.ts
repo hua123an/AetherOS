@@ -6,8 +6,6 @@ import {
 	resolveEffectiveMode,
 	defaultFlavorForMode,
 	THEME_MODE_STORAGE_KEY,
-	THEME_FLAVOR_STORAGE_KEY,
-	THEME_PRESETS,
 } from "./theme-manager";
 
 describe("ThemeManager", () => {
@@ -66,45 +64,31 @@ describe("ThemeManager", () => {
 		expect(resolveEffectiveMode("light")).toBe("light");
 	});
 
-	it("returns default flavors accurately", () => {
+	it("keeps the fixed default flavor attribute per mode", () => {
 		expect(defaultFlavorForMode("dark")).toBe("dark-default");
 		expect(defaultFlavorForMode("light")).toBe("light-default");
 	});
 
-	it("initializes with light theme by default when storage is empty", () => {
-		const config = getStoredThemeConfig();
-		expect(config.mode).toBe("light");
-		expect(config.flavor).toBe("light-default");
+	it("initializes with light mode by default when storage is empty", () => {
+		expect(getStoredThemeConfig()).toEqual({ mode: "light" });
 	});
 
-	it("applies theme to DOM root and updates localStorage", () => {
-		setThemeConfig({ mode: "dark", flavor: "dark-oled" });
+	it("applies the dark theme to the DOM root and persists the mode", () => {
+		setThemeConfig({ mode: "dark" });
 
 		expect(domAttrs["data-theme"]).toBe("dark");
-		expect(domAttrs["data-theme-flavor"]).toBe("dark-oled");
 		expect(classList.has("dark")).toBe(true);
 		expect(classList.has("light")).toBe(false);
 		expect(store[THEME_MODE_STORAGE_KEY]).toBe("dark");
-		expect(store[THEME_FLAVOR_STORAGE_KEY]).toBe("dark-oled");
 	});
 
-	it("switches to light mode with a light flavor", () => {
-		setThemeConfig({ mode: "light", flavor: "light-warm" });
+	it("switches back to light with the light default flavor", () => {
+		setThemeConfig({ mode: "dark" });
+		setThemeConfig({ mode: "light" });
 
 		expect(domAttrs["data-theme"]).toBe("light");
-		expect(domAttrs["data-theme-flavor"]).toBe("light-warm");
 		expect(classList.has("light")).toBe(true);
 		expect(classList.has("dark")).toBe(false);
-	});
-
-	it("auto-corrects mismatched flavor when mode changes", () => {
-		setThemeConfig({ mode: "dark", flavor: "dark-tokyo" });
-		expect(domAttrs["data-theme-flavor"]).toBe("dark-tokyo");
-
-		// Switch to light mode without specifying flavor -> should fallback to light-default
-		setThemeConfig({ mode: "light" });
-		expect(domAttrs["data-theme"]).toBe("light");
-		expect(domAttrs["data-theme-flavor"]).toBe("light-default");
 	});
 
 	it("toggleThemeMode cleanly toggles between dark and light", () => {
@@ -116,28 +100,10 @@ describe("ThemeManager", () => {
 		expect(domAttrs["data-theme"]).toBe("dark");
 	});
 
-	it("smart-pairs Claude warm light and dark themes on mode toggle", () => {
-		setThemeConfig({ mode: "light", flavor: "light-warm" });
-		expect(domAttrs["data-theme-flavor"]).toBe("light-warm");
-
-		// Switch to dark without specifying flavor -> should smartly pair to dark-warm
-		setThemeConfig({ mode: "dark" });
+	it("follows the system preference when mode is system", () => {
+		// matchMedia in this fixture always reports dark.
+		setThemeConfig({ mode: "system" });
 		expect(domAttrs["data-theme"]).toBe("dark");
-		expect(domAttrs["data-theme-flavor"]).toBe("dark-warm");
-
-		// Switch back to light -> should smartly pair back to light-warm
-		setThemeConfig({ mode: "light" });
-		expect(domAttrs["data-theme"]).toBe("light");
-		expect(domAttrs["data-theme-flavor"]).toBe("light-warm");
-	});
-
-	it("defines all 8 presets with required properties", () => {
-		expect(THEME_PRESETS.length).toBe(8);
-		for (const preset of THEME_PRESETS) {
-			expect(preset.id).toBeDefined();
-			expect(preset.name).toBeDefined();
-			expect(preset.swatches.bg).toMatch(/^#[0-9a-fA-F]{6}$/);
-			expect(preset.swatches.accent).toMatch(/^#[0-9a-fA-F]{6}$/);
-		}
+		expect(store[THEME_MODE_STORAGE_KEY]).toBe("system");
 	});
 });

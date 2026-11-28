@@ -22,7 +22,7 @@ vi.mock("react", async (importOriginal) => {
 
 vi.mock("../../../../lib/theme-manager", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../../../../lib/theme-manager")>();
-	return { ...actual, useTheme: () => ({ mode: "system", flavor: "light-nord", effectiveMode: "light", setMode: vi.fn(), setTheme: vi.fn() }) };
+	return { ...actual, useTheme: () => ({ mode: "system", effectiveMode: "light", setMode: vi.fn(), toggle: vi.fn() }) };
 });
 
 const renderGeneral = () => renderToStaticMarkup(createElement(GeneralTab));
@@ -38,14 +38,17 @@ describe("settings information hierarchy", () => {
 		expect(html).not.toMatch(/<details[^>]*open=/);
 	});
 
-	it("retains all eight palettes without a full-page theme gallery", () => {
+	it("offers only the three display modes, with no palette gallery", () => {
 		const html = renderGeneral();
-		expect(html.match(/class="settings-palette-option"/g)).toHaveLength(8);
-		expect(html).toContain("主题配色");
-		expect(html).toContain("极光冰蓝");
+		expect(html).not.toContain("主题配色");
+		expect(html).not.toContain("settings-palette-option");
+		expect(html).not.toContain("极光冰蓝");
 		expect(html).not.toContain("theme-flavor-preview");
 		expect(html).not.toContain("Appearance &amp; Theme");
 		expect(html).toContain('role="group" aria-label="显示模式"');
+		expect(html).toContain("跟随系统");
+		expect(html).toContain("浅色");
+		expect(html).toContain("深色");
 		expect(html).toContain('aria-pressed="true"');
 	});
 
@@ -84,7 +87,7 @@ describe("settings information hierarchy", () => {
 
 	it("opens installed skills by default, while keeping MCP, market and repository tabs", () => {
 		const noop = () => {};
-		const html = renderToStaticMarkup(createElement(ExtensionsTab, { onUseSkill: noop, onConfigureMcp: noop, onInstallPackage: noop, onRemoveMcp: noop }));
+		const html = renderToStaticMarkup(createElement(ExtensionsTab, { onUseSkill: noop, onInstallPackage: noop }));
 		expect(html).toContain("已安装技能");
 		expect(html).toMatch(/class="segmented-pill-btn active"[^>]*>[\s\S]*?技能库/);
 		expect(html).toContain("MCP 服务");
@@ -94,19 +97,21 @@ describe("settings information hierarchy", () => {
 	});
 
 	it("keeps every settings destination including security reachable and selected", () => {
-		for (const tab of ["general", "persona", "models", "extensions", "security", "lan", "about"] as SettingsTabId[]) {
+		for (const tab of ["general", "persona", "models", "extensions", "security", "data", "lan", "about"] as SettingsTabId[]) {
 			const html = renderToStaticMarkup(createElement(SettingsSidebar, { activeTab: tab, onSelectTab: () => {} }));
 			expect(html.match(/role="tab"/g)).toHaveLength(8);
 			expect(html.match(/aria-selected="true"/g)).toHaveLength(1);
 			expect(html).toContain("安全与认证");
+			expect(html).toContain("数据保留");
 			expect(html).toContain("局域网遥控");
 			expect(html).toContain("关于与诊断");
+			expect(html).not.toContain("执行底座");
 		}
 	});
 
 	it("keeps diagnostics collapsed on the about page rather than filling the initial view", () => {
 		const html = renderToStaticMarkup(createElement(AboutTab));
-		expect(html).toContain("关于 OpenPI");
+		expect(html).toContain("关于 AetherOS");
 		expect(html).toContain("高级与诊断");
 		expect(html).toContain('aria-expanded="false"');
 		expect(html).not.toContain("检查内核更新");

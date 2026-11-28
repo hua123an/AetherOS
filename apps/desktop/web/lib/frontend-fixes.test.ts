@@ -26,8 +26,8 @@ describe("frontend fixes", () => {
   });
 
   it("uses the real workspace basename and an explicit fallback", () => {
-    expect(projectNameFromWorkspace("/work/OpenPI")).toBe("OpenPI");
-    expect(projectNameFromWorkspace("C:\\work\\OpenPI")).toBe("OpenPI");
+    expect(projectNameFromWorkspace("/work/AetherOS")).toBe("AetherOS");
+    expect(projectNameFromWorkspace("C:\\work\\AetherOS")).toBe("AetherOS");
     expect(projectNameFromWorkspace(undefined)).toBe("未指定项目");
   });
 

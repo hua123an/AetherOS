@@ -20,6 +20,11 @@
 	min-width: 0;
 }
 .message-document > svg { flex-shrink: 0; }
+.message-session-ref {
+	border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+	background: color-mix(in srgb, var(--accent) 7%, var(--bg-elevated));
+}
+.message-session-ref > svg { color: var(--accent); }
 .message-document-name { min-width: 0; overflow-wrap: anywhere; }
 .message-document-status {
 	margin-left: auto;

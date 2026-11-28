@@ -1,0 +1,1405 @@
+/* Aether Desktop Pet — Multi-Pose Anime Gemini Companion */
+
+.aether-pet-stage {
+	width: 100%;
+	height: 100%;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 4px;
+	padding-bottom: 6px;
+	background: transparent;
+	user-select: none;
+	overflow: visible;
+}
+
+/* ── Floating Status Pill ─────────────────────────────────────────────────── */
+.aether-pet-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	height: 24px;
+	max-width: 192px;
+	padding: 0 6px 0 8px;
+	border-radius: 999px;
+	background: rgba(255, 255, 255, 0.92);
+	border: 1px solid rgba(15, 23, 42, 0.10);
+	box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+	backdrop-filter: blur(12px);
+	color: #111827;
+	font-size: 11px;
+	font-weight: 500;
+	opacity: 0;
+	transform: translateY(4px) scale(0.96);
+	pointer-events: none;
+	transition: opacity 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+	-webkit-app-region: no-drag;
+}
+
+[data-theme="dark"] .aether-pet-pill {
+	background: rgba(24, 28, 34, 0.92);
+	border-color: rgba(255, 255, 255, 0.12);
+	color: #f3f5f8;
+	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.aether-pet-pill.is-visible {
+	opacity: 1;
+	transform: translateY(0) scale(1);
+	pointer-events: auto;
+}
+
+.aether-pet-dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: #7c3aed;
+	flex-shrink: 0;
+}
+
+.aether-pet-dot.is-thinking {
+	background: #6366f1;
+	animation: pet-dot-pulse 1.1s ease-in-out infinite;
+}
+
+.aether-pet-dot.is-reading {
+	background: #38bdf8;
+	animation: pet-dot-pulse 1.2s ease-in-out infinite;
+}
+
+.aether-pet-dot.is-working {
+	background: #0284c7;
+	animation: pet-dot-pulse 0.8s ease-in-out infinite;
+}
+
+.aether-pet-dot.is-done,
+.aether-pet-dot.is-greeting {
+	background: #10b981;
+}
+
+.aether-pet-dot.is-surprised {
+	background: #f59e0b;
+	animation: pet-dot-pulse 0.65s ease-in-out infinite;
+}
+
+.aether-pet-dot.is-sleepy {
+	background: #a78bfa;
+	opacity: 0.65;
+}
+
+.aether-pet-label {
+	flex: 1 1 auto;
+	min-width: 0;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.aether-pet-mini-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 17px;
+	height: 17px;
+	border: none;
+	border-radius: 999px;
+	background: transparent;
+	color: inherit;
+	opacity: 0.58;
+	cursor: pointer;
+	flex-shrink: 0;
+	transition: opacity 120ms ease, background 120ms ease;
+	-webkit-app-region: no-drag;
+}
+
+.aether-pet-mini-btn:hover {
+	opacity: 1;
+	background: rgba(127, 127, 127, 0.16);
+}
+
+/* ── Draggable Multi-Pose Figure Container ────────────────────────────────── */
+.aether-pet-figure-wrap {
+	position: relative;
+	width: 172px;
+	height: 224px;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: flex-end;
+	cursor: pointer;
+	-webkit-app-region: no-drag;
+}
+
+.aether-pet-stage.is-dragging .aether-pet-figure-wrap {
+	cursor: grabbing;
+}
+
+.aether-pet-sprite-stack {
+	position: relative;
+	z-index: 2;
+	width: 164px;
+	height: 214px;
+	display: grid;
+	place-items: end center;
+	pointer-events: none;
+	transform-origin: center bottom;
+}
+
+.aether-pet-figure-wrap:hover .aether-pet-sprite-stack {
+	animation: pet-breathe 3.6s ease-in-out infinite;
+}
+
+.aether-pet-sprite {
+	grid-area: 1 / 1;
+	max-width: 164px;
+	height: 212px;
+	width: auto;
+	object-fit: contain;
+	object-position: center bottom;
+	opacity: 0;
+	transform: scale(0.985);
+	filter: drop-shadow(0 8px 14px rgba(15, 23, 42, 0.22));
+	transition: opacity 200ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+	pointer-events: none;
+}
+
+.aether-pet-sprite.is-active {
+	opacity: 1;
+	transform: scale(1);
+}
+
+.aether-pet-ground-shadow {
+	position: relative;
+	z-index: 1;
+	width: 58px;
+	height: 8px;
+	margin-top: -6px;
+	border-radius: 50%;
+	background: rgba(15, 23, 42, 0.24);
+	filter: blur(3px);
+}
+
+.aether-pet-figure-wrap:hover .aether-pet-ground-shadow,
+.aether-pet-stage.is-working .aether-pet-ground-shadow {
+	animation: pet-shadow-breathe 3.6s ease-in-out infinite;
+}
+
+/* Ambient starlight aura behind figure */
+.aether-pet-aura {
+	position: absolute;
+	left: 50%;
+	top: 52%;
+	width: 128px;
+	height: 128px;
+	transform: translate(-50%, -50%);
+	border-radius: 50%;
+	opacity: 0;
+	pointer-events: none;
+	z-index: 0;
+	transition: opacity 240ms ease;
+}
+
+.aether-pet-stage.is-thinking .aether-pet-aura {
+	opacity: 0.72;
+	background: radial-gradient(circle, rgba(167, 139, 250, 0.32) 0%, rgba(99, 102, 241, 0.14) 55%, transparent 74%);
+	animation: pet-aura-pulse 2s ease-in-out infinite;
+}
+
+.aether-pet-stage.is-working .aether-pet-aura {
+	opacity: 0.85;
+	background: radial-gradient(circle, rgba(56, 189, 248, 0.34) 0%, rgba(129, 140, 248, 0.14) 55%, transparent 74%);
+	animation: pet-aura-pulse 1.2s ease-in-out infinite;
+}
+
+/* State motion on sprite stack */
+.aether-pet-stage.is-thinking .aether-pet-sprite-stack,
+.aether-pet-stage.is-reading .aether-pet-sprite-stack {
+	animation: pet-think-sway 2.6s ease-in-out infinite;
+}
+
+.aether-pet-stage.is-working .aether-pet-sprite-stack {
+	animation: pet-work-bob 1.1s ease-in-out infinite;
+}
+
+.aether-pet-stage.is-sleepy .aether-pet-sprite-stack {
+	transform: translateY(1px);
+	opacity: 0.96;
+}
+
+.aether-pet-stage.is-surprised .aether-pet-sprite-stack {
+	animation: pet-startle 0.42s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.aether-pet-stage.is-done .aether-pet-sprite-stack,
+.aether-pet-stage.is-greeting .aether-pet-sprite-stack {
+	animation: pet-happy-hop 0.62s cubic-bezier(0.22, 1, 0.36, 1) 2;
+}
+
+/* Sleepy floating Zzz */
+.aether-pet-zzz {
+	position: absolute;
+	top: 6px;
+	right: 12px;
+	z-index: 3;
+	display: flex;
+	gap: 3px;
+	font-family: var(--font);
+	font-weight: 700;
+	color: #8b5cf6;
+	text-shadow: 0 2px 6px rgba(255, 255, 255, 0.85);
+	pointer-events: none;
+}
+
+.aether-pet-zzz span:first-child {
+	font-size: 11px;
+	opacity: 0.78;
+}
+
+.aether-pet-zzz span:last-child {
+	font-size: 15px;
+	transform: translateY(-3px);
+}
+
+/* Surprised alert badge */
+.aether-pet-alert {
+	position: absolute;
+	top: 4px;
+	right: 18px;
+	z-index: 3;
+	width: 20px;
+	height: 20px;
+	border-radius: 999px;
+	background: #f59e0b;
+	color: #ffffff;
+	font-size: 13px;
+	font-weight: 800;
+	display: grid;
+	place-items: center;
+	box-shadow: 0 3px 10px rgba(245, 158, 11, 0.4);
+	animation: pet-startle 0.42s cubic-bezier(0.22, 1, 0.36, 1) 1;
+	pointer-events: none;
+}
+
+/* Thinking floating bubble dots */
+.aether-pet-thought {
+	position: absolute;
+	top: 8px;
+	right: 12px;
+	z-index: 3;
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	padding: 4px 7px;
+	border-radius: 999px;
+	background: rgba(255, 255, 255, 0.92);
+	border: 1px solid rgba(124, 58, 237, 0.24);
+	box-shadow: 0 3px 10px rgba(15, 23, 42, 0.10);
+	pointer-events: none;
+}
+
+[data-theme="dark"] .aether-pet-thought {
+	background: rgba(24, 28, 34, 0.92);
+	border-color: rgba(167, 139, 250, 0.32);
+}
+
+.aether-pet-thought span {
+	width: 4px;
+	height: 4px;
+	border-radius: 50%;
+	background: #7c3aed;
+	animation: pet-thought-dot 1.1s ease-in-out infinite;
+}
+
+[data-theme="dark"] .aether-pet-thought span {
+	background: #c4b5fd;
+}
+
+.aether-pet-thought span:nth-child(2) { animation-delay: 0.18s; }
+.aether-pet-thought span:nth-child(3) { animation-delay: 0.36s; }
+
+/* Celebration / poke stars */
+.aether-pet-stars {
+	position: absolute;
+	inset: 0;
+	z-index: 3;
+	pointer-events: none;
+}
+
+.pet-star {
+	position: absolute;
+	animation: pet-star-float 0.85s ease-out infinite;
+}
+
+.pet-star-1 {
+	top: 12px;
+	left: 14px;
+}
+
+.pet-star-2 {
+	top: 28px;
+	right: 12px;
+	animation-delay: 0.22s;
+}
+
+@keyframes pet-breathe {
+	0%, 100% { transform: translateY(0) scale(1, 1); }
+	50% { transform: translateY(-4px) scale(1.008, 1.015); }
+}
+
+@keyframes pet-shadow-breathe {
+	0%, 100% { transform: scaleX(1); opacity: 0.24; }
+	50% { transform: scaleX(0.86); opacity: 0.14; }
+}
+
+@keyframes pet-think-sway {
+	0%, 100% { transform: translateY(0) rotate(-1deg); }
+	50% { transform: translateY(-3.5px) rotate(1.4deg); }
+}
+
+@keyframes pet-work-bob {
+	0%, 100% { transform: translateY(0); }
+	50% { transform: translateY(-2.5px); }
+}
+
+@keyframes pet-happy-hop {
+	0%, 100% { transform: translateY(0) scale(1, 1); }
+	35% { transform: translateY(-10px) scale(0.98, 1.03); }
+	70% { transform: translateY(1px) scale(1.03, 0.97); }
+}
+
+@keyframes pet-aura-pulse {
+	0%, 100% { transform: translate(-50%, -50%) scale(0.92); opacity: 0.55; }
+	50% { transform: translate(-50%, -50%) scale(1.1); opacity: 0.9; }
+}
+
+@keyframes pet-thought-dot {
+	0%, 80%, 100% { transform: translateY(0); opacity: 0.45; }
+	40% { transform: translateY(-3px); opacity: 1; }
+}
+
+@keyframes pet-star-float {
+	0% { transform: translateY(4px) scale(0.6) rotate(0deg); opacity: 0; }
+	45% { opacity: 1; }
+	100% { transform: translateY(-10px) scale(1.06) rotate(24deg); opacity: 0; }
+}
+
+@keyframes pet-dot-pulse {
+	0%, 100% { opacity: 1; }
+	50% { opacity: 0.35; }
+}
+
+@keyframes pet-sleepy-sway {
+	0%, 100% { transform: translateY(0) rotate(-1.6deg); }
+	50% { transform: translateY(2px) rotate(1.6deg); }
+}
+
+@keyframes pet-startle {
+	0% { transform: translateY(0) scale(1); }
+	35% { transform: translateY(-12px) scale(1.04, 0.96); }
+	70% { transform: translateY(1px) scale(0.98, 1.02); }
+	100% { transform: translateY(0) scale(1); }
+}
+
+@keyframes pet-zzz-float {
+	0% { transform: translateY(4px) scale(0.75); opacity: 0; }
+	45% { opacity: 0.95; }
+	100% { transform: translateY(-12px) scale(1.05); opacity: 0; }
+}
+
+
+/* ── Ambient Desktop Companion (Pillar 3: Windowless OS Layer) ────────────── */
+
+.aether-pet-stage.is-expanded {
+	align-items: flex-end;
+	justify-content: flex-end;
+	padding: 8px 10px 6px;
+	gap: 8px;
+}
+
+.aether-pet-stage.is-drag-file .aether-pet-aura {
+	transform: translate(-50%, -50%) scale(1.18);
+	opacity: 1;
+}
+
+.aether-pet-figure-wrap.is-compact-anchor {
+	width: 124px;
+	height: 146px;
+	flex-shrink: 0;
+}
+
+.aether-pet-figure-wrap.is-compact-anchor .aether-pet-sprite-stack {
+	width: 118px;
+	height: 138px;
+}
+
+.aether-pet-figure-wrap.is-compact-anchor .aether-pet-sprite {
+	height: 138px;
+	object-fit: contain;
+}
+
+.aether-companion-card {
+	width: 100%;
+	flex: 1 1 auto;
+	min-height: 0;
+	max-height: 316px;
+	display: flex;
+	flex-direction: column;
+	border-radius: 16px;
+	background: rgba(255, 255, 255, 0.94);
+	border: 1px solid rgba(15, 23, 42, 0.12);
+	box-shadow: 0 16px 40px rgba(15, 23, 42, 0.22), 0 2px 8px rgba(15, 23, 42, 0.08);
+	backdrop-filter: blur(22px) saturate(160%);
+	-webkit-backdrop-filter: blur(22px) saturate(160%);
+	color: #111827;
+	overflow: hidden;
+	user-select: text;
+	-webkit-user-select: text;
+	-webkit-app-region: no-drag;
+	animation: companion-bloom 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-theme="dark"] .aether-companion-card {
+	background: rgba(22, 26, 33, 0.94);
+	border-color: rgba(255, 255, 255, 0.13);
+	box-shadow: 0 18px 44px rgba(0, 0, 0, 0.58), 0 2px 8px rgba(0, 0, 0, 0.35);
+	color: #f3f5f8;
+}
+
+@keyframes companion-bloom {
+	from { opacity: 0; transform: translateY(10px) scale(0.96); }
+	to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.aether-companion-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 9px 12px;
+	border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+	flex-shrink: 0;
+}
+
+[data-theme="dark"] .aether-companion-head {
+	border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+.aether-companion-identity {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	font-size: 12.5px;
+}
+
+.aether-companion-status {
+	font-size: 11px;
+	opacity: 0.65;
+}
+
+.aether-companion-tools {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+}
+
+.aether-companion-icon-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	border: 0;
+	border-radius: 7px;
+	background: transparent;
+	color: inherit;
+	opacity: 0.72;
+	font-size: 12px;
+	cursor: pointer;
+	transition: background-color 120ms ease, opacity 120ms ease;
+}
+
+.aether-companion-icon-btn:hover,
+.aether-companion-icon-btn.active {
+	opacity: 1;
+	background: rgba(127, 127, 127, 0.16);
+}
+
+.aether-companion-body {
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	padding: 10px 13px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	font-size: 12.5px;
+	line-height: 1.55;
+}
+
+.aether-companion-cue {
+	font-size: 11.5px;
+	padding: 5px 9px;
+	border-radius: 8px;
+	background: rgba(127, 127, 127, 0.1);
+	opacity: 0.85;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.aether-companion-murmur {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 11.5px;
+	color: #0f766e;
+	background: rgba(15, 118, 110, 0.1);
+	padding: 5px 9px;
+	border-radius: 8px;
+}
+
+[data-theme="dark"] .aether-companion-murmur {
+	color: #2dd4bf;
+	background: rgba(45, 212, 191, 0.12);
+}
+
+.aether-companion-reply .md {
+	font-size: 12.5px;
+	line-height: 1.56;
+	gap: 0.55em;
+}
+
+.aether-companion-welcome {
+	font-size: 12.5px;
+	opacity: 0.75;
+	padding: 6px 2px;
+}
+
+.aether-companion-choices {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	padding-top: 2px;
+}
+
+.aether-companion-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 4px 9px;
+	border-radius: 999px;
+	border: 1px solid rgba(15, 118, 110, 0.28);
+	background: rgba(15, 118, 110, 0.08);
+	color: #0f766e;
+	font-size: 11.5px;
+	font-weight: 550;
+	cursor: pointer;
+	transition: all 120ms ease;
+}
+
+[data-theme="dark"] .aether-companion-chip {
+	border-color: rgba(45, 212, 191, 0.3);
+	background: rgba(45, 212, 191, 0.12);
+	color: #5eead4;
+}
+
+.aether-companion-chip:hover,
+.aether-companion-chip.recommended {
+	background: #0f766e;
+	color: #ffffff;
+	border-color: #0f766e;
+}
+
+[data-theme="dark"] .aether-companion-chip:hover,
+[data-theme="dark"] .aether-companion-chip.recommended {
+	background: #2dd4bf;
+	color: #0a1414;
+	border-color: #2dd4bf;
+}
+
+.aether-companion-error {
+	font-size: 11.5px;
+	color: #dc2626;
+	background: rgba(220, 38, 38, 0.1);
+	padding: 5px 8px;
+	border-radius: 8px;
+}
+
+.aether-companion-steer-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	padding: 5px 12px;
+	border-top: 1px solid rgba(127, 127, 127, 0.12);
+}
+
+.aether-companion-steer-pill,
+.aether-companion-stop-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 3px 8px;
+	border-radius: 999px;
+	border: 1px solid rgba(127, 127, 127, 0.22);
+	background: transparent;
+	color: inherit;
+	font-size: 11px;
+	cursor: pointer;
+}
+
+.aether-companion-stop-btn {
+	color: #ef4444;
+	border-color: rgba(239, 68, 68, 0.3);
+}
+
+.aether-companion-file-chip {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	margin: 0 10px 6px;
+	padding: 4px 8px;
+	border-radius: 7px;
+	font-size: 11px;
+	background: rgba(15, 118, 110, 0.12);
+}
+
+.aether-companion-file-chip button {
+	border: 0;
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+	display: inline-flex;
+}
+
+.aether-companion-input-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 8px 10px;
+	border-top: 1px solid rgba(15, 23, 42, 0.08);
+	flex-shrink: 0;
+}
+
+[data-theme="dark"] .aether-companion-input-row {
+	border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+.aether-companion-input-row input {
+	flex: 1;
+	min-width: 0;
+	border: 1px solid rgba(127, 127, 127, 0.22);
+	border-radius: 9px;
+	background: rgba(127, 127, 127, 0.07);
+	color: inherit;
+	font-family: inherit;
+	font-size: 12.5px;
+	padding: 6px 10px;
+	outline: none;
+}
+
+.aether-companion-input-row input:focus {
+	border-color: #0f766e;
+}
+
+[data-theme="dark"] .aether-companion-input-row input:focus {
+	border-color: #2dd4bf;
+}
+
+.aether-companion-send {
+	width: 30px;
+	height: 30px;
+	border: 0;
+	border-radius: 9px;
+	background: #0f766e;
+	color: #ffffff;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	cursor: pointer;
+	flex-shrink: 0;
+}
+
+[data-theme="dark"] .aether-companion-send {
+	background: #2dd4bf;
+	color: #0a1414;
+}
+
+.aether-companion-send:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+
+
+/* ── Real macOS Ambient Perception Strip ────────────────────────────────── */
+
+.aether-companion-card {
+	max-height: 382px;
+}
+
+.aether-ambient-bar {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	flex-wrap: wrap;
+	padding: 6px 10px;
+	border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+	background: rgba(15, 23, 42, 0.025);
+	flex-shrink: 0;
+}
+
+[data-theme="dark"] .aether-ambient-bar {
+	border-bottom-color: rgba(255, 255, 255, 0.07);
+	background: rgba(255, 255, 255, 0.03);
+}
+
+.aether-ambient-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	max-width: 240px;
+	padding: 3px 8px;
+	border-radius: 999px;
+	border: 1px solid rgba(127, 127, 127, 0.24);
+	background: transparent;
+	color: inherit;
+	opacity: 0.72;
+	font-size: 11px;
+	font-weight: 550;
+	cursor: pointer;
+	transition: all 120ms ease;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.aether-ambient-pill span {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.aether-ambient-pill:hover {
+	opacity: 1;
+}
+
+.aether-ambient-pill.is-on {
+	opacity: 1;
+	border-color: rgba(15, 118, 110, 0.34);
+	background: rgba(15, 118, 110, 0.11);
+	color: #0f766e;
+}
+
+[data-theme="dark"] .aether-ambient-pill.is-on {
+	border-color: rgba(45, 212, 191, 0.35);
+	background: rgba(45, 212, 191, 0.14);
+	color: #5eead4;
+}
+
+.aether-ambient-dot {
+	width: 5px;
+	height: 5px;
+	border-radius: 50%;
+	background: currentColor;
+	flex-shrink: 0;
+}
+
+.aether-ambient-hint {
+	padding: 5px 11px;
+	font-size: 10.5px;
+	line-height: 1.4;
+	color: #b45309;
+	background: rgba(245, 158, 11, 0.1);
+	border-bottom: 1px solid rgba(245, 158, 11, 0.18);
+	flex-shrink: 0;
+}
+
+[data-theme="dark"] .aether-ambient-hint {
+	color: #fbbf24;
+}
+
+.aether-ambient-shot-preview {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 5px 10px;
+	border-bottom: 1px solid rgba(127, 127, 127, 0.12);
+	font-size: 11px;
+	flex-shrink: 0;
+}
+
+.aether-ambient-shot-preview img {
+	width: 48px;
+	height: 30px;
+	object-fit: cover;
+	border-radius: 5px;
+	border: 1px solid rgba(127, 127, 127, 0.25);
+}
+
+.aether-ambient-shot-preview span {
+	flex: 1;
+	opacity: 0.78;
+}
+
+.aether-ambient-shot-preview button {
+	border: 0;
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+	display: inline-flex;
+}
+
+.aether-ambient-suggestions {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	flex-wrap: wrap;
+	padding: 6px 10px 4px;
+	border-top: 1px solid rgba(127, 127, 127, 0.1);
+	flex-shrink: 0;
+}
+
+.aether-ambient-action-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 3px 9px;
+	border-radius: 999px;
+	border: 1px solid rgba(127, 127, 127, 0.22);
+	background: rgba(127, 127, 127, 0.06);
+	color: inherit;
+	font-size: 11px;
+	font-weight: 550;
+	cursor: pointer;
+	transition: all 120ms ease;
+}
+
+.aether-ambient-action-chip:hover:not(:disabled) {
+	border-color: rgba(15, 118, 110, 0.4);
+	background: rgba(15, 118, 110, 0.12);
+	color: #0f766e;
+}
+
+[data-theme="dark"] .aether-ambient-action-chip:hover:not(:disabled) {
+	border-color: rgba(45, 212, 191, 0.4);
+	background: rgba(45, 212, 191, 0.14);
+	color: #5eead4;
+}
+
+.aether-ambient-action-chip:disabled {
+	opacity: 0.45;
+	cursor: not-allowed;
+}
+
+
+/* ── Proactive AI Floating Thought Bubble & Controls ─────────────────────── */
+
+.aether-pet-stage.is-proactive-nudge {
+	align-items: flex-end;
+	justify-content: flex-end;
+	padding: 8px 10px 6px;
+	gap: 8px;
+}
+
+.aether-proactive-card {
+	position: relative;
+	width: 100%;
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
+	padding: 11px 12px 12px;
+	border-radius: 16px;
+	background: rgba(255, 255, 255, 0.95);
+	border: 1px solid rgba(15, 118, 110, 0.24);
+	box-shadow: 0 14px 36px rgba(15, 23, 42, 0.2), 0 0 0 1px rgba(255, 255, 255, 0.45) inset;
+	backdrop-filter: blur(22px) saturate(165%);
+	-webkit-backdrop-filter: blur(22px) saturate(165%);
+	color: #111827;
+	overflow: hidden;
+	user-select: text;
+	-webkit-user-select: text;
+	-webkit-app-region: no-drag;
+	animation: proactive-float-in 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-theme="dark"] .aether-proactive-card {
+	background: rgba(20, 24, 32, 0.95);
+	border-color: rgba(45, 212, 191, 0.28);
+	box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+	color: #f3f5f8;
+}
+
+.aether-proactive-card.is-high {
+	border-color: rgba(245, 158, 11, 0.45);
+	box-shadow: 0 14px 36px rgba(245, 158, 11, 0.16), 0 6px 18px rgba(15, 23, 42, 0.16);
+}
+
+[data-theme="dark"] .aether-proactive-card.is-high {
+	border-color: rgba(251, 191, 36, 0.42);
+	box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 22px rgba(245, 158, 11, 0.16);
+}
+
+@keyframes proactive-float-in {
+	from {
+		opacity: 0;
+		transform: translateY(12px) scale(0.94);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0) scale(1);
+	}
+}
+
+.aether-proactive-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+}
+
+.aether-proactive-meta {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.aether-proactive-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	padding: 2px 7px;
+	border-radius: 999px;
+	background: rgba(15, 118, 110, 0.11);
+	color: #0f766e;
+	font-size: 10.5px;
+	font-weight: 600;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	max-width: 145px;
+}
+
+[data-theme="dark"] .aether-proactive-badge {
+	background: rgba(45, 212, 191, 0.15);
+	color: #5eead4;
+}
+
+.aether-proactive-card.is-high .aether-proactive-badge {
+	background: rgba(245, 158, 11, 0.14);
+	color: #b45309;
+}
+
+[data-theme="dark"] .aether-proactive-card.is-high .aether-proactive-badge {
+	background: rgba(251, 191, 36, 0.16);
+	color: #fcd34d;
+}
+
+.aether-proactive-tag {
+	font-size: 10px;
+	font-weight: 550;
+	opacity: 0.62;
+	white-space: nowrap;
+}
+
+.aether-proactive-tag.is-refining {
+	opacity: 0.85;
+	color: #0f766e;
+	animation: pet-dot-pulse 1.1s ease-in-out infinite;
+}
+
+[data-theme="dark"] .aether-proactive-tag.is-refining {
+	color: #5eead4;
+}
+
+.aether-proactive-controls {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	flex-shrink: 0;
+}
+
+.aether-proactive-icon-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	border: 0;
+	border-radius: 7px;
+	background: transparent;
+	color: inherit;
+	opacity: 0.62;
+	font-size: 11px;
+	cursor: pointer;
+	transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.aether-proactive-icon-btn:hover {
+	opacity: 1;
+	background: rgba(127, 127, 127, 0.16);
+}
+
+.aether-proactive-headline {
+	font-size: 12.5px;
+	font-weight: 650;
+	line-height: 1.3;
+	letter-spacing: -0.01em;
+}
+
+.aether-proactive-whisper {
+	font-size: 12px;
+	line-height: 1.5;
+	opacity: 0.86;
+}
+
+.aether-proactive-actions {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	padding-top: 2px;
+}
+
+.aether-proactive-cta {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 5px 10px;
+	border-radius: 999px;
+	border: 1px solid transparent;
+	font-size: 11.5px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: all 130ms ease;
+}
+
+.aether-proactive-cta.primary {
+	background: #0f766e;
+	color: #ffffff;
+}
+
+.aether-proactive-cta.primary:hover:not(:disabled) {
+	background: #0d9488;
+	transform: translateY(-0.5px);
+}
+
+[data-theme="dark"] .aether-proactive-cta.primary {
+	background: #2dd4bf;
+	color: #061312;
+}
+
+[data-theme="dark"] .aether-proactive-cta.primary:hover:not(:disabled) {
+	background: #5eead4;
+}
+
+.aether-proactive-card.is-high .aether-proactive-cta.primary {
+	background: #d97706;
+	color: #ffffff;
+}
+
+.aether-proactive-card.is-high .aether-proactive-cta.primary:hover:not(:disabled) {
+	background: #f59e0b;
+}
+
+[data-theme="dark"] .aether-proactive-card.is-high .aether-proactive-cta.primary {
+	background: #fbbf24;
+	color: #1c1304;
+}
+
+.aether-proactive-cta.secondary {
+	border-color: rgba(127, 127, 127, 0.26);
+	background: rgba(127, 127, 127, 0.08);
+	color: inherit;
+	font-weight: 550;
+}
+
+.aether-proactive-cta.secondary:hover:not(:disabled) {
+	border-color: rgba(15, 118, 110, 0.36);
+	background: rgba(15, 118, 110, 0.11);
+}
+
+.aether-proactive-cta.ghost {
+	padding: 5px 7px;
+	background: transparent;
+	color: inherit;
+	opacity: 0.65;
+	font-weight: 500;
+}
+
+.aether-proactive-cta.ghost:hover {
+	opacity: 1;
+	background: rgba(127, 127, 127, 0.12);
+}
+
+.aether-proactive-cta:disabled {
+	opacity: 0.45;
+	cursor: not-allowed;
+}
+
+.aether-proactive-timer {
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	height: 2.5px;
+	background: rgba(127, 127, 127, 0.14);
+}
+
+.aether-proactive-timer-fill {
+	height: 100%;
+	background: linear-gradient(90deg, #0f766e, #38bdf8);
+	transition: width 240ms linear;
+}
+
+.aether-proactive-card.is-high .aether-proactive-timer-fill {
+	background: linear-gradient(90deg, #f59e0b, #fb7185);
+}
+
+.aether-companion-icon-btn.proactive-toggle.active {
+	color: #0f766e;
+	background: rgba(15, 118, 110, 0.12);
+	opacity: 1;
+}
+
+[data-theme="dark"] .aether-companion-icon-btn.proactive-toggle.active {
+	color: #2dd4bf;
+	background: rgba(45, 212, 191, 0.15);
+}
+
+.aether-ambient-pill.insight-btn {
+	border-color: rgba(124, 58, 237, 0.28);
+	color: #6d28d9;
+	opacity: 0.88;
+}
+
+[data-theme="dark"] .aether-ambient-pill.insight-btn {
+	border-color: rgba(167, 139, 250, 0.34);
+	color: #c4b5fd;
+}
+
+.aether-ambient-pill.insight-btn:hover:not(:disabled) {
+	background: rgba(124, 58, 237, 0.12);
+	opacity: 1;
+}
+
+.aether-inline-insight {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 9px 10px;
+	border-radius: 11px;
+	border: 1px solid rgba(15, 118, 110, 0.24);
+	background: rgba(15, 118, 110, 0.07);
+	animation: companion-bloom 180ms ease;
+}
+
+[data-theme="dark"] .aether-inline-insight {
+	border-color: rgba(45, 212, 191, 0.28);
+	background: rgba(45, 212, 191, 0.1);
+}
+
+.aether-inline-insight-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	font-size: 11px;
+	font-weight: 650;
+	color: #0f766e;
+}
+
+[data-theme="dark"] .aether-inline-insight-head {
+	color: #5eead4;
+}
+
+.aether-inline-insight-head button {
+	border: 0;
+	background: transparent;
+	color: inherit;
+	opacity: 0.7;
+	cursor: pointer;
+	display: inline-flex;
+}
+
+.aether-inline-insight-text {
+	font-size: 12px;
+	line-height: 1.5;
+}
+
+/* ── Proactive AI 2.0: Provenance Pills, Pre-Solved Bullets & Zero-Click Deliverables ── */
+
+.aether-proactive-card.is-rich {
+	max-height: 318px;
+}
+
+.aether-proactive-provenance {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+.aether-proactive-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	padding: 1.5px 6px;
+	border-radius: 999px;
+	font-size: 10px;
+	font-weight: 600;
+	letter-spacing: 0.01em;
+}
+
+.aether-proactive-pill.vision {
+	background: rgba(14, 165, 233, 0.13);
+	color: #0369a1;
+}
+
+[data-theme="dark"] .aether-proactive-pill.vision {
+	background: rgba(56, 189, 248, 0.16);
+	color: #7dd3fc;
+}
+
+.aether-proactive-pill.web {
+	background: rgba(16, 185, 129, 0.13);
+	color: #047857;
+}
+
+[data-theme="dark"] .aether-proactive-pill.web {
+	background: rgba(52, 211, 153, 0.16);
+	color: #6ee7b7;
+}
+
+.aether-proactive-pill.memory {
+	background: rgba(124, 58, 237, 0.12);
+	color: #6d28d9;
+}
+
+[data-theme="dark"] .aether-proactive-pill.memory {
+	background: rgba(167, 139, 250, 0.18);
+	color: #ddd6fe;
+}
+
+.aether-proactive-bullets {
+	margin: 0;
+	padding: 6px 9px 6px 20px;
+	border-radius: 10px;
+	background: rgba(15, 23, 42, 0.045);
+	border: 1px solid rgba(15, 23, 42, 0.07);
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	font-size: 11.5px;
+	line-height: 1.45;
+	max-height: 108px;
+	overflow-y: auto;
+}
+
+[data-theme="dark"] .aether-proactive-bullets {
+	background: rgba(255, 255, 255, 0.05);
+	border-color: rgba(255, 255, 255, 0.08);
+}
+
+.aether-proactive-bullets li {
+	color: inherit;
+	opacity: 0.92;
+}
+
+.aether-proactive-bullets li::marker {
+	color: #0f766e;
+}
+
+[data-theme="dark"] .aether-proactive-bullets li::marker {
+	color: #2dd4bf;
+}
+
+.aether-proactive-cta.deliverable {
+	background: rgba(16, 185, 129, 0.13);
+	border-color: rgba(16, 185, 129, 0.34);
+	color: #047857;
+}
+
+.aether-proactive-cta.deliverable:hover:not(:disabled) {
+	background: rgba(16, 185, 129, 0.22);
+	transform: translateY(-0.5px);
+}
+
+.aether-proactive-cta.deliverable.is-done {
+	background: #10b981;
+	border-color: #10b981;
+	color: #ffffff;
+}
+
+[data-theme="dark"] .aether-proactive-cta.deliverable {
+	background: rgba(52, 211, 153, 0.16);
+	border-color: rgba(52, 211, 153, 0.38);
+	color: #6ee7b7;
+}
+
+[data-theme="dark"] .aether-proactive-cta.deliverable.is-done {
+	background: #34d399;
+	border-color: #34d399;
+	color: #052e16;
+}
+
+.aether-proactive-cta.memory {
+	background: rgba(124, 58, 237, 0.11);
+	border-color: rgba(124, 58, 237, 0.3);
+	color: #6d28d9;
+}
+
+.aether-proactive-cta.memory:hover:not(:disabled) {
+	background: rgba(124, 58, 237, 0.19);
+}
+
+.aether-proactive-cta.memory.saved {
+	background: #7c3aed;
+	border-color: #7c3aed;
+	color: #ffffff;
+}
+
+[data-theme="dark"] .aether-proactive-cta.memory {
+	background: rgba(167, 139, 250, 0.16);
+	border-color: rgba(167, 139, 250, 0.34);
+	color: #ddd6fe;
+}
+
+[data-theme="dark"] .aether-proactive-cta.memory.saved {
+	background: #8b5cf6;
+	border-color: #8b5cf6;
+	color: #ffffff;
+}
+
+.aether-companion-icon-btn.vision-toggle.active {
+	color: #0284c7;
+	background: rgba(14, 165, 233, 0.13);
+	opacity: 1;
+}
+
+[data-theme="dark"] .aether-companion-icon-btn.vision-toggle.active {
+	color: #38bdf8;
+	background: rgba(56, 189, 248, 0.16);
+}
+
+.aether-foreground-state {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: 11px;
+	opacity: 0.8;
+	padding: 3px 12px 7px;
+}
+.aether-foreground-state > span:first-child {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.aether-flow-shield {
+	flex-shrink: 0;
+	border: 1px solid currentColor;
+	border-radius: 8px;
+	padding: 1px 5px;
+}

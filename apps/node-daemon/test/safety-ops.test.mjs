@@ -349,3 +349,52 @@ test("runPiTurn refuses a task-runtime worker while the circuit is degraded", as
 	);
 	assert.equal(safety.getSafetyStatus().circuitState.state, "degraded");
 });
+
+test("autonomous concurrency aligns with maxPiWorkerTrees (default 6) and reports saturation as capacity error", async () => {
+	delete process.env.AETHER_MAX_PI_WORKERS;
+	vi.resetModules();
+	const safety = await import("../dist/safety-ops.js");
+	assert.equal(safety.getSafetyStatus().constraints.concurrencyLimit, 6);
+	const acquired = [];
+	for (let i = 0; i < 6; i += 1) {
+		const res = safety.reserveAutonomousAction();
+		assert.deepEqual(res, { ok: true }, `slot ${i + 1} of 6 must be admitted`);
+		acquired.push(res);
+	}
+	const seventh = safety.reserveAutonomousAction();
+	assert.equal(seventh.ok, false);
+	assert.equal(seventh.saturated, true, "concurrency saturation must flag saturated: true");
+	try {
+		// With all autonomous slots saturated (and worker-tree slots still free),
+		// runPiTurnInWorker must throw a capacity error (not a fatal lane error) and leak 0 tree slots.
+		const { runPiTurnInWorker } = await import("../dist/agent/pi-worker-host.js");
+		let caught;
+		try {
+			await runPiTurnInWorker({ cwd: "/tmp", prompt: "queued worker", executionSource: "task_runtime", codingMode: true });
+		} catch (error) {
+			caught = error;
+		}
+		assert.ok(caught, "saturated autonomous turn must reject");
+		assert.equal(safety.isPiWorkerCapacityError(caught), true, "autonomous saturation must surface as pi_worker_capacity");
+		assert.equal(safety.getSafetyStatus().workerMemoryBudget.activeProcessTrees, 0, "worker-tree slot must be released on autonomous saturation");
+	} finally {
+		acquired.forEach(() => safety.finishAutonomousAction("cancelled"));
+	}
+});
+
+test("provider and per-run failures do not disable unrelated autonomous workers", async () => {
+	const safety = await import("../dist/safety-ops.js");
+	for (const message of ["401 invalid API key", "400 unsupported schema", "429 rate limit",
+		"maximum context length exceeded", "Provider finish_reason: content_filter", "Pi run exceeded the time budget"]) {
+		for (let attempt = 0; attempt < 3; attempt++) {
+			assert.equal(safety.reserveAutonomousAction().ok, true);
+			safety.finishAutonomousAction(false, new Error(message));
+		}
+		assert.equal(safety.getSafetyStatus().circuitState.state, "healthy");
+	}
+	for (let attempt = 0; attempt < 3; attempt++) {
+		assert.equal(safety.reserveAutonomousAction().ok, true);
+		safety.finishAutonomousAction(false, new Error("Pi worker exited before completing"));
+	}
+	assert.equal(safety.getSafetyStatus().circuitState.state, "degraded");
+});

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { createFixtureMcpServer } from "./fixtures/mcp-server.mjs";
@@ -131,3 +131,57 @@ test("official MCP clients bridge stdio, HTTP, and SSE tools with approval, pagi
 		await rm(isolated, { recursive: true, force: true });
 	}
 }, 30_000);
+
+test("warm pooled MCP reuses stdio connections across turns while still enforcing per-turn approval", async () => {
+	const isolated = await mkdtemp(join(tmpdir(), "aether-mcp-pool-"));
+	process.env.AETHER_DIR = join(isolated, "data");
+	vi.resetModules();
+	const workspace = join(isolated, "workspace");
+	const logPath = join(isolated, "calls.jsonl");
+	let lease1;
+	let lease2;
+	let deniedLease;
+	const bridge = await import("../dist/agent/mcp-tools.js");
+	try {
+		await mkdir(workspace);
+		const cwd = await realpath(workspace);
+		const [{ initializeNodeDatabase }, configuration, security] = await Promise.all([
+			import("../dist/database.js"), import("../dist/mcp-config.js"), import("../dist/authorization-ops.js"),
+		]);
+		await initializeNodeDatabase();
+		await configuration.saveMcpConfigurationText(JSON.stringify([
+			{ name: "stdio", command: process.execPath, args: [resolve("test/fixtures/mcp-server.mjs"), logPath] },
+			{ name: "broken", command: process.execPath, args: ["-e", "process.exit(2)"] },
+		]));
+
+		const m1 = await security.beginExecutionMandate({ cwd, source: "mcp-pool-1", objective: "warm pool turn 1", codingMode: false });
+		lease1 = await bridge.loadMcpTools({ cwd, mandateId: m1, scope: "pool-chat", requestApproval: async () => true, pooled: true });
+		assert.equal(lease1.tools.length, 4);
+		await lease1.dispose();
+		assert.equal((await configuration.describeMcpServers("pool-chat")).loaded, true);
+
+		// Turn 2 reuses the warm pooled stdio server without re-spawning, and executes normally.
+		const m2 = await security.beginExecutionMandate({ cwd, source: "mcp-pool-2", objective: "warm pool turn 2", codingMode: false });
+		lease2 = await bridge.loadMcpTools({ cwd, mandateId: m2, scope: "pool-chat", requestApproval: async () => true, pooled: true });
+		assert.equal(lease2.tools.length, 4);
+		const echo = lease2.tools.find((item) => item.name.endsWith("_stdio_fixture_echo"));
+		assert.equal((await echo.execute("pooled-echo", { text: "warm-hit" })).content[0].text, "warm-hit");
+		await lease2.dispose();
+
+		// Declining approval must never bypass connect authorization even with a warm pool entry present.
+		const m3 = await security.beginExecutionMandate({ cwd, source: "mcp-pool-denied", objective: "deny pooled turn", codingMode: false });
+		deniedLease = await bridge.loadMcpTools({ cwd, mandateId: m3, scope: "pool-chat-denied", requestApproval: async () => false, pooled: true });
+		assert.equal(deniedLease.tools.length, 0);
+		await deniedLease.dispose();
+		assert.equal((await configuration.describeMcpServers("pool-chat")).loaded, true);
+		await bridge.disposeMcpPool();
+		assert.equal((await configuration.describeMcpServers("pool-chat")).loaded, false);
+	} finally {
+		await lease1?.dispose();
+		await lease2?.dispose();
+		await deniedLease?.dispose();
+		await bridge.disposeMcpPool();
+		delete process.env.AETHER_DIR;
+		await rm(isolated, { recursive: true, force: true });
+	}
+}, 20_000);

@@ -1,6 +1,7 @@
 import {
 	Cable,
 	Cpu,
+	Database,
 	Info,
 	Shield,
 	Sliders,
@@ -14,7 +15,7 @@ export type SettingsTabId =
 	| "models"
 	| "extensions"
 	| "security"
-	| "backend"
+	| "data"
 	| "lan"
 	| "about";
 
@@ -93,17 +94,16 @@ export const SettingsSidebar = ({
 					<Shield size={16} />
 					<span>安全与认证</span>
 				</button>
-
 				<button
-				type="button"
-				role="tab"
-				aria-selected={activeTab === "backend"}
-				className={`settings-nav-item ${activeTab === "backend" ? "active" : ""}`}
-				onClick={() => onSelectTab("backend")}
-			>
-				<Cpu size={16} />
-				<span>执行底座</span>
-			</button>
+					type="button"
+					role="tab"
+					aria-selected={activeTab === "data"}
+					className={`settings-nav-item ${activeTab === "data" ? "active" : ""}`}
+					onClick={() => onSelectTab("data")}
+				>
+					<Database size={16} />
+					<span>数据保留</span>
+				</button>
 
 			<button
 				type="button"

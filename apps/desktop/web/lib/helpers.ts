@@ -1,7 +1,9 @@
 export function visibleMessageText(text: string): string {
 	return text
-		.replace(/\n*<openpi-attachments>[\s\S]*?<\/openpi-attachments>/g, "")
-		.replace(/\n*<openpi-vision-context[\s\S]*?<\/openpi-vision-context>/g, "")
+		.replace(/\n*<aether-attachments>[\s\S]*?<\/aether-attachments>/g, "")
+		.replace(/\n*<aether-session-refs>[\s\S]*?<\/aether-session-refs>/g, "")
+		.replace(/\n*<aether-vision-context[\s\S]*?<\/aether-vision-context>/g, "")
+		.replace(/\n*<ambient_desktop_context>[\s\S]*?<\/ambient_desktop_context>\n*/g, "")
 		.trim();
 }
 
@@ -215,6 +217,7 @@ export function normalizeConversationModels(raw: unknown): ConversationModelOpti
 			}),
 			contextWindow: typeof row.contextWindow === "number" ? row.contextWindow : undefined,
 			maxTokens: typeof row.maxTokens === "number" ? row.maxTokens : undefined,
+			...(row.isDefault === true ? { isDefault: true } : {}),
 		});
 	}
 	return out;
@@ -409,17 +412,37 @@ export function blockingConversationUiRequest(
 		return undefined;
 	}
 	const timeout = typeof value.timeout === "number" ? value.timeout : undefined;
+	const description = typeof value.description === "string" && value.description.trim() ? value.description.trim() : undefined;
+	const rawBlockedKind = value.blockedKind;
+	const parsedBlockedKind: "permission" | "question" | "auth" | undefined =
+		rawBlockedKind === "permission" || rawBlockedKind === "question" || rawBlockedKind === "auth"
+			? rawBlockedKind
+			: undefined;
 	if (
 		value.method === "select" &&
 		Array.isArray(value.options) &&
 		value.options.every((option) => typeof option === "string")
 	) {
+		const optionDetails = Array.isArray(value.optionDetails)
+			? value.optionDetails
+					.filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.label === "string")
+					.map((item) => ({
+						label: String(item.label),
+						description: typeof item.description === "string" ? item.description : undefined,
+						recommended: item.recommended === true,
+					}))
+			: undefined;
 		return {
 			type: "extension_ui_request",
 			id: value.id,
 			method: "select",
 			title: value.title,
+			description,
 			options: value.options,
+			optionDetails: optionDetails && optionDetails.length > 0 ? optionDetails : undefined,
+			multiSelect: value.multiSelect === true,
+			allowCustom: value.allowCustom === true,
+			blockedKind: parsedBlockedKind ?? "question",
 			timeout,
 		};
 	}
@@ -430,6 +453,7 @@ export function blockingConversationUiRequest(
 			method: "confirm",
 			title: value.title,
 			message: value.message,
+			blockedKind: parsedBlockedKind ?? "permission",
 			timeout,
 		};
 	}
@@ -439,7 +463,9 @@ export function blockingConversationUiRequest(
 			id: value.id,
 			method: "input",
 			title: value.title,
+			description,
 			placeholder: value.placeholder,
+			blockedKind: parsedBlockedKind ?? "question",
 			timeout,
 		};
 	}
@@ -450,6 +476,7 @@ export function blockingConversationUiRequest(
 			method: "editor",
 			title: value.title,
 			prefill: value.prefill,
+			blockedKind: parsedBlockedKind ?? "question",
 		};
 	}
 	return undefined;
@@ -528,10 +555,7 @@ export function contentImages(content: unknown): ImageContent[] {
 }
 
 export function conversationContentMatches(left: unknown, right: unknown): boolean {
-	const visibleText = (content: unknown) =>
-		contentText(content)
-			.replace(/\n*<openpi-vision-context[\s\S]*?<\/openpi-vision-context>/g, "")
-			.trim();
+	const visibleText = (content: unknown) => visibleMessageText(contentText(content));
 	if (visibleText(left) !== visibleText(right)) return false;
 	const leftImages = contentImages(left);
 	const rightImages = contentImages(right);
@@ -546,14 +570,23 @@ export function conversationContentMatches(left: unknown, right: unknown): boole
 export function mergeConversationMessage(
 	messages: ConversationMessage[],
 	incoming: ConversationMessage,
+	completed = false,
 ): ConversationMessage[] {
+	let liveIndex = -1;
+	if (completed && incoming.role === "assistant") {
+		for (let index = messages.length - 1; index >= 0; index--) {
+			if (messages[index].role === "user") break;
+			if (messages[index].entryId?.startsWith("aether-live:")) { liveIndex = index; break; }
+		}
+	}
 	const nextMessages = [...messages];
-	let messageIndex = -1;
-	if (incoming.timestamp !== undefined) {
+	let messageIndex = incoming.entryId ? nextMessages.findIndex((message) => message.entryId === incoming.entryId) : -1;
+	if (messageIndex === -1 && incoming.timestamp !== undefined) {
 		messageIndex = nextMessages.findIndex(
 			(message) => message.role === incoming.role && message.timestamp === incoming.timestamp,
 		);
 	}
+	if (messageIndex === -1 && liveIndex >= 0) messageIndex = liveIndex;
 	if (messageIndex === -1 && incoming.role !== "user") {
 		for (let index = nextMessages.length - 1; index >= 0; index--) {
 			const message = nextMessages[index];
@@ -564,8 +597,10 @@ export function mergeConversationMessage(
 		}
 	}
 	if (messageIndex === -1) nextMessages.push(incoming);
-	else nextMessages[messageIndex] = incoming;
-	return nextMessages;
+	else nextMessages[messageIndex] = { ...incoming, entryId: incoming.entryId ?? (nextMessages[messageIndex].entryId?.startsWith("aether-live:") ? undefined : nextMessages[messageIndex].entryId) };
+	return liveIndex >= 0 && liveIndex !== messageIndex
+		? nextMessages.filter((_, index) => index !== liveIndex)
+		: nextMessages;
 }
 
 export function readBlobAsBase64(blob: Blob): Promise<string> {
@@ -780,7 +815,7 @@ export function isToolCallBlock(block: unknown): block is ToolCallBlock {
 
 /** Extract a short human-readable summary from a tool call's arguments. */
 export function toolCallSummary(block: ToolCallBlock): string {
-	const args = block.arguments;
+	const args = isRecord(block.arguments) ? block.arguments : {};
 	switch (block.name) {
 		case "bash":
 		case "bash_execution":
@@ -843,6 +878,8 @@ export interface ActionChainItem {
 	actionType?: "read" | "write" | "edit" | "bash" | "search" | "other";
 	verb?: string;
 	target?: string;
+	/** Unmodified raw file path extracted from tool arguments (never shortened). */
+	rawPath?: string;
 	badge?: string;
 	durationMs?: number;
 	startedAt?: number;
@@ -858,19 +895,42 @@ export function formatDuration(ms?: number): string {
 	return `${min}m ${remSec}s`;
 }
 
-export function cleanPath(filePath: string): string {
+/** Extract the raw unmodified file path from a tool call's arguments object. */
+export function extractRawActionPath(args?: Record<string, unknown> | null): string {
+	if (!args || typeof args !== "object") return "";
+	const raw =
+		args.path ??
+		args.file_path ??
+		args.filePath ??
+		args.targetFile ??
+		args.TargetFile ??
+		args.AbsolutePath ??
+		args.file;
+	return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function cleanPath(filePath: string, workspaceCwd?: string): string {
 	if (!filePath) return "";
-	const parts = filePath.split("/openpi-next/");
+	const normalized = filePath.replace(/\\/g, "/");
+	if (workspaceCwd) {
+		const cleanCwd = workspaceCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+		if (cleanCwd && normalized.startsWith(`${cleanCwd}/`)) {
+			return normalized.slice(cleanCwd.length + 1);
+		}
+	}
+	const aetherWsParts = normalized.split("/.aether/workspace/");
+	if (aetherWsParts.length > 1 && aetherWsParts[1]) return aetherWsParts[1];
+	const parts = normalized.split("/aether-next/");
 	if (parts.length > 1) return parts[1];
-	const usersMatch = filePath.match(/^\/Users\/[^/]+\/[^/]+\/(.+)$/);
+	const usersMatch = normalized.match(/^\/Users\/[^/]+\/[^/]+\/(.+)$/);
 	if (usersMatch && usersMatch[1]) {
 		return usersMatch[1];
 	}
-	const homeMatch = filePath.match(/^~\/[^/]+\/(.+)$/);
+	const homeMatch = normalized.match(/^~\/[^/]+\/(.+)$/);
 	if (homeMatch && homeMatch[1]) {
 		return homeMatch[1];
 	}
-	return filePath.replace(/^\/Users\/[^/]+\//, "~/");
+	return normalized.replace(/^\/Users\/[^/]+\//, "~/");
 }
 
 export function formatActionItem(
@@ -878,26 +938,19 @@ export function formatActionItem(
 	args?: Record<string, unknown> | null,
 	output?: string,
 	isError?: boolean,
+	workspaceCwd?: string,
 ): {
 	actionType: "read" | "write" | "edit" | "bash" | "search" | "other";
 	verb: string;
 	target: string;
+	rawPath?: string;
 	badge?: string;
 } {
 	const lower = (name || "").toLowerCase();
 	const safeArgs = args || {};
 
-	const getPath = (): string => {
-		const raw =
-			safeArgs.path ??
-			safeArgs.file_path ??
-			safeArgs.filePath ??
-			safeArgs.targetFile ??
-			safeArgs.TargetFile ??
-			safeArgs.AbsolutePath ??
-			safeArgs.file;
-		return typeof raw === "string" ? cleanPath(raw) : "";
-	};
+	const rawPath = extractRawActionPath(safeArgs) || undefined;
+	const getPath = (): string => (rawPath ? cleanPath(rawPath, workspaceCwd) : "");
 
 	const getLineRange = (): string => {
 		const start = safeArgs.startLine ?? safeArgs.StartLine ?? safeArgs.line;
@@ -957,6 +1010,7 @@ export function formatActionItem(
 			actionType: "read",
 			verb: "Analyzed",
 			target,
+			rawPath,
 			badge: isError ? "failed" : output !== undefined ? "✓" : undefined,
 		};
 	}
@@ -971,6 +1025,7 @@ export function formatActionItem(
 			actionType: "edit",
 			verb: "Edited",
 			target: p || "file",
+			rawPath,
 			badge: isError ? "failed" : output !== undefined ? "✓" : undefined,
 		};
 	}
@@ -985,6 +1040,7 @@ export function formatActionItem(
 			actionType: "write",
 			verb: "Wrote",
 			target: p || "file",
+			rawPath,
 			badge: isError ? "failed" : output !== undefined ? "✓" : undefined,
 		};
 	}
@@ -1185,8 +1241,8 @@ export interface CommandDiagnostic {
 	suggestion?: string;
 }
 
-const BUILD_PATTERNS = /\b(cargo\s+(build|check|clippy|run)|rustc|mvn|gradle|cmake|make|tsc|vite\s+build|webpack|next\s+build|go\s+build|swift\s+build|bazel\s+build|ninja)\b/i;
-const INSTALL_PATTERNS = /\b(npm\s+(i|install|add)|pnpm\s+(i|install|add)|yarn\s+(add|install)|pip\s+install|cargo\s+fetch|go\s+mod\s+download|git\s+clone|docker\s+pull|curl|wget)\b/i;
+const BUILD_PATTERNS = /\b(yarn\s+build|npm\s+run\s+build|tsc|vite\s+build|webpack|next\s+build)\b/i;
+const INSTALL_PATTERNS = /\b(npm\s+(i|install|add)|pnpm\s+(i|install|add)|yarn\s+(add|install)|pip\s+install|git\s+clone|docker\s+pull|curl|wget)\b/i;
 
 export function analyzeCommandExecutionState(
 	commandText: string,
@@ -1277,6 +1333,9 @@ export const LOCAL_SLASH: LocalSlashCommand[] = [
 	{ id: "export", match: /^\/(export|导出)\s*$/i, label: "/导出", hint: "导出当前对话为 Markdown 文档", kind: "action" },
 	{ id: "copy", match: /^\/(copy|复制)\s*$/i, label: "/复制", hint: "复制最后一条回复内容到剪贴板", kind: "action" },
 	{ id: "stats", match: /^\/(stats|统计)\s*$/i, label: "/统计", hint: "查看会话 Token 消耗、缓存命中与工具调用", kind: "action" },
+
+	// 多智能体：/swarm 由 daemon 直接派活，不走模型转述（@ 留给文件引用）
+	{ id: "swarm", match: /^\/swarm(?:\s+([\s\S]+))?$/i, label: "/swarm", hint: "/swarm 修一下 lexer 测试 —— 它自己决定拆几个 agent；单独 /swarm 看谁在等", kind: "insert" },
 
 	// 模型与思考配置
 	{ id: "model", match: /^\/(model|模型)(?:\s+([\s\S]+))?$/i, label: "/模型", hint: "切换大模型 [/模型 模型名] 或弹出选择器", kind: "action" },

@@ -2,7 +2,7 @@ import { access as fsAccess, mkdir as fsMkdir, readdir, readFile, realpath, stat
 import { constants as fsConstants } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { Type } from "typebox";
-import { createBashTool, createEditTool, createLocalBashOperations, createReadTool, createWriteTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createBashTool, createEditTool, createFindTool, createGrepTool, createLocalBashOperations, createLsTool, createReadTool, createWriteTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { checkJevCommand, checkJevFilePath } from "../jev-ops.js";
 import { recordJevAuditEvent } from "../jev-runtime.js";
 import { assertActionAuthorizationExecutable, authorizeAction, digestActionArguments, updateActionAuthorization } from "../authorization-ops.js";
@@ -169,10 +169,11 @@ export async function requestCapabilityApproval(handler: JevApprovalHandler, req
 	});
 }
 
-const workspaceReadTools = new Set(["read", "edit", "workspace_read_file", "workspace_list_directory", "workspace_search_text"]);
+const workspaceReadTools = new Set(["read", "edit", "grep", "find", "ls", "workspace_read_file", "workspace_list_directory", "workspace_search_text"]);
 
 /** Record every workspace read tool call against the active run mandate. */
-export function wrapWorkspaceReadCapabilities<T extends { name: string; execute: (...args: any[]) => Promise<any> }>(tools: T[], cwd: string, mandateId: string): T[] {
+export function wrapWorkspaceReadCapabilities<T extends { name: string; execute: (...args: any[]) => Promise<any> }>(tools: T[], cwd: string, mandateId: string | (() => string)): T[] {
+	const resolveMandateId = typeof mandateId === "function" ? mandateId : () => mandateId;
 	return tools.map((tool) => {
 		if (!workspaceReadTools.has(tool.name)) return tool;
 		const execute = tool.execute;
@@ -184,7 +185,7 @@ export function wrapWorkspaceReadCapabilities<T extends { name: string; execute:
 				if (error.code === "ENOENT") return requestedResource;
 				throw error;
 			});
-			const authorization = authorizeAction({ mandateId, capability: "workspace.read", action: `tool:${tool.name}`, resource, argumentsDigest: digestActionArguments(JSON.stringify(params) ?? "{}") });
+			const authorization = authorizeAction({ mandateId: resolveMandateId(), capability: "workspace.read", action: `tool:${tool.name}`, resource, argumentsDigest: digestActionArguments(JSON.stringify(params) ?? "{}") });
 			if (!authorization.allowed) throw new Error(`Capability Gateway denied workspace read: ${authorization.reason}`);
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "Mandate and workspace.read grant accepted");
@@ -202,7 +203,8 @@ export function wrapWorkspaceReadCapabilities<T extends { name: string; execute:
 	});
 }
 
-export async function createPiCodingCapabilityTools(cwd: string, mandateId: string, requestApproval?: JevApprovalHandler, permissionMode: "bypass" | "workspace" = "workspace"): Promise<ToolDefinition[]> {
+export async function createPiCodingCapabilityTools(cwd: string, mandateId: string | (() => string), requestApproval?: JevApprovalHandler, permissionMode: "bypass" | "workspace" = "workspace"): Promise<ToolDefinition[]> {
+	const resolveMandateId = typeof mandateId === "function" ? mandateId : () => mandateId;
 	const root = await realpath(resolve(cwd));
 	if (!(await stat(root)).isDirectory()) throw new Error(`workspace is not a directory: ${cwd}`);
 	const safePath = async (path: string, allowMissing = false): Promise<string> => {
@@ -230,7 +232,7 @@ export async function createPiCodingCapabilityTools(cwd: string, mandateId: stri
 	};
 	const guardedMutation = async <T>(path: string, action: string, args: string, operation: (safe: string) => Promise<T>): Promise<T> => {
 		const safe = await safePath(path, true);
-		const authorization = authorizeAction({ mandateId, capability: "workspace.write", action, resource: safe, argumentsDigest: digestActionArguments(args) });
+		const authorization = authorizeAction({ mandateId: resolveMandateId(), capability: "workspace.write", action, resource: safe, argumentsDigest: digestActionArguments(args) });
 		if (!authorization.allowed) throw new Error(`Capability Gateway denied file mutation: ${authorization.reason}`);
 		let decision: "authorized" | "approved" | "denied" = "authorized";
 		try {
@@ -265,7 +267,7 @@ export async function createPiCodingCapabilityTools(cwd: string, mandateId: stri
 	const guardedBash = {
 		exec: async (raw: string, requestedCwd: string, options: Parameters<typeof localBashOperations.exec>[2]) => {
 			const workingDirectory = await safePath(requestedCwd);
-			const result = await executeGatedCommand(workingDirectory, raw, { signal: options.signal, timeoutSeconds: options.timeout, onData: options.onData, requestApproval, mandateId });
+			const result = await executeGatedCommand(workingDirectory, raw, { signal: options.signal, timeoutSeconds: options.timeout, onData: options.onData, requestApproval, mandateId: resolveMandateId() });
 			return { exitCode: result.exitCode };
 		},
 	};
@@ -291,7 +293,30 @@ export async function createPiCodingCapabilityTools(cwd: string, mandateId: stri
 		writeFile: async (path, content) => await guardedMutation(path, "edit_file", content, async (safe) => await fsWriteFile(safe, content, { encoding: "utf8", mode: 0o600 })),
 	} });
 	const bashTool = createBashTool(root, { operations: guardedBash });
-	return [readTool, writeTool, editTool, bashTool] as unknown as ToolDefinition[];
+	const grepTool = createGrepTool(root, { operations: {
+		isDirectory: async (path) => (await stat(await safePath(path))).isDirectory(),
+	} });
+	const rawFindTool = createFindTool(root);
+	const findTool = {
+		...rawFindTool,
+		execute: async (callId: string, params: { pattern: string; path?: string; limit?: number }, signal?: AbortSignal, onUpdate?: any) => {
+			const searchTarget = typeof params?.path === "string" && params.path.trim() ? resolve(root, params.path) : root;
+			await safePath(searchTarget);
+			return await rawFindTool.execute(callId, params, signal, onUpdate);
+		},
+	};
+	const lsTool = createLsTool(root, { operations: {
+		exists: async (path) => {
+			try { await fsAccess(await safePath(path)); return true; }
+			catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+				throw error;
+			}
+		},
+		stat: async (path) => await stat(await safePath(path)),
+		readdir: async (path) => await readdir(await safePath(path)),
+	} });
+	return [readTool, writeTool, editTool, bashTool, grepTool, findTool, lsTool] as unknown as ToolDefinition[];
 }
 
 /** Execute a shell command only after the same policy check used by Pi's Bash tool. */

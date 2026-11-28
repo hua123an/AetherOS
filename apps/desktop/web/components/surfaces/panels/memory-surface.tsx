@@ -1,3 +1,4 @@
+import { MemoryGovernancePanel } from "./memory-governance-panel";
 import { useEffect, useRef, useState } from "react";
 import {
 	Archive,
@@ -44,7 +45,7 @@ export const MEMORY_STARTERS: Array<{ type: string; key: string; value: string; 
 	},
 	{
 		type: "project",
-		key: "openpi-context",
+		key: "aether-context",
 		value: "当前项目工作区：{{workspace}}。请将与该项目相关的上下文记录在此。",
 		label: "项目上下文",
 	},
@@ -111,8 +112,9 @@ export function MemorySurface({
 	onDelete(memoryType: string, key: string): void;
 }) {
 	const [activeDomain, setActiveDomain] = useState<"user" | "knowledge" | "experience">("user");
+	const [showMemoryManagement, setShowMemoryManagement] = useState(false);
 	const [knowledgeTab, setKnowledgeTab] = useState<"handbook" | "index" | "entries">("handbook");
-	const [experienceTab, setExperienceTab] = useState<"skills" | "rollout">("skills");
+	const [experienceTab, setExperienceTab] = useState<"skills" | "rollout" | "harness">("skills");
 	const [personalMemories, setPersonalMemories] = useState<PersonalMemoryRecord[]>([]);
 	const [personalMemoryTotal, setPersonalMemoryTotal] = useState(0);
 	const [loadingPersonal, setLoadingPersonal] = useState(false);
@@ -136,12 +138,18 @@ export function MemorySurface({
 	const [filter, setFilter] = useState("");
 	const [typeFilter, setTypeFilter] = useState<string>("all");
 
-	// Codex Memory Hub State
+	// Memory Hub State
 	const [hubData, setHubData] = useState<{
 		summary: string;
 		handbook: string;
 		rolloutSummaries: Array<{ slug: string; fileName: string; date: string; content: string }>;
-		skills: Array<{ name: string; content: string; description?: string }>;
+		skills: Array<{
+			name: string;
+			content: string;
+			description?: string;
+			origin?: "curated" | "synthesized" | "custom";
+			synthesized?: boolean;
+		}>;
 		stats: { pending: number; running: number; completed: number; failed: number; unconsolidatedStage1: number };
 		recentJobs: any[];
 	} | null>(null);
@@ -150,6 +158,9 @@ export function MemorySurface({
 	const [handbookDraft, setHandbookDraft] = useState("");
 	const [savingHandbook, setSavingHandbook] = useState(false);
 	const [consolidating, setConsolidating] = useState(false);
+	const [pruningSkills, setPruningSkills] = useState(false);
+	const [skillOriginFilter, setSkillOriginFilter] = useState<"synthesized" | "curated" | "all">("synthesized");
+	const [expandedSkillName, setExpandedSkillName] = useState<string | null>(null);
 	const [expandedRollout, setExpandedRollout] = useState<string | null>(null);
 	const [notice, setNotice] = useState<string | null>(null);
 
@@ -173,17 +184,44 @@ export function MemorySurface({
 	const handleConsolidateNow = async () => {
 		setConsolidating(true);
 		try {
-			await desktopApi.triggerMemoryConsolidation(true);
-			setNotice("已触发全局整理任务，正在后台异步提炼与合并...");
-			setTimeout(() => {
-				void loadHub();
-				onRefresh();
-			}, 1500);
+			const res = await desktopApi.triggerMemoryConsolidation(true);
+			const parts = ["已完成记忆手册整理与严格质量提炼"];
+			if (typeof res.skillsPruned === "number" && res.skillsPruned > 0) parts.push(`清理低质技能 ${res.skillsPruned} 条`);
+			if (typeof res.skillsSynthesized === "number" && res.skillsSynthesized > 0) parts.push(`新提炼可复用技能 ${res.skillsSynthesized} 条`);
+			setNotice(parts.join(" · "));
+			await loadHub();
+			onRefresh();
 		} catch {
 			setNotice("触发失败，请稍后重试");
 		} finally {
 			setConsolidating(false);
-			setTimeout(() => setNotice(null), 4000);
+			setTimeout(() => setNotice(null), 4500);
+		}
+	};
+
+	const handlePruneSynthesizedSkills = async () => {
+		setPruningSkills(true);
+		try {
+			const res = await desktopApi.pruneSynthesizedSkills();
+			setNotice(`已清理 ${res.removed} 条低质/重复自动技能，保留 ${res.kept} 条高价值自进化技能（固定技能不受影响）`);
+			await loadHub();
+		} catch {
+			setNotice("清理低质技能失败，请稍后重试");
+		} finally {
+			setPruningSkills(false);
+			setTimeout(() => setNotice(null), 5000);
+		}
+	};
+
+	const handleDeleteMemorySkill = async (name: string) => {
+		try {
+			await desktopApi.deleteMemorySkill(name);
+			setNotice(`已删除技能：${name}`);
+			await loadHub();
+		} catch {
+			setNotice(`删除技能失败：${name}`);
+		} finally {
+			setTimeout(() => setNotice(null), 3000);
 		}
 	};
 
@@ -218,7 +256,7 @@ export function MemorySurface({
 	const maintaining = busy === "memory-maintain";
 	const empty = parsedEntries.length === 0;
 	const workspaceLabel = workspace ? shortWorkspacePath(workspace) : "全局";
-	const scopeLabel = scope === "global" ? "用户全局 (~/.openpi/memories)" : `项目级 (${workspaceLabel})`;
+	const scopeLabel = scope === "global" ? "用户全局 (~/.aether/memories)" : `项目级 (${workspaceLabel})`;
 
 	const [showArchive, setShowArchive] = useState(false);
 	const [archivedEntries, setArchivedEntries] = useState<ArchivedMemoryEntry[]>([]);
@@ -260,7 +298,7 @@ export function MemorySurface({
 
 	return (
 		<section className="operation-panel-page">
-			<header className="operation-page-header" data-tauri-drag-region>
+			<header className="operation-page-header">
 				{onClose && (
 					<button
 						type="button"
@@ -273,76 +311,58 @@ export function MemorySurface({
 					</button>
 				)}
 				<div className="surface-heading">
-					<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-						<strong>Personal Agent 记忆中枢 (Memory Space)</strong>
-						<span
-							style={{
-								fontSize: 10.5,
-								padding: "2px 7px",
-								borderRadius: 6,
-								background: "rgba(249, 115, 22, 0.15)",
-								color: "#fb923c",
-								border: "1px solid rgba(249, 115, 22, 0.3)",
-								fontWeight: 600,
-							}}
-						>
-							Architecture v2
-						</span>
-					</div>
+					<strong>记忆</strong>
 					<span>
-						User Model · Project Knowledge · Agent Experience · 当前作用域：{scopeLabel}
+						关于你 · 项目知识 · 沉淀经验 · {scopeLabel}
 					</span>
 				</div>
 				<div className="surface-actions">
 					{hubData?.stats && (
-						<div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--text-secondary)", marginRight: 6 }}>
-							<span
-								style={{
-									display: "inline-flex",
-									alignItems: "center",
-									gap: 4,
-									padding: "3px 8px",
-									borderRadius: 12,
-									background: hubData.stats.unconsolidatedStage1 > 0 ? "rgba(245, 158, 11, 0.12)" : "rgba(34, 197, 94, 0.12)",
-									color: hubData.stats.unconsolidatedStage1 > 0 ? "var(--warning)" : "var(--success)",
-									fontWeight: 550,
-								}}
-							>
-								{hubData.stats.unconsolidatedStage1 > 0 ? (
-									<>待合并: {hubData.stats.unconsolidatedStage1} 轮会话</>
-								) : (
-									<>✓ 全局记忆已最新</>
-								)}
-							</span>
-							{hubData.stats.running > 0 && (
-								<span
-									style={{
-										display: "inline-flex",
-										alignItems: "center",
-										gap: 4,
-										padding: "3px 8px",
-										borderRadius: 12,
-										background: "rgba(59, 130, 246, 0.12)",
-										color: "var(--accent)",
-										fontWeight: 550,
-									}}
-								>
+						<span
+							style={{
+								display: "inline-flex",
+								alignItems: "center",
+								gap: 5,
+								padding: "3px 9px",
+								borderRadius: 999,
+								background:
+									hubData.stats.running > 0
+										? "var(--accent-soft)"
+										: hubData.stats.unconsolidatedStage1 > 0
+											? "var(--warn-soft)"
+											: "var(--bg-muted)",
+								color:
+									hubData.stats.running > 0
+										? "var(--accent)"
+										: hubData.stats.unconsolidatedStage1 > 0
+											? "var(--warn)"
+											: "var(--text-muted)",
+								fontSize: 11.5,
+								fontWeight: 500,
+							}}
+						>
+							{hubData.stats.running > 0 ? (
+								<>
 									<RefreshCw size={11} className="spin" />
-									Worker 执行中
-								</span>
+									整理中
+								</>
+							) : hubData.stats.unconsolidatedStage1 > 0 ? (
+								<>待整理 {hubData.stats.unconsolidatedStage1} 轮</>
+							) : (
+								<>已同步</>
 							)}
-						</div>
+						</span>
 					)}
 					<button
 						type="button"
 						className="button secondary"
 						onClick={handleConsolidateNow}
 						disabled={consolidating}
-						title="手动触发 Phase 2 全局整合并提炼技能"
+						title="整理并提炼最新记忆与技能"
 						style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
 					>
 						{consolidating ? <RefreshCw size={13} className="spin" /> : <Sparkles size={13} />}
-						<span>立即全局整理</span>
+						<span>整理记忆</span>
 					</button>
 					<button
 						type="button"
@@ -356,11 +376,13 @@ export function MemorySurface({
 					>
 						<RefreshCw size={14} className={refreshing ? "spin" : undefined} />
 					</button>
+					<button type="button" className="button secondary" aria-expanded={showMemoryManagement} onClick={() => setShowMemoryManagement(value => !value)}>权限与版本</button>
 					<button type="button" className="button secondary rail-toggle" onClick={onOpenSidebar}>
 						<Menu size={15} />
 					</button>
 				</div>
 			</header>
+			{showMemoryManagement && <MemoryGovernancePanel workspace={workspace ?? ""} />}
 
 			{notice && (
 				<div
@@ -386,15 +408,14 @@ export function MemorySurface({
 				</div>
 			)}
 
-			{/* 3-Domain Architecture Navigation Bar (UI Architecture v2) */}
-			<div className="memory-tabs-bar" style={{ display: "flex", gap: 8, padding: "0 24px", background: "var(--bg-elevated)", borderBottom: "1px solid var(--border)" }}>
+			<div className="memory-tabs-bar" role="tablist" aria-label="记忆分类">
 				<button
 					type="button"
 					onClick={() => setActiveDomain("user")}
 					className={`context-tab ${activeDomain === "user" ? "active" : ""}`}
 				>
 					<BrainCircuit size={14} />
-					<span>USER MODEL (用户画像与偏好 · {personalMemories.length})</span>
+					<span>关于我 · {personalMemories.length}</span>
 				</button>
 				<button
 					type="button"
@@ -402,7 +423,7 @@ export function MemorySurface({
 					className={`context-tab ${activeDomain === "knowledge" ? "active" : ""}`}
 				>
 					<BookOpen size={14} />
-					<span>PROJECT KNOWLEDGE (项目知识与决策)</span>
+					<span>项目知识</span>
 				</button>
 				<button
 					type="button"
@@ -410,7 +431,7 @@ export function MemorySurface({
 					className={`context-tab ${activeDomain === "experience" ? "active" : ""}`}
 				>
 					<Zap size={14} />
-					<span>AGENT EXPERIENCE (智能体经验与技能 · {hubData?.skills.length ?? 0})</span>
+					<span>经验与技能 · {hubData?.skills.length ?? 0}</span>
 				</button>
 			</div>
 
@@ -547,7 +568,7 @@ export function MemorySurface({
 										color: "var(--text)",
 										resize: "vertical",
 									}}
-									placeholder="# OpenPI Knowledge Handbook..."
+									placeholder="# AetherOS Knowledge Handbook..."
 								/>
 							</div>
 						) : (
@@ -573,7 +594,7 @@ export function MemorySurface({
 											onClick={() => {
 												setIsEditingHandbook(true);
 												setHandbookDraft(
-													"# OpenPI Knowledge Handbook\n\n## User Preferences & Habits\n- 偏好简洁回答\n\n## Architecture & Conventions\n- 项目遵循两阶段记忆规范\n\n## Troubleshooting Lessons\n- macOS ditto 解决符号链接打包问题\n",
+													"# AetherOS Knowledge Handbook\n\n## User Preferences & Habits\n- 偏好简洁回答\n\n## Architecture & Conventions\n- 项目遵循两阶段记忆规范\n\n## Troubleshooting Lessons\n- macOS ditto 解决符号链接打包问题\n",
 												);
 											}}
 										>
@@ -837,10 +858,34 @@ export function MemorySurface({
 								<Layers size={13} />
 								<span>会话证据归档 ({hubData?.rolloutSummaries.length ?? 0})</span>
 							</button>
+							<button
+								type="button"
+								className={`button secondary ${experienceTab === "harness" ? "active" : ""}`}
+								style={{
+									background: experienceTab === "harness" ? "var(--accent-soft)" : undefined,
+									borderColor: experienceTab === "harness" ? "var(--accent)" : undefined,
+									color: experienceTab === "harness" ? "var(--accent)" : undefined,
+									fontWeight: experienceTab === "harness" ? 600 : undefined,
+								}}
+								onClick={() => setExperienceTab("harness")}
+							>
+								<Sparkles size={13} />
+								<span>技能进化实验</span>
+							</button>
 						</div>
 
-						{experienceTab === "skills" && (
-					<div style={{ display: "flex", flexDirection: "column", gap: 18, maxWidth: 960, margin: "0 auto" }}>
+						{experienceTab === "skills" && (() => {
+							const allSkills = hubData?.skills ?? [];
+							const synthSkills = allSkills.filter((s) => s.origin === "synthesized" || s.synthesized);
+							const fixedSkills = allSkills.filter((s) => !(s.origin === "synthesized" || s.synthesized));
+							const visibleSkills =
+								skillOriginFilter === "synthesized"
+									? synthSkills
+									: skillOriginFilter === "curated"
+										? fixedSkills
+										: allSkills;
+							return (
+					<div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 960, margin: "0 auto", width: "100%" }}>
 						<div
 							className="glass-card"
 							style={{
@@ -848,82 +893,178 @@ export function MemorySurface({
 								display: "flex",
 								justifyContent: "space-between",
 								alignItems: "center",
-								gap: 16,
+								flexWrap: "wrap",
+								gap: 12,
 							}}
 						>
 							<div>
-								<h3 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>自进化技能库 (Synthesized Skills)</h3>
+								<h3 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>自进化技能库（严格重复验证门禁 · 上限 18 条）</h3>
 								<p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--text-secondary)" }}>
-									从重复排障与执行成功经验中提炼的标准可执行规约（存储在 <code>~/.openpi/memories/skills/</code>），从静态记忆蜕变为生产力。
+									仅在同类排障/构建步骤跨会话重复出现且含可执行命令或校验步骤时才提炼；日常问答不再自动污染技能库。
 								</p>
 							</div>
+							<div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+								<button
+									type="button"
+									className="button secondary"
+									onClick={() => void handlePruneSynthesizedSkills()}
+									disabled={pruningSkills || consolidating}
+									title="只清理低质/重复的 synthesized 自动技能，绝不删手动与内置固定技能"
+									style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+								>
+									<Trash2 size={13} />
+									<span>{pruningSkills ? "清理中…" : "清理低质自动技能"}</span>
+								</button>
+								<button
+									type="button"
+									onClick={handleConsolidateNow}
+									disabled={consolidating}
+									style={{
+										display: "flex",
+										alignItems: "center",
+										gap: 6,
+										padding: "7px 14px",
+										borderRadius: 6,
+										fontSize: 12.5,
+										fontWeight: 500,
+										cursor: consolidating ? "not-allowed" : "pointer",
+										background: "var(--accent)",
+										color: "#fff",
+										border: "none",
+										whiteSpace: "nowrap",
+										boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
+										transition: "all 0.2s ease",
+									}}
+								>
+									<Sparkles size={14} />
+									<span>{consolidating ? "正在严格提炼…" : "一键提炼自进化技能"}</span>
+								</button>
+							</div>
+						</div>
+
+						<div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
 							<button
 								type="button"
-								onClick={handleConsolidateNow}
-								disabled={consolidating}
-								style={{
-									display: "flex",
-									alignItems: "center",
-									gap: 6,
-									padding: "7px 14px",
-									borderRadius: 6,
-									fontSize: 12.5,
-									fontWeight: 500,
-									cursor: consolidating ? "not-allowed" : "pointer",
-									background: "var(--accent)",
-									color: "#fff",
-									border: "none",
-									whiteSpace: "nowrap",
-									boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
-									transition: "all 0.2s ease",
-								}}
+								className={`context-tab ${skillOriginFilter === "synthesized" ? "active" : ""}`}
+								style={{ fontSize: 12, padding: "5px 11px" }}
+								onClick={() => setSkillOriginFilter("synthesized")}
 							>
-								<Sparkles size={14} />
-								<span>{consolidating ? "正在提炼技能中…" : "一键提炼自进化技能"}</span>
+								✨ 自进化沉淀 ({synthSkills.length})
+							</button>
+							<button
+								type="button"
+								className={`context-tab ${skillOriginFilter === "curated" ? "active" : ""}`}
+								style={{ fontSize: 12, padding: "5px 11px" }}
+								onClick={() => setSkillOriginFilter("curated")}
+							>
+								📦 固定/手动技能 ({fixedSkills.length})
+							</button>
+							<button
+								type="button"
+								className={`context-tab ${skillOriginFilter === "all" ? "active" : ""}`}
+								style={{ fontSize: 12, padding: "5px 11px" }}
+								onClick={() => setSkillOriginFilter("all")}
+							>
+								全部 ({allSkills.length})
 							</button>
 						</div>
 
-						{hubData?.skills && hubData.skills.length > 0 ? (
-							<div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-								{hubData.skills.map((skill) => (
+						{visibleSkills.length > 0 ? (
+							<div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+								{visibleSkills.map((skill) => {
+									const isExpanded = expandedSkillName === skill.name;
+									const canDelete = skill.origin !== "curated";
+									return (
 									<div
 										key={skill.name}
 										className="glass-card"
 										style={{
-											padding: "18px 22px",
+											padding: "14px 18px",
 										}}
 									>
-										<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12, gap: 12 }}>
-											<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-												<Zap size={15} style={{ color: "var(--accent)" }} />
-												<strong style={{ fontSize: 14 }}>{skill.name}</strong>
-												<span style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
-													skills/{skill.name}/SKILL.md
+										<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+											<button
+												type="button"
+												onClick={() => setExpandedSkillName(isExpanded ? null : skill.name)}
+												style={{
+													display: "flex",
+													alignItems: "center",
+													gap: 8,
+													background: "transparent",
+													border: "none",
+													color: "inherit",
+													cursor: "pointer",
+													padding: 0,
+													textAlign: "left",
+													minWidth: 0,
+													flex: 1,
+												}}
+											>
+												<Zap size={14} style={{ color: skill.synthesized ? "var(--accent)" : "var(--text-secondary)", flexShrink: 0 }} />
+												<strong style={{ fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{skill.name}</strong>
+												<span
+													style={{
+														fontSize: 10.5,
+														padding: "1px 6px",
+														borderRadius: 4,
+														background: skill.synthesized ? "var(--accent-soft)" : "var(--bg-muted)",
+														color: skill.synthesized ? "var(--accent)" : "var(--text-secondary)",
+														flexShrink: 0,
+													}}
+												>
+													{skill.synthesized ? "✨ 自进化" : skill.origin === "custom" ? "🛠️ 自定义" : "📦 固定技能"}
 												</span>
+												{skill.description && (
+													<span style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+														{skill.description}
+													</span>
+												)}
+											</button>
+											<div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+												<button
+													type="button"
+													className="button quiet"
+													style={{ fontSize: 11.5, padding: "2px 8px" }}
+													onClick={() => setExpandedSkillName(isExpanded ? null : skill.name)}
+												>
+													{isExpanded ? "收起" : "展开"}
+												</button>
+												{canDelete && (
+													<button
+														type="button"
+														className="button quiet danger"
+														title="删除此沉淀技能"
+														style={{ padding: "3px 6px" }}
+														onClick={() => void handleDeleteMemorySkill(skill.name)}
+													>
+														<Trash2 size={12} />
+													</button>
+												)}
 											</div>
-											{skill.description && (
-												<span style={{ fontSize: 12, color: "var(--text-secondary)", maxWidth: "55%", textAlign: "right", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-													{skill.description}
-												</span>
-											)}
 										</div>
-										<div style={{ padding: 14, borderRadius: 8, background: "var(--bg-muted)", fontSize: 13, lineHeight: 1.6 }}>
-											<MarkdownText text={skill.content ? (skill.content.trim().startsWith("---") && skill.content.split("---").length >= 3 ? skill.content.split("---").slice(2).join("---").trim() : skill.content) : (skill.description || "暂无具体正文规约")} />
-										</div>
+										{isExpanded && (
+											<div style={{ marginTop: 12, padding: 14, borderRadius: 8, background: "var(--bg-muted)", fontSize: 13, lineHeight: 1.6 }}>
+												<MarkdownText text={skill.content ? (skill.content.trim().startsWith("---") && skill.content.split("---").length >= 3 ? skill.content.split("---").slice(2).join("---").trim() : skill.content) : (skill.description || "暂无具体正文规约")} />
+											</div>
+										)}
 									</div>
-								))}
+									);
+								})}
 							</div>
 						) : (
 							<div style={{ textAlign: "center", padding: "40px 20px", color: "var(--text-tertiary)" }}>
 								<Zap size={32} style={{ opacity: 0.4, marginBottom: 10 }} />
-								<p style={{ margin: 0, fontSize: 13.5 }}>暂无自动生成的自进化技能</p>
+								<p style={{ margin: 0, fontSize: 13.5 }}>
+									{skillOriginFilter === "synthesized" ? "当前没有冗余自动技能，库很干净" : "暂无技能"}
+								</p>
 								<p style={{ margin: "4px 0 0", fontSize: 12 }}>
-									当某一类排错或构建操作被重复验证多次时，全局整理会自动提炼为可复用标准技能
+									只有经过跨会话重复验证、包含真实可执行排障/构建步骤的经验才会被提炼为自进化技能。
 								</p>
 							</div>
 						)}
 					</div>
-				)}
+							);
+						})()}
 						{experienceTab === "rollout" && (
 					<div style={{ display: "flex", flexDirection: "column", gap: 18, maxWidth: 960, margin: "0 auto" }}>
 						<div
@@ -934,7 +1075,7 @@ export function MemorySurface({
 						>
 							<h3 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>会话回溯与证据链归档 (Rollout Summaries)</h3>
 							<p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--text-secondary)" }}>
-								Stage 1 在每轮会话结束后自动异步提取，归档到 <code>~/.openpi/memories/rollout_summaries/</code>，提供事实溯源支撑。
+								Stage 1 在每轮会话结束后自动异步提取，归档到 <code>~/.aether/memories/rollout_summaries/</code>，提供事实溯源支撑。
 							</p>
 						</div>
 
@@ -1011,9 +1152,237 @@ export function MemorySurface({
 						)}
 					</div>
 				)}
+				{experienceTab === "harness" && <HarnessLabPanel workspace={workspace} />}
 					</div>
 				)}
 			</div>
 		</section>
 	);
+}
+
+type HarnessCandidateView = {
+	id: string;
+	name: string;
+	dimension: string;
+	content: string;
+	notes: string;
+};
+
+type HarnessExperimentView = {
+	id: string;
+	task_label: string;
+	state: string;
+	selected_id?: string;
+	selection_reason?: string;
+	candidates?: HarnessCandidateView[];
+	probes?: Array<{ candidate_id: string; summary: string; delivered: boolean; score?: number }>;
+	baseline_probe?: { score?: number };
+};
+
+function HarnessLabPanel({ workspace }: { workspace?: string }) {
+	const [task, setTask] = useState("");
+	const [mustContain, setMustContain] = useState("");
+	const [mustNotContain, setMustNotContain] = useState("");
+	const [benchmarkManifest, setBenchmarkManifest] = useState("");
+	const [experiments, setExperiments] = useState<HarnessExperimentView[]>([]);
+	const [loading, setLoading] = useState(false);
+	const [running, setRunning] = useState(false);
+	const [accepting, setAccepting] = useState<string | null>(null);
+	const [benchmarking, setBenchmarking] = useState<string | null>(null);
+	const [notice, setNotice] = useState<string | null>(null);
+
+	const load = async () => {
+		setLoading(true);
+		try {
+			const result = await desktopApi.listHarnessExperiments(workspace || "general");
+			setExperiments((result.experiments ?? []) as HarnessExperimentView[]);
+		} catch {
+			setExperiments([]);
+		} finally {
+			setLoading(false);
+		}
+	};
+	useEffect(() => { void load(); }, [workspace]);
+
+	const run = async () => {
+		if (!workspace || !task.trim()) return;
+		setRunning(true);
+		try {
+			const required = mustContain.split("\n").map((line) => line.trim()).filter(Boolean);
+			const forbidden = mustNotContain.split("\n").map((line) => line.trim()).filter(Boolean);
+			if (required.length + forbidden.length > 20) {
+				setNotice("最多可以设置 20 条检查项。");
+				return;
+			}
+			const result = await desktopApi.harnessEvolveReadonly(
+				task.trim(), workspace, workspace, task.trim().slice(0, 120),
+				required.length + forbidden.length > 0
+					? { must_contain: required, must_not_contain: forbidden }
+					: undefined,
+			);
+			setNotice(result.selectedId === "baseline" ? "基线胜出，没有改写现有技能。" : "候选技能已选出；检查证据后可手动采纳。 ");
+			setTask("");
+			await load();
+		} catch (error) {
+			setNotice(`实验失败：${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			setRunning(false);
+		}
+	};
+
+	const accept = async (id: string) => {
+		setAccepting(id);
+		try {
+			const result = await desktopApi.acceptHarnessSkill(id);
+			setNotice(`技能通过安全扫描并已采纳：${result.filePath}`);
+			await load();
+		} catch (error) {
+			setNotice(`采纳失败：${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			setAccepting(null);
+		}
+	};
+
+	const runBenchmark = async (experimentId: string) => {
+		if (!workspace || !benchmarkManifest.trim()) return;
+		setBenchmarking(experimentId);
+		try {
+			const { report, reportPath } = await desktopApi.runHarnessBenchmark(
+				experimentId, benchmarkManifest.trim(), workspace,
+			);
+			const delta = report.score_delta >= 0 ? "+" : "";
+			setNotice(`${report.benchmark_id} 完成：基线 ${(report.baseline_score * 100).toFixed(1)}%，候选 ${(report.candidate_score * 100).toFixed(1)}%，变化 ${delta}${(report.score_delta * 100).toFixed(1)} 个百分点。报告已保存：${reportPath}`);
+		} catch (error) {
+			setNotice(`基准运行失败：${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			setBenchmarking(null);
+		}
+	};
+
+	return (
+		<div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+			<div className="glass-card" style={{ padding: 18 }}>
+				<h3 style={{ margin: "0 0 6px", fontSize: 14 }}>技能进化实验</h3>
+				<p style={{ margin: "0 0 12px", color: "var(--text-secondary)", fontSize: 12, lineHeight: 1.6 }}>
+				运行基线、两个候选技能和一个组合候选，再盲选并反思结果。可添加大小写不敏感的字面文本检查做客观评分（不判断语义）；当前只开放只读任务。每个 agent 阶段最多 60 秒、10 次只读工具调用，结果不会自动写入正式技能库。
+				</p>
+				<textarea
+					value={task}
+					onChange={(event) => setTask(event.target.value)}
+					placeholder="例如：审查当前工作树的改动并列出具体风险。"
+					rows={4}
+					maxLength={32000}
+					style={{ width: "100%", resize: "vertical", boxSizing: "border-box", padding: 12, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-card)", color: "var(--text)", font: "inherit", fontSize: 12.5 }}
+				/>
+				<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 10 }}>
+					<label style={{ display: "flex", flexDirection: "column", gap: 5, color: "var(--text-secondary)", fontSize: 11.5 }}>
+						必须出现的文本（每行一项）
+						<textarea value={mustContain} onChange={(event) => setMustContain(event.target.value)} rows={3} placeholder={"例如：\n结论\n文件路径"} style={{ resize: "vertical", padding: 9, borderRadius: 7, border: "1px solid var(--border)", background: "var(--bg-card)", color: "var(--text)", font: "inherit" }} />
+					</label>
+					<label style={{ display: "flex", flexDirection: "column", gap: 5, color: "var(--text-secondary)", fontSize: 11.5 }}>
+						禁止出现的文本（每行一项）
+						<textarea value={mustNotContain} onChange={(event) => setMustNotContain(event.target.value)} rows={3} placeholder={"例如：\n未验证\n暂无证据"} style={{ resize: "vertical", padding: 9, borderRadius: 7, border: "1px solid var(--border)", background: "var(--bg-card)", color: "var(--text)", font: "inherit" }} />
+					</label>
+				</div>
+				<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 10, gap: 12 }}>
+					<span style={{ fontSize: 11.5, color: "var(--text-tertiary)" }}>工作区：{workspace ? shortWorkspacePath(workspace) : "未选择"} · 只读实验</span>
+					<button type="button" className="button primary" onClick={run} disabled={!workspace || !task.trim() || running}>
+						{running ? <><RefreshCw size={13} className="spin" /> 正在运行…</> : <><Sparkles size={13} /> 开始实验</>}
+					</button>
+				</div>
+				{notice && <p role="status" style={{ margin: "10px 0 0", fontSize: 12 }}>{notice}</p>}
+			</div>
+			<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+				<strong style={{ fontSize: 13 }}>实验记录</strong>
+				<button type="button" className="button secondary" onClick={() => void load()} disabled={loading}>
+					<RefreshCw size={13} className={loading ? "spin" : undefined} /> 刷新
+				</button>
+			</div>
+			<div className="glass-card" style={{ padding: 16 }}>
+				<strong style={{ fontSize: 13 }}>运行 benchmark task pack</strong>
+				<p style={{ color: "var(--text-secondary)", fontSize: 11.5, lineHeight: 1.5 }}>选择一个已选出的候选技能，再用 JSON manifest 对基线和候选逐任务对比。最多 8 个只读任务；评分规则不会发送给被测 agent。</p>
+				<div style={{ display: "flex", gap: 8 }}>
+					<input value={benchmarkManifest} onChange={(event) => setBenchmarkManifest(event.target.value)} placeholder="工作区内 manifest 路径，例如 .aetheros/harness-bench/review.json" style={{ flex: 1, minWidth: 0, padding: 9, borderRadius: 7, border: "1px solid var(--border)", background: "var(--bg-card)", color: "var(--text)", font: "inherit", fontSize: 12 }} />
+				</div>
+			</div>
+			<OfficialBenchmarkPanel experiments={experiments} />
+			{experiments.map((experiment) => {
+				const selected = experiment.candidates?.find((candidate) => candidate.id === experiment.selected_id);
+				return (
+					<div key={experiment.id} className="glass-card" style={{ padding: 16 }}>
+						<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+							<div>
+								<strong style={{ fontSize: 13 }}>{experiment.task_label}</strong>
+								<div style={{ color: "var(--text-tertiary)", fontSize: 11, marginTop: 3 }}>状态：{experiment.state} · 选择：{experiment.selected_id ?? "未选择"}</div>
+							</div>
+							<div style={{ display: "flex", gap: 6 }}>
+								{selected && (experiment.state === "selected" || experiment.state === "accepted") && <button type="button" className="button secondary" onClick={() => void runBenchmark(experiment.id)} disabled={!benchmarkManifest.trim() || benchmarking !== null}>{benchmarking === experiment.id ? "运行中…" : "对比 benchmark"}</button>}
+								{selected && experiment.state === "selected" && <button type="button" className="button secondary" onClick={() => void accept(experiment.id)} disabled={accepting === experiment.id}>{accepting === experiment.id ? "检查中…" : "采纳选中技能"}</button>}
+							</div>
+						</div>
+						{selected && <p style={{ margin: "10px 0 0", fontSize: 12 }}>{selected.name}: {selected.notes}</p>}
+						{experiment.selection_reason && <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--text-secondary)" }}>盲选理由：{experiment.selection_reason}</p>}
+						<details style={{ marginTop: 10 }}>
+							<summary style={{ cursor: "pointer", fontSize: 11.5 }}>查看候选技能与试跑证据</summary>
+							<div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+								{experiment.candidates?.map((candidate) => {
+									const receipt = experiment.probes?.find((probe) => probe.candidate_id === candidate.id);
+									return <div key={candidate.id} style={{ padding: 10, borderRadius: 6, background: "var(--bg-muted)", fontSize: 11.5 }}><strong>{candidate.name} · {candidate.dimension}{receipt?.score !== undefined ? ` · 评分 ${(receipt.score * 100).toFixed(0)}%` : ""}</strong><p style={{ whiteSpace: "pre-wrap", margin: "5px 0" }}>{receipt?.summary ?? "暂无试跑记录"}</p><details><summary>查看技能正文</summary><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{candidate.content}</pre></details></div>;
+								})}
+							</div>
+						</details>
+					</div>
+				);
+			})}
+			{!loading && experiments.length === 0 && <p style={{ color: "var(--text-tertiary)", fontSize: 12 }}>还没有实验。先选一个只读、结果可以比较的任务。</p>}
+		</div>
+	);
+}
+
+function OfficialBenchmarkPanel({ experiments }: { experiments: HarnessExperimentView[] }) {
+	const [kind, setKind] = useState("job_bench");
+	const [repository, setRepository] = useState("");
+	const [judgeModel, setJudgeModel] = useState("");
+	const [judgeBase, setJudgeBase] = useState("");
+	const [tasks, setTasks] = useState<Array<{ id: string; domain: string }>>([]);
+	const [taskId, setTaskId] = useState("");
+	const [experimentId, setExperimentId] = useState("");
+	const [busy, setBusy] = useState(false);
+	const [result, setResult] = useState("");
+	const eligible = experiments.filter((e) => (e.state === "selected" || e.state === "accepted") && e.selected_id && e.selected_id !== "baseline");
+	const activeExperimentId = eligible.some((e) => e.id === experimentId) ? experimentId : eligible[0]?.id || "";
+	const config = () => ({ kind, repository, judge_model: judgeModel || undefined, judge_api_base: judgeBase || undefined });
+	const discover = async () => {
+		setBusy(true);
+		try {
+			const data = await desktopApi.listOfficialHarnessTasks(config());
+			setTasks(data.tasks); setTaskId(data.tasks[0]?.id ?? "");
+			setResult(`发现 ${data.tasks.length} 个官方任务。`);
+		} catch (error) { setResult(String(error)); }
+		finally { setBusy(false); }
+	};
+	const run = async () => {
+		setBusy(true);
+		try {
+			const data = await desktopApi.runOfficialHarnessBenchmark(activeExperimentId, taskId, config());
+			setResult(data.report.outcomes.map((outcome) => `${outcome.variant}: ${outcome.status}${outcome.score ? ` ${(outcome.score.normalized * 100).toFixed(1)}%` : ""}${outcome.reports ? ` ${outcome.reports.map(([, score]) => `${(score.normalized * 100).toFixed(1)}%`).join(", ")}` : ""}${outcome.error ? ` — ${outcome.error}` : ""}`).join("\n") + `\n报告：${data.reportPath}`);
+		} catch (error) { setResult(String(error)); }
+		finally { setBusy(false); }
+	};
+	const inputStyle = { padding: 8, borderRadius: 6, border: "1px solid var(--border)", background: "var(--bg-card)", color: "var(--text)", fontSize: 12 };
+	return <div className="glass-card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 9 }}>
+		<strong style={{ fontSize: 13 }}>官方 benchmark</strong>
+		<p style={{ margin: 0, color: "var(--text-secondary)", fontSize: 12 }}>在独立目录运行 JobBench 或 LAB 任务，并按官方评分规则比较基线与候选。</p>
+		<select aria-label="Benchmark" style={inputStyle} value={kind} onChange={(e) => { setKind(e.target.value); setTasks([]); setTaskId(""); }}>
+			<option value="job_bench">JobBench</option><option value="lab">LAB</option>
+		</select>
+		<input aria-label="官方 benchmark 目录" style={inputStyle} value={repository} onChange={(e) => { setRepository(e.target.value); setTasks([]); setTaskId(""); }} placeholder="已安装的官方 benchmark 目录（绝对路径）" />
+		<input style={inputStyle} value={judgeModel} onChange={(e) => setJudgeModel(e.target.value)} placeholder="官方 grader 模型 ID" />
+		<input style={inputStyle} value={judgeBase} onChange={(e) => setJudgeBase(e.target.value)} placeholder="评分 API base URL（可选）" />
+		<button className="button secondary" type="button" onClick={() => void discover()} disabled={busy || !repository.trim()}>读取官方任务</button>
+		<select aria-label="官方任务" style={inputStyle} value={taskId} onChange={(e) => setTaskId(e.target.value)}><option value="">选择官方任务</option>{tasks.map((task) => <option key={task.id} value={task.id}>{task.domain} · {task.id}</option>)}</select>
+		<select aria-label="对比候选技能" style={inputStyle} value={activeExperimentId} onChange={(e) => setExperimentId(e.target.value)}>{eligible.length === 0 && <option value="">先选出一个候选技能</option>}{eligible.map((e) => <option key={e.id} value={e.id}>{e.task_label}</option>)}</select>
+		<button className="button primary" type="button" onClick={() => void run()} disabled={busy || !taskId || eligible.length === 0}>{busy ? "运行中…" : "运行官方对比"}</button>
+		{result && <p role="status" style={{ fontSize: 12, whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{result}</p>}
+	</div>;
 }

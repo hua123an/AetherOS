@@ -6,8 +6,8 @@ import { PersonaTab } from "./tabs/persona-tab";
 import { ModelsTab } from "./tabs/models-tab";
 import { ExtensionsTab } from "./tabs/extensions-tab";
 import { SecurityTab } from "./tabs/security-tab";
+import { DataRetentionTab } from "./tabs/data-retention-tab";
 import { LanTab } from "./tabs/lan-tab";
-import { BackendTab } from "./tabs/backend-tab";
 import { AboutTab } from "./tabs/about-tab";
 import { desktopApi } from "../../../../api";
 import type { MarketplacePackage } from "../../../../marketplace";
@@ -25,10 +25,9 @@ export interface SettingsSurfaceProps {
 	initialTab?: SettingsTabId;
 	onClose: () => void;
 	onReload?: () => Promise<void>;
+	onCapabilitiesChange?: (next: ConversationCapabilities) => void;
 	onUseSkill?: (name: string) => void;
-	onConfigureMcp?: () => void;
 	onInstallPackage?: (marketPackage: MarketplacePackage) => void;
-	onRemoveMcp?: (source: string, local: boolean) => void;
 	onRemovePackage?: (source: string) => void;
 	onInstallSkill?: (skill: MarketplacePackage) => void;
 	onRemoveSkill?: (id: string) => void;
@@ -42,10 +41,9 @@ export const SettingsSurface: FC<SettingsSurfaceProps> = ({
 	initialTab = "general",
 	onClose,
 	onReload,
+	onCapabilitiesChange,
 	onUseSkill = () => {},
-	onConfigureMcp = () => {},
 	onInstallPackage = () => {},
-	onRemoveMcp = () => {},
 	onRemovePackage = () => {},
 	onInstallSkill,
 	onRemoveSkill,
@@ -72,7 +70,7 @@ export const SettingsSurface: FC<SettingsSurfaceProps> = ({
 		try {
 			if (onReload) await onReload();
 			await loadMeta();
-			window.dispatchEvent(new Event("openpi:refresh-settings"));
+			window.dispatchEvent(new Event("aether:refresh-settings"));
 		} finally {
 			setRefreshing(false);
 		}
@@ -92,13 +90,14 @@ export const SettingsSurface: FC<SettingsSurfaceProps> = ({
 			commands: capabilities?.mcp?.commands ?? [],
 			tools: capabilities?.mcp?.tools ?? [],
 			servers: capabilities?.mcp?.servers ?? [],
+			diagnostics: capabilities?.mcp?.diagnostics ?? [],
 		},
 	};
 
 	return (
 		<div className="settings-redesign-shell">
 			{/* Top Header */}
-			<header className="settings-header" data-tauri-drag-region>
+			<header className="settings-header">
 				<div className="settings-header-left">
 					<button
 							type="button"
@@ -134,32 +133,33 @@ export const SettingsSurface: FC<SettingsSurfaceProps> = ({
 					activeTab={tab}
 					onSelectTab={setTab}
 					providerCount={providerCount}
-					mcpCount={safeCaps.mcp.packageSources.length}
+					mcpCount={safeCaps.mcp.servers.length}
 				/>
 
 				<main className="settings-main">
-					{tab === "general" && <GeneralTab instanceId={instanceId} onReload={onReload} />}
-					{tab === "persona" && <PersonaTab />}
-					{tab === "models" && <ModelsTab instanceId={instanceId} onReload={onReload} />}
-					{tab === "extensions" && (
-						<ExtensionsTab
-							conversation={conversation}
-							capabilities={capabilities}
-							loading={loading}
-							busy={busy}
-							onUseSkill={onUseSkill}
-							onConfigureMcp={onConfigureMcp}
-							onInstallPackage={onInstallPackage}
-							onRemoveMcp={onRemoveMcp}
-							onRemovePackage={onRemovePackage}
-							onInstallSkill={onInstallSkill}
-							onRemoveSkill={onRemoveSkill}
-						/>
-					)}
-					{tab === "security" && <SecurityTab instanceId={instanceId} onReload={onReload} />}
-					{tab === "backend" && <BackendTab />}
-					{tab === "lan" && <LanTab />}
-					{tab === "about" && <AboutTab capabilities={capabilities} />}
+					<div key={tab} className="surface-pane-enter">
+						{tab === "general" && <GeneralTab instanceId={instanceId} onReload={onReload} />}
+						{tab === "persona" && <PersonaTab />}
+						{tab === "models" && <ModelsTab instanceId={instanceId} onReload={onReload} />}
+						{tab === "extensions" && (
+							<ExtensionsTab
+								conversation={conversation}
+								capabilities={capabilities}
+								loading={loading}
+								busy={busy}
+								onCapabilitiesChange={onCapabilitiesChange}
+								onUseSkill={onUseSkill}
+								onInstallPackage={onInstallPackage}
+								onRemovePackage={onRemovePackage}
+								onInstallSkill={onInstallSkill}
+								onRemoveSkill={onRemoveSkill}
+							/>
+						)}
+						{tab === "security" && <SecurityTab instanceId={instanceId} onReload={onReload} />}
+						{tab === "data" && <DataRetentionTab />}
+						{tab === "lan" && <LanTab />}
+						{tab === "about" && <AboutTab capabilities={capabilities} />}
+					</div>
 				</main>
 			</div>
 		</div>

@@ -168,7 +168,8 @@ test("service: a worker that cannot start keeps the reason on the roster", async
 		});
 		await service.initialize();
 		await service.add({ name: "parser", brief: "You own src/parser.rs." });
-		await settle();
+		const deadline = Date.now() + 2_000;
+		while ((service.snapshot().members.parser.failures ?? 0) < 3 && Date.now() < deadline) await settle();
 		// The member must not look idle: a worker whose first turn never ran is silent work loss.
 		const member = service.snapshot().members.parser;
 		assert.equal(member.phase, "waiting");
@@ -176,6 +177,35 @@ test("service: a worker that cannot start keeps the reason on the roster", async
 		assert.equal(service.status().members.find((entry) => entry.name === "parser").lastError, "provider refused the first turn");
 		service.stop();
 	} finally {
+		await cleanup(root);
+	}
+});
+
+test("service: a failed first turn replays the brief before acknowledging it", async () => {
+	const root = await mkdtemp(join(tmpdir(), "swarm-first-brief-retry-"));
+	const deliveries = [];
+	let service;
+	try {
+		service = createSwarmService({
+			store: createFileSwarmStore(root),
+			coordinatorConversationId: "conv-coordinator",
+			runtime: {
+				spawn: async ({ name }) => ({ conversationId: `conv-${name}` }),
+				resume: async ({ name, posts }) => {
+					deliveries.push(posts.map((post) => post.seq));
+					assert.equal(service.snapshot().members[name].lastReadSeq, 0);
+					if (deliveries.length === 1) throw new Error("temporary startup failure");
+					await service.acknowledge(name);
+				},
+			},
+		});
+		const { briefSeq } = await service.add({ name: "parser", brief: "Read the parser fixture." });
+		const deadline = Date.now() + 2_000;
+		while (service.snapshot().members.parser.lastReadSeq !== briefSeq && Date.now() < deadline) await settle();
+		assert.deepEqual(deliveries, [[briefSeq], [briefSeq]]);
+		assert.equal(service.snapshot().members.parser.lastReadSeq, briefSeq);
+	} finally {
+		service?.stop();
 		await cleanup(root);
 	}
 });
@@ -241,9 +271,8 @@ test("service: add briefs publicly, parks the worker, and wakes it only when nam
 		assert.equal(board.posts[0].text.startsWith("@parser "), true);
 		assert.equal(board.posts[0].kind, "brief");
 
-		// The cursor sits past the brief so the engine never re-delivers it — which means the brief
-		// itself has to start the worker. A worker that is never handed its first turn just sleeps.
-		assert.equal(service.snapshot().members.parser.lastReadSeq, 1);
+		// The brief stays unread until its turn acknowledges it.
+		assert.equal(service.snapshot().members.parser.lastReadSeq, 0);
 		await settle();
 		assert.equal(resumed.length, 1);
 		assert.equal(resumed[0].name, "parser");
@@ -404,6 +433,8 @@ test("release keeps the cursor, so the same post can wake the member again", asy
 		});
 		await service.initialize();
 		await service.add({ name: "docs", brief: "write the README" });
+		await settle();
+		await service.acknowledge("docs");
 		await service.post({ agent: "coordinator", text: "@docs start now" });
 		await settle();
 		assert.equal(service.snapshot().members.docs.lastReadSeq, 1);
@@ -413,7 +444,7 @@ test("release keeps the cursor, so the same post can wake the member again", asy
 		assert.equal(service.snapshot().members.docs.phase, "waiting");
 		assert.equal(service.snapshot().members.docs.lastReadSeq, 1);
 		await settle();
-		assert.equal(resumed.length, 2);
+		assert.deepEqual(resumed.map(({ posts }) => posts.map(({ seq }) => seq)), [[1], [2], [2]]);
 	} finally {
 		service?.stop();
 		await settle();
@@ -438,9 +469,11 @@ test("同一帖烧掉三次回合就停止自动重试，而不是无限重放",
 		});
 		await service.initialize();
 		await service.add({ name: "docs", brief: "write the README" });
+		await settle();
+		await service.acknowledge("docs");
 		await service.post({ agent: "coordinator", text: "@docs start now" });
 		await settle();
-		const before = resumed.length; // the brief
+		const before = resumed.length; // the brief and first delivery
 
 		// Each failed turn replays the same post: the first two retries still run ...
 		await service.release("docs");
@@ -564,4 +597,229 @@ test("/swarm 是需求，不是点名：谁来干、几个，由协调者决定"
 	assert.ok(brief.includes("自己决定要几个 worker"), brief);
 	assert.ok(brief.includes("修一下 lexer"));
 	assert.ok(brief.includes("brief"));
+});
+
+test("service: coordinator waits for all active workers before waking once with every accumulated report", async () => {
+	const root = await mkdtemp(join(tmpdir(), "swarm-coord-wait-"));
+	const coordinatorWakes = [];
+	let service;
+	try {
+		service = createSwarmService({
+			store: createFileSwarmStore(root),
+			coordinatorConversationId: "conv-coordinator",
+			now: () => "2026-11-27T01:00:00.000Z",
+			runtime: {
+				async spawn(input) { return { conversationId: `conv-${input.name}` }; },
+				async resume(input) {
+					if (input.name === "coordinator") {
+						coordinatorWakes.push(input.posts.map((item) => item.seq));
+						await service.acknowledge("coordinator");
+					}
+				},
+			},
+		});
+		await service.initialize();
+		await service.park("coordinator");
+		await service.add({ name: "recon", brief: "Recon target" });
+		await service.add({ name: "binscan", brief: "Inspect binary" });
+		await service.add({ name: "config", brief: "Inspect config" });
+		await settle();
+
+		// First worker reports and finishes while two siblings are still working -> no premature summary.
+		await service.post({ agent: "recon", text: "recon complete" });
+		await service.acknowledge("recon");
+		await settle();
+		assert.deepEqual(coordinatorWakes, [], "coordinator must stay parked while binscan and config are working");
+
+		// Second worker reports and finishes while config is still working -> still wait.
+		await service.post({ agent: "binscan", text: "binscan complete" });
+		await service.acknowledge("binscan");
+		await settle();
+		assert.deepEqual(coordinatorWakes, [], "coordinator must stay parked while config is working");
+
+		// Last worker reports and finishes -> coordinator wakes ONCE with all 3 reports together.
+		await service.post({ agent: "config", text: "config complete" });
+		await service.acknowledge("config");
+		await settle();
+		assert.equal(coordinatorWakes.length, 1, "coordinator must wake exactly once after all workers settle");
+		assert.deepEqual(coordinatorWakes[0], [4, 5, 6], "single coordinator wake carries every accumulated worker report");
+	} finally {
+		service?.stop();
+		await settle();
+		await cleanup(root);
+	}
+});
+
+test("service: coordinator wakes cleanly when the last remaining worker is killed or pauses after 3 failures", async () => {
+	const root = await mkdtemp(join(tmpdir(), "swarm-coord-kill-"));
+	const coordinatorWakes = [];
+	let service;
+	try {
+		service = createSwarmService({
+			store: createFileSwarmStore(root),
+			coordinatorConversationId: "conv-coordinator",
+			now: () => "2026-11-27T01:05:00.000Z",
+			runtime: {
+				async spawn(input) { return { conversationId: `conv-${input.name}` }; },
+				async resume(input) {
+					if (input.name === "coordinator") {
+						coordinatorWakes.push(input.posts.map((item) => item.seq));
+						await service.acknowledge("coordinator");
+					}
+				},
+			},
+		});
+		await service.initialize();
+		await service.park("coordinator");
+		await service.add({ name: "fast", brief: "Fast scan" });
+		await service.add({ name: "broken", brief: "Failing scan" });
+		await service.add({ name: "hung", brief: "Killed scan" });
+		await settle();
+
+		await service.post({ agent: "fast", text: "fast done" });
+		await service.acknowledge("fast");
+		await settle();
+		assert.equal(coordinatorWakes.length, 0);
+
+		// `broken` fails 3 times and pauses with atomic lastError recording; `hung` is still working.
+		await service.release("broken", { error: new Error("Pi run exceeded the 80-tool-call budget") });
+		await settle();
+		await service.release("broken", { error: new Error("Pi run exceeded the 80-tool-call budget") });
+		await settle();
+		await service.release("broken", { error: new Error("Pi run exceeded the 80-tool-call budget") });
+		await settle();
+		const broken = service.status().members.find((entry) => entry.name === "broken");
+		assert.equal(broken.failures, 3);
+		assert.equal(broken.lastError, "Pi run exceeded the 80-tool-call budget");
+		assert.equal(coordinatorWakes.length, 0, "hung worker is still active");
+
+		// Killing the last active worker triggers coordinator consolidation immediately.
+		await service.kill("hung");
+		await settle();
+		assert.equal(coordinatorWakes.length, 1, "killing last active worker wakes coordinator");
+		assert.deepEqual(coordinatorWakes[0], [4]);
+	} finally {
+		service?.stop();
+		await settle();
+		await cleanup(root);
+	}
+});
+
+test("swarm-ops: budget exhaustion escalates worker retries into soft and hard wrap-up convergence modes", async () => {
+	const { isSwarmBudgetError, resolveSwarmWrapUpMode, renderSwarmMemberDigest } = await import("../dist/swarm-ops.js");
+	assert.equal(isSwarmBudgetError("Pi run exceeded the 80-tool-call budget"), true);
+	assert.equal(isSwarmBudgetError("Pi run exceeded the 900000ms time budget"), true);
+	assert.equal(isSwarmBudgetError("Pi run exceeded the 64000-token budget"), true);
+	assert.equal(isSwarmBudgetError("network ECONNRESET"), false);
+	assert.equal(isSwarmBudgetError(null), false);
+
+	assert.equal(resolveSwarmWrapUpMode(0, "Pi run exceeded the 80-tool-call budget"), "none");
+	assert.equal(resolveSwarmWrapUpMode(1, "network ECONNRESET"), "none");
+	assert.equal(resolveSwarmWrapUpMode(1, "Pi run exceeded the 80-tool-call budget"), "soft");
+	assert.equal(resolveSwarmWrapUpMode(2, "Pi run exceeded the 80-tool-call budget"), "hard");
+
+	const posts = [post(1, "coordinator", "@config-surface inspect zed settings", { kind: "brief" })];
+	const initial = renderSwarmMemberDigest("config-surface", posts);
+	assert.match(initial, /Execution budget: 80 tool calls max/);
+	assert.doesNotMatch(initial, /WRAP-UP MODE/);
+
+	const soft = renderSwarmMemberDigest("config-surface", posts, {
+		wrapUpMode: "soft",
+		failures: 1,
+		lastError: "Pi run exceeded the 80-tool-call budget",
+	});
+	assert.match(soft, /\[WRAP-UP MODE — RETRY #1\]/);
+	assert.match(soft, /80-tool-call budget/);
+	assert.match(soft, /post_message/);
+
+	const hard = renderSwarmMemberDigest("config-surface", posts, {
+		wrapUpMode: "hard",
+		failures: 2,
+		lastError: "Pi run exceeded the 80-tool-call budget",
+	});
+	assert.match(hard, /\[URGENT WRAP-UP MODE — FINAL ATTEMPT\]/);
+	assert.match(hard, /exploration tools are intentionally disabled/);
+	assert.match(hard, /post_message/);
+});
+
+test("tools: swarm add with tasks shards into <name>-1..n and renderSwarmBrief states dispatch tool boundaries", async () => {
+	const brief = renderSwarmBrief("梳理项目路线图");
+	assert.match(brief, /没有本地读写或 bash 工具/);
+	assert.match(brief, /至少派 1 个 worker/);
+
+	const root = await mkdtemp(join(tmpdir(), "swarm-tasks-shard-"));
+	let service;
+	try {
+		service = createSwarmService({
+			store: createFileSwarmStore(root),
+			coordinatorConversationId: "conv-coordinator",
+			now: () => "2026-11-27T01:50:00.000Z",
+			runtime: {
+				async spawn(input) { return { conversationId: `conv-${input.name}` }; },
+				async resume() {},
+			},
+		});
+		await service.initialize();
+		const tools = createSwarmTools({ service, self: "coordinator" });
+		const swarmTool = tools.find((tool) => tool.name === "swarm");
+		const out = JSON.parse((await swarmTool.execute({
+			action: "add",
+			name: "audit",
+			brief: "Check module invariants",
+			tasks: ["packages/superagent", "apps/node-daemon"],
+		})).content[0].text);
+		assert.deepEqual(out.members.map((m) => m.name), ["audit-1", "audit-2"]);
+		const board = service.snapshot().posts;
+		assert.equal(board.length, 2);
+		assert.match(board[0].text, /^@audit-1 .*Assigned slice \(1\/2\): packages\/superagent/s);
+		assert.match(board[1].text, /^@audit-2 .*Assigned slice \(2\/2\): apps\/node-daemon/s);
+	} finally {
+		service?.stop();
+		await settle();
+		await cleanup(root);
+	}
+});
+
+test("service: markWorking prevents coordinator summary from racing a follow-up dispatch turn", async () => {
+	const root = await mkdtemp(join(tmpdir(), "swarm-coord-round2-"));
+	const coordinatorWakes = [];
+	let service;
+	try {
+		service = createSwarmService({
+			store: createFileSwarmStore(root),
+			coordinatorConversationId: "conv-coordinator",
+			now: () => "2026-11-27T01:52:00.000Z",
+			runtime: {
+				async spawn(input) { return { conversationId: `conv-${input.name}` }; },
+				async resume(input) {
+					if (input.name === "coordinator") {
+						coordinatorWakes.push(input.posts.map((p) => p.seq));
+						await service.acknowledge("coordinator");
+					}
+				},
+			},
+		});
+		await service.initialize();
+		await service.park("coordinator");
+		assert.equal(service.snapshot().members.coordinator.phase, "waiting");
+
+		// Round 2 dispatch begins: coordinator is marked working while spawning workers.
+		await service.markWorking("coordinator");
+		await service.add({ name: "fast", brief: "Quick check" });
+		await settle();
+		await service.post({ agent: "fast", text: "quick check done" });
+		await service.acknowledge("fast");
+		await settle();
+		// Coordinator is still mid-dispatch, so async wake must NOT fire concurrently.
+		assert.deepEqual(coordinatorWakes, []);
+
+		// Once dispatch finishes and coordinator parks, parkDecision surfaces the ready report.
+		const decision = await service.park("coordinator");
+		assert.equal(decision.wake, true);
+		assert.equal(decision.seq, 2);
+	} finally {
+		service?.stop();
+		await settle();
+		await cleanup(root);
+	}
 });

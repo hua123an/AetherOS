@@ -1,4 +1,4 @@
-/* OpenPI Desktop — Master Stylesheet */
+/* AetherOS Desktop — Master Stylesheet */
 
 @import "./styles/base.css";
 @import "./styles/sidebar.css";
@@ -8,16 +8,14 @@
 @import "./styles/workspace.css";
 @import "./styles/git.css";
 @import "./styles/themes.css";
-@import "./styles/island.css";
 @import "./styles/personal-assistant.css";
+@import "./styles/controls.css";
+@import "./styles/message-workbench.css";
 
-/* OpenPI Dynamic Island Overlay Mode — Pure Transparency & Zero Nesting */
+/* AetherOS Dynamic Island Overlay Mode — Pure Transparency & Zero Nesting */
 :root.island-mode,
 :root.island-mode body,
 :root.island-mode #root,
-:root[data-theme-flavor].island-mode,
-:root[data-theme-flavor].island-mode body,
-:root[data-theme-flavor].island-mode #root,
 :root[data-theme].island-mode,
 :root[data-theme].island-mode body,
 :root[data-theme].island-mode #root,

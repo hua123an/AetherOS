@@ -63,7 +63,7 @@ beforeEach(() => {
 	base.threadId = `thread-${++testThread}`; // Shared cache survives component remounts, not test turns.
 	base.sessionId = `session-${testThread}`;
 	invoke.mockResolvedValue({ prediction: "请列出下一步建议。" });
-	vi.stubGlobal("window", { openpi: { invoke }, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+	vi.stubGlobal("window", { aether: { invoke }, addEventListener: vi.fn(), removeEventListener: vi.fn(),
 		localStorage: { getItem: vi.fn(() => null), setItem: vi.fn() } });
 });
 afterEach(() => { for (const slot of slots) (slot as Effect)?.cleanup?.(); vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -241,7 +241,7 @@ describe("prediction boundaries", () => {
 	it("excludes tools, custom messages, attachment payloads and reasoning", () => {
 		const messages = [
 			{ role: "toolResult", content: "tool secret" },
-			{ role: "user", content: "visible\n<openpi-attachments>secret</openpi-attachments>" },
+			{ role: "user", content: "visible\n<aether-attachments>secret</aether-attachments>" },
 			{ role: "assistant", customType: "memory", content: "hidden memory" },
 			{ role: "assistant", content: [{ type: "thinking", thinking: "secret" }, { type: "text", text: "answer" }] },
 		] as unknown as ConversationMessage[];

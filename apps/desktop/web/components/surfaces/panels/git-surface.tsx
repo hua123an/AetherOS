@@ -273,7 +273,7 @@ function GitWorkspaceSurface({
 	if (!isRepo) {
 		return (
 			<section className="git-surface" aria-label="版本管理">
-				<header className="git-surface-header" data-tauri-drag-region>
+				<header className="git-surface-header">
 					<div className="git-header-left">
 						{onClose && (
 							<button
@@ -312,7 +312,7 @@ function GitWorkspaceSurface({
 	return (
 		<section className="git-surface" aria-label="版本管理中心">
 			{/* Top Bar */}
-			<header className="git-surface-header" data-tauri-drag-region>
+				<header className="git-surface-header">
 				<div className="git-header-left">
 					{onClose && (
 						<button

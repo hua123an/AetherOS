@@ -1,3 +1,4 @@
+import { setForegroundContext } from "./foreground-context.js";
 import { activeTaskRuns } from "./task-runtime-control.js";
 import { createConnection, createServer, type Socket } from "node:net";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,32 +7,52 @@ import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseClientRequest, type ClientRequest, type ServerMessage, type SessionInfo } from "./protocol.js";
 import { dataDir, socketPath } from "./paths.js";
-import { initializeNodeDatabase } from "./database.js";
-import { readMcpConfigurationText, saveMcpConfigurationText } from "./mcp-config.js";
+import { initializeNodeDatabase, pruneMaintenanceTables, pruneStaleRunArtifacts } from "./database.js";
+import { deleteMcpServer, listMcpServerConfigs, readMcpConfigurationText, saveMcpConfigurationText, setMcpServerEnabled, upsertMcpServer } from "./mcp-config.js";
 import { admitGatewayExecution, attachGatewayExecutionMandate, finishGatewayExecution, getGatewayExecution, listGatewayExecutions, recoverInterruptedGatewayExecutions, type GatewayExecution } from "./gateway-execution-ops.js";
 import { assertActionAuthorizationExecutable, authorizeAction, beginExecutionMandate, closeExecutionMandate, createSecurityApprovalRequest, digestActionArguments, finishSecurityApprovalRequest, listCapabilitySecurityRecords, recoverInterruptedMandates, registerMandateRevocationHandler, revokeCapabilityGrant, updateActionAuthorization } from "./authorization-ops.js";
-import { createWorldIdentityLink, deleteWorldRetentionPolicy, getWorldEntity, listRuntimeEvents, listWorkspaceWorldSummaries, listWorldObservations, listWorldRetentionPolicies, pruneExpiredWorldObservations, recordWorldObservation, revokeWorldIdentityLink, upsertWorldRetentionPolicy, worldEntityIdFor } from "./world-model-ops.js";
-import { startWorldSensors } from "./world-sensors.js";
+import { createWorldIdentityLink, deleteWorldRetentionPolicy, getWorldEntity, getWorldLiveSnapshot, listRuntimeEvents, listWorkspaceWorldSummaries, listWorldObservations, listWorldRetentionPolicies, pruneExpiredWorldObservations, recordWorldObservation, revokeWorldIdentityLink, upsertWorldRetentionPolicy, worldEntityIdFor } from "./world-model-ops.js";
+import { refreshWorldSensorsNow, startWorldSensors } from "./world-sensors.js";
 import { clearRememberedToolApprovals } from "./authorization-ops.js";
 import { tryAutomaticToolApproval } from "./approval-policy.js";
 import { recordConversationTraceEvent } from "./conversation-trace-ops.js";
-import { createRuntimeCommand, executeIdempotentRuntimeCommand, recoverPendingRuntimeCommands, startRuntimeEventDispatcher, subscribeRuntimeEvent } from "./runtime-events.js";
+import { createRuntimeCommand, executeIdempotentRuntimeCommand, recoverPendingRuntimeCommands, startRuntimeEventDispatcher, subscribeRuntimeEvent, subscribeRuntimeSignal } from "./runtime-events.js";
 import { deleteRuntimeTriggerRule, evaluateRuntimeTriggerEvent, listRuntimeTriggerRules, startRuntimeTriggerEvaluator, upsertRuntimeTriggerRule } from "./trigger-ops.js";
 import { executeRuntimeTriggerAction } from "./runtime-trigger-actions.js";
-import { appendAgentMessage, appendCompaction, deleteAgentHistory, getConversation, getSessionEvents, inspectLastUserTurnForRetry, readAgentHistory, rollbackToLastUserMessage } from "./journal.js";
+import { appendAgentMessage, appendCompaction, deleteAgentHistory, forkJournalAtEntry, getConversation, getSessionEvents, inspectLastUserTurnForRetry, readAgentHistory, readSessionTitleSeed, rollbackToLastUserMessage } from "./journal.js";
 import { compactPiHistory, listPiCommands, respondToPiUi, runPiTurn } from "./agent/pi.js";
-import { autoCompactIfNeeded } from "./agent/auto-compact.js";
+import { drainPiWorkerPool, enablePiWorkerPool, evictWarmInteractiveWorker, registerIdleSessionEventHandler } from "./agent/pi-worker-host.js";
+import { invalidateAetherModelRuntimeCache } from "./agent/pi-completion.js";
+import { disposeMcpPool, testMcpServerConnection } from "./agent/mcp-tools.js";
+import { detectProjectPreview, disposeAllPreviews, getProjectPreviewStatus, startPreviewTunnel, startProjectPreview, stopPreviewTunnel, stopProjectPreview } from "./preview-ops.js";
+import { autoCompactIfNeeded, trimLaneHistory } from "./agent/auto-compact.js";
 import { loadAetherPiModelConfig, parseModelReference } from "./agent/model-config.js";
 import { configureVisionFallback, deleteModelProvider, getAppSettings, getProviderModelConfig, getUserProfile, getVisionFallback, saveModelProvider, saveUserProfile, setConversationModel, setConversationThinkingLevel, updateAppSettings } from "./conversation-config.js";
-import { applyDiffHunks as applyWorkspaceDiffHunks, defaultWorkspacePath, getGitStatus, getRepositoryMap, getSymbolReferences, getWorkspaceSummary, gitOperation, indexWorkspaceCode, readWorkspaceFile, searchCodeSymbols, searchWorkspaceCode } from "./workspace.js";
+import { applyDiffHunks as applyWorkspaceDiffHunks, defaultChatWorkspacePath, defaultWorkspacePath, getGitStatus, getRepositoryMap, getSymbolReferences, getWorkspaceSummary, gitOperation, indexWorkspaceCode, readWorkspaceFile, searchCodeSymbols, searchWorkspaceCode } from "./workspace.js";
 import { advanceTaskSchedule, cancelTaskRun, claimTaskResume, claimTaskRun, createStepRun, createTask as createStoredTask, deleteTask as deleteStoredTask, finishStepRun, finishTaskRun, getTask as getStoredTask, getTaskRunResourceBudget, getTaskStepCheckpointLineage, listDueTasks, listStepRuns, listTaskRunTraceEvents, listTasks as listStoredTasks, readRunLog, recordTaskRunCpuMillis, recordTaskRunMemorySample, recordTaskRunTraceEvent, recordTaskRunUsage, recoverInterruptedTaskRuns, resolveTaskStepReview, setTaskPaused as setStoredTaskPaused } from "./task-ops.js";
 import { DEFAULT_PI_RUN_BUDGET } from "./agent/run-governance.js";
-import { restoreMemoryRevision, memoryGovernanceRecords, configureMemoryAccess, memoryRevisionHistory, deleteMemoryEntry, getMemoryHub, listArchivedMemory, maintainMemory, recordConversationMemory, restoreArchivedMemory, saveMemoryHandbook, triggerMemoryConsolidation, writeMemoryEntry } from "./memory-ops.js";
-import { getConversationCapabilities, installConversationPackage, installSkill, removeConversationPackage, removeSkill } from "./capability-ops.js";
+import { restoreMemoryRevision, memoryGovernanceRecords, configureMemoryAccess, memoryRevisionHistory, deleteMemoryEntry, deleteMemorySkill, getMemoryHub, listArchivedMemory, maintainMemory, pruneLowQualitySynthesizedSkills, pruneStaleRolloutSummaries, readMemoryHandbook, recordConversationMemory, restoreArchivedMemory, saveMemoryHandbook, triggerMemoryConsolidation, writeMemoryEntry } from "./memory-ops.js";
+import { backfillMemoryVectors, disposeSemanticEncoder, getSemanticMemoryStatus, wasSemanticEncoderLoaded } from "./semantic-memory.js";
+import {
+	fetchMarketplaceRepoCatalog,
+	getConversationCapabilities,
+	getCustomMarketplaceRepos,
+	importSkillFromSource,
+	installConversationPackage,
+	installSkill,
+	readSkillContent,
+	removeConversationPackage,
+	removeSkill,
+	saveCustomMarketplaceRepos,
+	setExtensionEnabled,
+	setPackageEnabled,
+	setSkillEnabled,
+	type CustomMarketplaceRepoRecord,
+} from "./capability-ops.js";
 import { getTodayBriefing } from "./proactive-ops.js";
 import { getTechFeed } from "./tech-feed-ops.js";
 import { checkJevCommand, checkJevFilePath, evaluateJevTask, processJevOutput } from "./jev-ops.js";
-import { getJevDreamerStatus, triggerJevDreaming } from "./jev-dreamer.js";
+import { getJevDreamerStatus, startJevDreamScheduler, triggerJevDreaming } from "./jev-dreamer.js";
 import { clearJevRuntimeBlocks, getJevRuntimeTelemetry, recordJevAuditEvent } from "./jev-runtime.js";
 import { finishGatewayAction, getSafetyStatus, initializePersistedGlobalKillSwitch, initializePersistedTokenBudget, reserveGatewayAction, setPersistedGlobalKillSwitch } from "./safety-ops.js";
 import { executeReadOnlyGatewayAction } from "./gateway-read-ops.js";
@@ -39,15 +60,25 @@ import { evaluateDecision } from "./decision-ops.js";
 import { acceptHarnessSkill, evolveHarness, runHarnessBenchmark } from "./harness-ops.js";
 import { listOfficialHarnessTasks, runOfficialHarnessBenchmark } from "./official-harness-ops.js";
 import { predictNextMessage } from "./composer-predictions.js";
+import { evaluateProactiveTrigger } from "./proactive-brain.js";
+import {
+	getMemoryGraphSnapshot,
+	getPendingTurnsSinceSleep,
+	recordProactiveHabitMemory,
+	resetPendingTurnsSinceSleep,
+	retractMemoryEdge,
+	runMemorySleepConsolidationAsync,
+	scheduleAutoMemoryExtraction,
+} from "./mem-engine.js";
 import { cloudClearAuth, cloudClearPassphrase, cloudRegisterProject, cloudSetAuth, cloudSetPassphrase, cloudStatus, cloudSyncNow, startCloudSyncLoop } from "./cloud-ops.js";
-import { continueAutoPilot, discardAutoPilot, dispatchTicketTaskRun, getAutoPilotStatus, mergeAutoPilot, prepareTicketTaskRecovery, queueTicketTaskRun, recoverAutoPilotTasks, recoverQueuedAutoPilotTasks, startAutoPilot, stopAutoPilotTask } from "./autopilot-ops.js";
+import { continueAutoPilot, discardAutoPilot, dispatchTicketTaskRun, getAutoPilotStatus, mergeAutoPilot, prepareTicketTaskRecovery, queueTicketTaskRun, recoverAutoPilotTasks, recoverQueuedAutoPilotTasks, setAutoPilotTaskPublisher, startAutoPilot, stopAutoPilotTask } from "./autopilot-ops.js";
 import { installProviderStreamTrace } from "./provider-stream-trace.js";
 import { getConfiguredWorkerProfiles, saveWorkerProfileIdentities } from "./worker-profile-config.js";
 import { createVideo, generateImage, getMediaCapabilities, getVideo } from "./media-ops.js";
 import { batchProbeProviderModels, fetchProviderRemoteModels, getProviderAuthStatus, pingModelProvider, probeModelCapabilities, providerLogin, providerLogout } from "./provider-ops.js";
 import { acknowledgeSuperagentNotification, closeSuperagentTicket, enqueueSuperagentFollowUp, ensureTicketMonitor, listSuperagentEvaluations, listSuperagentNotifications, listSuperagentTickets, manageSuperagentInput, recoverInterruptedSuperagentTickets, recoverQueuedSuperagentTickets, reviewSuperagentEvaluation, stopSuperagentTicket, submitSuperagentTicket } from "./work-ops.js";
 import { createFilesystemCapabilityTools, type JevApprovalRequest } from "./agent/capability-gateway.js";
-import { routeSwarmCommand, settleCoordinatorTurn, swarmAcknowledge, swarmActivity, swarmAdopt, swarmAdoptions, swarmAdd, swarmDiscard, swarmKill, swarmPark, swarmPost, swarmRead, swarmRelease, swarmSnapshot, swarmStatus, swarmWait, swarmWorktrees, withSwarmTools } from "./swarm-ops.js";
+import { beginCoordinatorTurn, memberTools, parkCoordinatorIfSwarmExists, pruneOrphanSwarmArtifacts, routeSwarmCommand, setSwarmSessionEventEmitter, settleCoordinatorTurn, swarmAcknowledge, swarmActivity, swarmCoordinatorModel, swarmAdopt, swarmAdoptions, swarmAdd, swarmDiscard, swarmKill, swarmPark, swarmPost, swarmRead, swarmRelease, swarmSnapshot, swarmStatus, swarmWait, swarmWorktrees, withSwarmTools } from "./swarm-ops.js";
 import { beginLanPairing, getLanStatus, publishLanEvent, revokeLanDevices, setLanEnabled, startLanServer, stopLanServer } from "./lan.js";
 import type { PiSessionControl } from "./agent/pi.js";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -56,10 +87,15 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import { forgetApprovalSocket, replayPendingApprovalEvents, type PendingApprovalEvent } from "./approval-event-replay.js";
 import { admitConversationSubmission, claimInterruptedConversationSubmission, getConversationSubmission, recoverInterruptedConversationSubmissions, setConversationSubmissionStatus } from "./submission-ops.js";
 import {
+	backfillUnnamedSessionTitles,
 	createSession as persistNewSession,
 	deleteSession as removeSessionMetadata,
+	deriveSessionTitleFromPrompt,
+	isEphemeralSwarmSession,
 	listSessions as readSessionSnapshot,
+	pruneStaleEphemeralSessions,
 	renameSession as renameStoredSession,
+	touchSession,
 	updateSessionWorkspace as updateStoredWorkspace,
 	updateSessionModel as updateStoredModel,
 	updateSessionThinkingLevel as updateStoredThinkingLevel,
@@ -70,7 +106,7 @@ const startedAt = Date.now();
 const MAX_FRAME_CHARS = 64 * 1024 * 1024;
 const server = createServer((socket) => handleConnection(socket));
 const subscriptions = new Map<Socket, Set<string>>();
-type ActiveTurn = { controller: AbortController; control?: PiSessionControl; submissionIds: Set<string>; kind?: "gateway" };
+type ActiveTurn = { controller: AbortController; control?: PiSessionControl; submissionIds: Set<string>; kind?: "gateway"; tools?: Map<string, { toolCallId: string; toolName: string; status: "running" | "updating" }> };
 const activeTurns = new Map<string, ActiveTurn>();
 const pendingJevApprovals = new Map<string, PendingApprovalEvent & { resolve: (approved: boolean, remember?: boolean) => void }>();
 const activeDispatches = new Map<string, AbortController>();
@@ -327,7 +363,22 @@ async function dispatchDueTasks(): Promise<void> {
 	} finally { taskSchedulerBusy = false; }
 }
 
-function emitSessionEvent(sessionId: string, event: unknown): void {
+function emitSessionEvent(sessionId: string, event: unknown, localOnly = false): void {
+	const turn = activeTurns.get(sessionId);
+	if (turn && event && typeof event === "object") {
+		const tool = event as { type?: string; toolCallId?: string; toolName?: string };
+		if (typeof tool.toolCallId === "string" && typeof tool.toolName === "string") {
+			if (tool.type === "tool_execution_end") turn.tools?.delete(tool.toolCallId);
+			else if (tool.type === "tool_execution_start" || tool.type === "tool_execution_update") {
+				turn.tools ??= new Map();
+				turn.tools.set(tool.toolCallId, {
+					toolCallId: tool.toolCallId,
+					toolName: tool.toolName,
+					status: tool.type === "tool_execution_update" ? "updating" : "running",
+				});
+			}
+		}
+	}
 	try { recordConversationTraceEvent(sessionId, event); }
 	catch (error) { console.warn(`[conversation-trace] failed to persist lifecycle event: ${error instanceof Error ? error.message : String(error)}`); }
 	const message: ServerMessage = { type: "event", sessionId, event };
@@ -343,8 +394,10 @@ function emitSessionEvent(sessionId: string, event: unknown): void {
 			pendingApproval?.deliveredTo.add(socket);
 		}
 	}
-	publishLanEvent(sessionId, event);
+	if (!localOnly) publishLanEvent(sessionId, event);
 }
+
+setSwarmSessionEventEmitter(emitSessionEvent);
 
 function recordTaskTrace(runId: string, stepRunId: string, event: unknown): void {
 	try { recordTaskRunTraceEvent(runId, stepRunId, event); }
@@ -362,6 +415,11 @@ async function readSessions(): Promise<SessionInfo[]> {
 async function runConversationDispatch(sessionId: string, message: string, mentions: Array<{ model: string; label: string }>, cwd: string, controller: AbortController): Promise<void> {
 	try {
 		await appendAgentMessage(sessionId, { role: "user", content: message, timestamp: Date.now() });
+		void touchSession(sessionId, { name: deriveSessionTitleFromPrompt(message), onlyIfUnnamed: true })
+			.then(({ session, renamed }) => {
+				if (renamed && session.name) emitSessionEvent(sessionId, { type: "session_renamed", sessionId, name: session.name });
+			})
+			.catch(() => undefined);
 		emitSessionEvent(sessionId, { type: "dispatch_member_start", label: "你", sessionId: "user" });
 		const config = await loadAetherPiModelConfig();
 		const results = await Promise.all(mentions.map(async ({ model, label }) => {
@@ -582,7 +640,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 	try {
 		switch (request.type) {
 			case "health": {
-				const sessions = await readSessions();
+				const sessions = (await readSessions()).filter((s) => !isEphemeralSwarmSession(s));
 				respond(socket, id, {
 					ok: true,
 					pid: process.pid,
@@ -596,7 +654,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 				break;
 			}
 			case "list_sessions": {
-				const sessions = await readSessions();
+				const sessions = (await readSessions()).filter((s) => !isEphemeralSwarmSession(s));
 				respond(socket, id, { sessions });
 				break;
 			}
@@ -610,6 +668,32 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 				respond(socket, id, { session });
 				break;
 			}
+			case "fork_session": {
+				const allSessions = await readSessions();
+				const source = allSessions.find((item) => item.sessionId === request.sourceSessionId);
+				if (!source) throw new Error(`unknown session: ${request.sourceSessionId}`);
+				const baseName = (typeof request.name === "string" && request.name.trim())
+					? request.name.trim()
+					: source.name?.trim()
+						? `分支 · ${source.name.trim().replace(/^分支\s*·\s*/, "")}`.slice(0, 32)
+						: "分支会话";
+				const created = await persistNewSession({
+					cwd: source.cwd,
+					mode: source.mode,
+					model: source.model,
+					name: baseName,
+				});
+				if (source.thinkingLevel) {
+					await updateStoredThinkingLevel(created.sessionId, source.thinkingLevel).catch(() => undefined);
+				}
+				const { copiedEntries } = await forkJournalAtEntry(request.sourceSessionId, created.sessionId, {
+					upToEntryId: typeof request.upToEntryId === "string" ? request.upToEntryId : undefined,
+					excludeTarget: request.excludeTarget === true,
+				});
+				const fresh = (await readSessions()).find((item) => item.sessionId === created.sessionId) ?? created;
+				respond(socket, id, { sessionId: created.sessionId, session: fresh, copiedEntries });
+				break;
+			}
 			case "update_session_workspace": {
 				const session = await updateStoredWorkspace(request.sessionId, request.cwd);
 				respond(socket, id, { session });
@@ -617,6 +701,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 			}
 			case "delete_session": {
 					if (activeTurns.has(request.sessionId) || activeDispatches.has(request.sessionId)) throw new Error("cannot delete a session with an active turn");
+				evictWarmInteractiveWorker(request.sessionId);
 				const deleted = await removeSessionMetadata(request.sessionId);
 				if (deleted) await deleteAgentHistory(request.sessionId);
 				respond(socket, id, { deleted, sessionId: request.sessionId });
@@ -738,20 +823,31 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 							activeTurns.delete(request.sessionId);
 							break;
 						}
+						const swarmDispatch = routed.kind === "requirement";
 						const contextPrompt = routed.kind === "requirement" ? routed.brief : prompt;
 						void (async () => {
 							try {
-								const tools = await withSwarmTools(request.sessionId, await createFilesystemCapabilityTools(session.cwd));
+								const retryHistory = swarmDispatch
+									? trimLaneHistory(rollback.history, { maxChars: 24_000 }).history
+									: await autoCompactIfNeeded(request.sessionId, { ...session, model: typeof modelChoice === "string" ? modelChoice : modelChoice ? `${modelChoice.providerId}/${modelChoice.modelId}` : session.model }, rollback.history, {
+										prompt: contextPrompt,
+										onEvent: (event) => emitSessionEvent(request.sessionId, event),
+									});
+								const tools = swarmDispatch
+									? await memberTools(request.sessionId)
+									: await withSwarmTools(request.sessionId, await createFilesystemCapabilityTools(session.cwd));
+								await beginCoordinatorTurn(request.sessionId).catch(() => undefined);
 								const result = await runPiTurn({
 									cwd: session.cwd,
 									prompt: contextPrompt,
 									images,
-									history: rollback.history,
+									history: retryHistory,
 									tools,
 									continueFromCheckpoint: true,
-									codingMode: true,
-									...(modelChoice ? { model: modelChoice } : {}),
-									...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+									codingMode: !swarmDispatch,
+									...(swarmDispatch ? { providedToolsOnly: true, budget: { maxTotalTokens: 128_000 } } : {}),
+									model: (swarmDispatch ? await swarmCoordinatorModel("dispatch") : undefined) ?? modelChoice,
+									...(!swarmDispatch && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
 									requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller.signal),
 									signal: controller.signal,
 									onCheckpointMessage: async (message) => {
@@ -770,11 +866,15 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 									return null;
 								});
 								const finalText = swarmSummary ?? result.text;
-								await recordConversationMemory({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt || "[image attachment]", assistantAnswer: finalText }).catch((error) => console.warn(`[memory] could not save continuity digest for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`));
 								for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, "succeeded");
 								emitSessionEvent(request.sessionId, { type: "pi_turn_complete", text: finalText });
 								emitSessionEvent(request.sessionId, { type: "agent_settled", status: "succeeded" });
+								void recordConversationMemory({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt || "[image attachment]", assistantAnswer: finalText }).catch((error) => console.warn(`[memory] could not save continuity digest for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+								if (!isEphemeralSwarmSession(session) && prompt) {
+									scheduleAutoMemoryExtraction({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText });
+								}
 							} catch (error) {
+								await parkCoordinatorIfSwarmExists(request.sessionId).catch(() => undefined);
 								const reason = error instanceof Error ? error.message : String(error);
 								for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, controller.signal.aborted ? "cancelled" : "failed", reason);
 								emitSessionEvent(request.sessionId, {
@@ -870,6 +970,16 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 				if (command.type === "steer") throw new Error("cannot steer a session that is not running");
 				const session = (await readSessions()).find((item) => item.sessionId === request.sessionId);
 				if (!session) throw new Error(`unknown session: ${request.sessionId}`);
+				const requestedSessionName = typeof command.sessionName === "string" && command.sessionName.trim()
+					? command.sessionName.trim()
+					: deriveSessionTitleFromPrompt(prompt);
+				void touchSession(request.sessionId, { name: requestedSessionName, onlyIfUnnamed: true })
+					.then(({ session: updated, renamed }) => {
+						if (renamed && updated.name) {
+							emitSessionEvent(request.sessionId, { type: "session_renamed", sessionId: request.sessionId, name: updated.name });
+						}
+					})
+					.catch(() => undefined);
 				if (submissionId && payloadDigest) {
 					const admission = admitConversationSubmission({ sessionId: request.sessionId, submissionId, payloadDigest });
 					if (admission.duplicate) {
@@ -905,26 +1015,33 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 						if (submissionId) setConversationSubmissionStatus(request.sessionId, submissionId, "succeeded");
 						emitSessionEvent(request.sessionId, { type: "pi_turn_complete", text: routed.text });
 						emitSessionEvent(request.sessionId, { type: "agent_settled", status: "succeeded" });
+						activeTurns.delete(request.sessionId);
 						break;
 					}
+					const swarmDispatch = routed.kind === "requirement";
 					const turnPrompt = routed.kind === "requirement" ? routed.brief : prompt;
 					void (async () => {
 						try {
 							// A conversation that outgrew the budget is compacted before the turn, so the
 							// request carries a summarized history instead of megabytes of transcript.
-							history = await autoCompactIfNeeded(request.sessionId, session, history, {
+							history = swarmDispatch ? trimLaneHistory(history, { maxChars: 24_000 }).history : await autoCompactIfNeeded(request.sessionId, { ...session, model: typeof modelChoice === "string" ? modelChoice : modelChoice ? `${modelChoice.providerId}/${modelChoice.modelId}` : session.model }, history, {
+								prompt: turnPrompt,
 								onEvent: (event) => emitSessionEvent(request.sessionId, event),
 							});
-							const tools = await withSwarmTools(request.sessionId, await createFilesystemCapabilityTools(session.cwd));
+							const tools = swarmDispatch
+								? await memberTools(request.sessionId)
+								: await withSwarmTools(request.sessionId, await createFilesystemCapabilityTools(session.cwd));
+							await beginCoordinatorTurn(request.sessionId).catch(() => undefined);
 							const result = await runPiTurn({
 								cwd: session.cwd,
 								prompt: turnPrompt,
 								images,
 								history,
 								tools,
-								codingMode: true,
-								...(modelChoice ? { model: modelChoice } : {}),
-								...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+								codingMode: !swarmDispatch,
+								...(swarmDispatch ? { providedToolsOnly: true, budget: { maxTotalTokens: 128_000 } } : {}),
+								model: (swarmDispatch ? await swarmCoordinatorModel("dispatch") : undefined) ?? modelChoice,
+								...(!swarmDispatch && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
 								requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller.signal),
 								signal: controller.signal,
 								onCheckpointMessage: async (message) => {
@@ -956,14 +1073,19 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 								return null;
 							});
 							const finalText = swarmSummary ?? result.text;
-							await recordConversationMemory({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText }).catch((error) => console.warn(`[memory] could not save continuity digest for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`));
 							for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, "succeeded");
 							emitSessionEvent(request.sessionId, { type: "pi_turn_complete", text: finalText });
 							// The desktop chat lifecycle still consumes the daemon's settled
 							// event. Pi emits `agent_end`, which is not that UI contract; without
 							// this bridge the spinner remains active after the model has replied.
 							emitSessionEvent(request.sessionId, { type: "agent_settled", status: "succeeded" });
+							// Persist memory digest & Mem0 extraction non-blocking so UI unlocks immediately.
+							void recordConversationMemory({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText }).catch((error) => console.warn(`[memory] could not save continuity digest for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+							if (!isEphemeralSwarmSession(session)) {
+								scheduleAutoMemoryExtraction({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText });
+							}
 						} catch (error) {
+							await parkCoordinatorIfSwarmExists(request.sessionId).catch(() => undefined);
 							const reason = error instanceof Error ? error.message : String(error);
 							for (const trackedId of turn.submissionIds) setConversationSubmissionStatus(request.sessionId, trackedId, controller.signal.aborted ? "cancelled" : "failed", reason);
 							emitSessionEvent(request.sessionId, {
@@ -991,6 +1113,9 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 				switch (name) {
 					case "predict_next_message":
 						respond(socket, id, await predictNextMessage(op));
+						break;
+					case "proactive_evaluate":
+						respond(socket, id, await evaluateProactiveTrigger(op));
 						break;
 					case "cloud_set_auth": respond(socket, id, await cloudSetAuth(op)); break;
 					case "cloud_clear_auth": respond(socket, id, await cloudClearAuth()); break;
@@ -1326,6 +1451,11 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 						respond(socket, id, { category });
 						break;
 					}
+					case "desktop_update_foreground_context": {
+						setForegroundContext(op.context);
+						respond(socket, id, { ok: true });
+						break;
+					}
 					case "world_record_observation": {
 						if (!op.observation || typeof op.observation !== "object" || Array.isArray(op.observation)) throw new Error("observation must be an object");
 						const command = createRuntimeCommand({ id, name: "world.record_observation", principalId: "local-user", idempotencyKey: typeof op.idempotencyKey === "string" ? op.idempotencyKey : undefined, payload: op.observation as Parameters<typeof recordWorldObservation>[0] });
@@ -1343,6 +1473,13 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					case "world_list_workspace_summaries":
 						respond(socket, id, listWorkspaceWorldSummaries(typeof op.limit === "number" ? op.limit : 50));
 						break;
+					case "world_get_live_snapshot": {
+						if (op.refresh === true) {
+							await refreshWorldSensorsNow();
+						}
+						respond(socket, id, getWorldLiveSnapshot(typeof op.limit === "number" ? op.limit : 8));
+						break;
+					}
 					case "world_list_observations":
 						respond(socket, id, listWorldObservations({ ...(typeof op.entityId === "string" ? { entityId: op.entityId } : {}), ...(typeof op.limit === "number" ? { limit: op.limit } : {}) }));
 						break;
@@ -1436,6 +1573,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					case "set_global_kill_switch":
 						if (typeof op.enabled !== "boolean") throw new Error("set_global_kill_switch requires a boolean enabled value");
 						respond(socket, id, setPersistedGlobalKillSwitch(op.enabled));
+						if (op.enabled) void disposeMcpPool().catch(() => undefined);
 						break;
 					case "jev_check_command":
 						respond(socket, id, await checkJevCommand(typeof op.command === "string" ? op.command : "", typeof op.cwd === "string" ? op.cwd : undefined));
@@ -1512,7 +1650,41 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 						respond(socket, id, await saveMemoryHandbook(typeof op.content === "string" ? op.content : ""));
 						break;
 					case "trigger_memory_consolidation":
-						respond(socket, id, await triggerMemoryConsolidation());
+						respond(socket, id, await triggerMemoryConsolidation(true, { synthesizeSkills: op.synthesizeSkills === true || op.force === true }));
+						break;
+					case "prune_synthesized_skills":
+						respond(socket, id, await pruneLowQualitySynthesizedSkills());
+						break;
+					case "delete_memory_skill":
+						respond(socket, id, await deleteMemorySkill(typeof op.name === "string" ? op.name : ""));
+						break;
+					case "get_memory_graph":
+						respond(socket, id, getMemoryGraphSnapshot({
+							limitEntities: typeof op.limitEntities === "number" ? op.limitEntities : undefined,
+							limitEdges: typeof op.limitEdges === "number" ? op.limitEdges : undefined,
+							limitLog: typeof op.limitLog === "number" ? op.limitLog : undefined,
+						}));
+						break;
+					case "delete_memory_edge":
+						respond(socket, id, retractMemoryEdge(typeof op.edgeId === "string" ? op.edgeId : ""));
+						break;
+					case "run_memory_sleep_consolidation": {
+						const sleep = await runMemorySleepConsolidationAsync();
+						const prunedSkills = await pruneLowQualitySynthesizedSkills().catch(() => ({ ok: true as const, removed: 0, kept: 0, removedNames: [] }));
+						const prunedRollouts = await pruneStaleRolloutSummaries().catch(() => ({ removed: 0, kept: 0 }));
+						resetPendingTurnsSinceSleep();
+						const handbook = await triggerMemoryConsolidation(false).catch(() => ({ ok: true as const, consolidated: true as const, summaries: 0 }));
+						respond(socket, id, { ...sleep, skillsPruned: prunedSkills.removed, rolloutsPruned: prunedRollouts.removed, summaries: handbook.summaries });
+						break;
+					}
+					case "record_proactive_habit_memory":
+						respond(socket, id, recordProactiveHabitMemory({
+							content: typeof op.content === "string" ? op.content : "",
+							category: typeof op.category === "string" ? (op.category as Parameters<typeof recordProactiveHabitMemory>[0]["category"]) : undefined,
+							appName: typeof op.appName === "string" ? op.appName : undefined,
+							host: typeof op.host === "string" ? op.host : undefined,
+							tags: Array.isArray(op.tags) ? op.tags.map(String) : undefined,
+						}));
 						break;
 					case "get_memory_hub":
 						respond(socket, id, await getMemoryHub(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath()));
@@ -1632,6 +1804,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 							...(typeof op.customInstructions === "string" && op.customInstructions.trim() ? { customInstructions: op.customInstructions.trim() } : {}),
 						});
 						if (result.status === "compacted") {
+							evictWarmInteractiveWorker(sessionId);
 							await appendCompaction(sessionId, result.summary, result.droppedUserTurns);
 							emitSessionEvent(sessionId, { type: "compaction_finished", summaryChars: result.summaryChars, droppedUserTurns: result.droppedUserTurns });
 						}
@@ -1645,30 +1818,165 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 						break;
 					}
 					case "get_conversation_capabilities":
-					case "reload_conversation_capabilities":
-						respond(socket, id, await getConversationCapabilities(typeof op.instanceId === "string" ? op.instanceId : undefined));
+					case "reload_conversation_capabilities": {
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						respond(socket, id, await getConversationCapabilities(scope, sessionCwd));
 						break;
+					}
 					case "get_mcp_config":
 						respond(socket, id, await readMcpConfigurationText());
 						break;
-					case "save_mcp_config":
+					case "list_mcp_servers":
+						respond(socket, id, await listMcpServerConfigs());
+						break;
+					case "save_mcp_config": {
 						if (typeof op.content !== "string") throw new Error("MCP configuration content is required");
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
 						await saveMcpConfigurationText(op.content);
-						respond(socket, id, await getConversationCapabilities(typeof op.instanceId === "string" ? op.instanceId : undefined));
-						break;
-					case "install_conversation_package":
-						respond(socket, id, await installConversationPackage(typeof op.source === "string" ? op.source : ""));
-						break;
-					case "remove_conversation_package":
-						respond(socket, id, await removeConversationPackage(typeof op.source === "string" ? op.source : ""));
-						break;
-					case "install_skill": {
-						const skill = op.skill && typeof op.skill === "object" ? op.skill as Record<string, unknown> : op;
-						respond(socket, id, await installSkill({ id: typeof skill.id === "string" ? skill.id : "", name: typeof skill.name === "string" ? skill.name : undefined, description: typeof skill.description === "string" ? skill.description : undefined, content: typeof skill.content === "string" ? skill.content : undefined }));
+						await disposeMcpPool();
+						evictWarmInteractiveWorker();
+						respond(socket, id, await getConversationCapabilities(scope, sessionCwd));
 						break;
 					}
-					case "remove_skill":
-						respond(socket, id, await removeSkill(typeof op.id === "string" ? op.id : ""));
+					case "upsert_mcp_server": {
+						const server = op.server && typeof op.server === "object" ? op.server as Record<string, unknown> : {};
+						const previousName = typeof op.previousName === "string" ? op.previousName : undefined;
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						await upsertMcpServer(server, previousName);
+						await disposeMcpPool();
+						evictWarmInteractiveWorker();
+						respond(socket, id, await getConversationCapabilities(scope, sessionCwd));
+						break;
+					}
+					case "delete_mcp_server": {
+						const name = typeof op.serverName === "string" ? op.serverName : typeof op.targetName === "string" ? op.targetName : "";
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						await deleteMcpServer(name);
+						await disposeMcpPool();
+						evictWarmInteractiveWorker();
+						respond(socket, id, await getConversationCapabilities(scope, sessionCwd));
+						break;
+					}
+					case "toggle_mcp_server": {
+						const name = typeof op.serverName === "string" ? op.serverName : "";
+						const enabled = op.enabled === true;
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						await setMcpServerEnabled(name, enabled);
+						await disposeMcpPool();
+						evictWarmInteractiveWorker();
+						respond(socket, id, await getConversationCapabilities(scope, sessionCwd));
+						break;
+					}
+					case "test_mcp_server": {
+						const name = typeof op.serverName === "string" ? op.serverName : "";
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						const probeCwd = sessionCwd ?? await defaultChatWorkspacePath();
+						respond(socket, id, await testMcpServerConnection({ name, cwd: probeCwd, scope }));
+						break;
+					}
+					case "install_conversation_package": {
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						const caps = await installConversationPackage(typeof op.source === "string" ? op.source : "", scope, sessionCwd);
+						evictWarmInteractiveWorker();
+						respond(socket, id, caps);
+						break;
+					}
+					case "remove_conversation_package": {
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						const caps = await removeConversationPackage(typeof op.source === "string" ? op.source : "", scope, sessionCwd);
+						evictWarmInteractiveWorker();
+						respond(socket, id, caps);
+						break;
+					}
+					case "set_package_enabled": {
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						const caps = await setPackageEnabled(typeof op.source === "string" ? op.source : "", op.enabled === true, scope, sessionCwd);
+						evictWarmInteractiveWorker();
+						respond(socket, id, caps);
+						break;
+					}
+					case "set_extension_enabled": {
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						const target = typeof op.target === "string" ? op.target : typeof op.path === "string" ? op.path : "";
+						const caps = await setExtensionEnabled(target, op.enabled === true, scope, sessionCwd);
+						evictWarmInteractiveWorker();
+						respond(socket, id, caps);
+						break;
+					}
+					case "install_skill": {
+						const skill = op.skill && typeof op.skill === "object" ? op.skill as Record<string, unknown> : op;
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						const caps = await installSkill({
+							id: typeof skill.id === "string" ? skill.id : "",
+							name: typeof skill.name === "string" ? skill.name : undefined,
+							description: typeof skill.description === "string" ? skill.description : undefined,
+							content: typeof skill.content === "string" ? skill.content : undefined,
+							scope,
+							cwd: sessionCwd,
+						});
+						evictWarmInteractiveWorker();
+						respond(socket, id, caps);
+						break;
+					}
+					case "remove_skill": {
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						const caps = await removeSkill(typeof op.id === "string" ? op.id : "", scope, sessionCwd);
+						evictWarmInteractiveWorker();
+						respond(socket, id, caps);
+						break;
+					}
+					case "read_skill_content": {
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						respond(socket, id, await readSkillContent({
+							id: typeof op.id === "string" ? op.id : undefined,
+							filePath: typeof op.filePath === "string" ? op.filePath : undefined,
+							cwd: sessionCwd,
+						}));
+						break;
+					}
+					case "set_skill_enabled": {
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						const skillName = typeof op.skillName === "string" ? op.skillName : typeof op.id === "string" ? op.id : "";
+						const caps = await setSkillEnabled(skillName, op.enabled === true, scope, sessionCwd);
+						evictWarmInteractiveWorker();
+						respond(socket, id, caps);
+						break;
+					}
+					case "import_skill_from_url": {
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const sessionCwd = scope ? (await readSessions()).find((s) => s.sessionId === scope)?.cwd : undefined;
+						const result = await importSkillFromSource({
+							source: typeof op.source === "string" ? op.source : "",
+							id: typeof op.id === "string" ? op.id : undefined,
+							scope,
+							cwd: sessionCwd,
+						});
+						evictWarmInteractiveWorker();
+						respond(socket, id, result);
+						break;
+					}
+					case "fetch_marketplace_repo":
+						respond(socket, id, await fetchMarketplaceRepoCatalog(typeof op.url === "string" ? op.url : ""));
+						break;
+					case "get_marketplace_repos":
+						respond(socket, id, await getCustomMarketplaceRepos());
+						break;
+					case "save_marketplace_repos":
+						respond(socket, id, await saveCustomMarketplaceRepos(Array.isArray(op.repos) ? op.repos as CustomMarketplaceRepoRecord[] : []));
 						break;
 					case "get_model_providers": {
 						respond(socket, id, await getProviderModelConfig());
@@ -1676,12 +1984,19 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					}
 					case "save_model_provider": {
 						const config = op.config && typeof op.config === "object" ? op.config as Record<string, unknown> : {};
-						respond(socket, id, await saveModelProvider(typeof op.providerId === "string" ? op.providerId : "", config));
+						const saved = await saveModelProvider(typeof op.providerId === "string" ? op.providerId : "", config);
+						invalidateAetherModelRuntimeCache();
+						evictWarmInteractiveWorker();
+						respond(socket, id, saved);
 						break;
 					}
-					case "delete_model_provider":
-						respond(socket, id, await deleteModelProvider(typeof op.providerId === "string" ? op.providerId : ""));
+					case "delete_model_provider": {
+						const deleted = await deleteModelProvider(typeof op.providerId === "string" ? op.providerId : "");
+						invalidateAetherModelRuntimeCache();
+						evictWarmInteractiveWorker();
+						respond(socket, id, deleted);
 						break;
+					}
 					case "set_conversation_model": {
 						const sessionId = typeof op.instanceId === "string" ? op.instanceId : "";
 						const provider = typeof op.provider === "string" ? op.provider : "";
@@ -1720,6 +2035,9 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					}
 					case "default_workspace":
 						respond(socket, id, defaultWorkspacePath());
+						break;
+					case "default_chat_workspace":
+						respond(socket, id, defaultChatWorkspacePath());
 						break;
 					case "list_intelligence_runs": {
 						const cwd = resolve(typeof op.cwd === "string" && op.cwd.trim() ? op.cwd : defaultWorkspacePath());
@@ -1826,6 +2144,34 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 						if (typeof op.path !== "string") throw new Error("read_workspace_file requires path");
 						respond(socket, id, await readWorkspaceFile(typeof op.cwd === "string" ? op.cwd : process.cwd(), op.path));
 						break;
+					case "preview_detect":
+						respond(socket, id, await detectProjectPreview(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath()));
+						break;
+					case "preview_status":
+						respond(socket, id, getProjectPreviewStatus(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath()));
+						break;
+					case "preview_start":
+						respond(socket, id, await startProjectPreview({
+							cwd: typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath(),
+							mode: op.mode === "static" || op.mode === "command" ? op.mode : undefined,
+							command: typeof op.command === "string" ? op.command : undefined,
+							staticRoot: typeof op.staticRoot === "string" ? op.staticRoot : undefined,
+							entryFile: typeof op.entryFile === "string" ? op.entryFile : undefined,
+							port: typeof op.port === "number" ? op.port : undefined,
+						}));
+						break;
+					case "preview_stop":
+						respond(socket, id, await stopProjectPreview(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath()));
+						break;
+					case "preview_tunnel_start":
+						respond(socket, id, await startPreviewTunnel({
+							cwd: typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath(),
+							targetUrl: typeof op.targetUrl === "string" ? op.targetUrl : undefined,
+						}));
+						break;
+					case "preview_tunnel_stop":
+						respond(socket, id, await stopPreviewTunnel(typeof op.cwd === "string" ? op.cwd : defaultWorkspacePath()));
+						break;
 					case "git_status":
 						respond(socket, id, getGitStatus(typeof op.cwd === "string" ? op.cwd : process.cwd()));
 						break;
@@ -1877,7 +2223,9 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					}
 					case "update_app_settings": {
 						const patch = Object.fromEntries(Object.entries(op).filter(([key]) => key !== "name"));
-						respond(socket, id, await updateAppSettings(patch));
+						const updated = await updateAppSettings(patch);
+						evictWarmInteractiveWorker();
+						respond(socket, id, updated);
 						break;
 					}
 					case "get_user_profile": {
@@ -1892,15 +2240,15 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					case "list_action_cards":
 						respond(socket, id, listActionCards(typeof op.status === "string" ? op.status : undefined, typeof op.limit === "number" ? op.limit : 50));
 						break;
-					case "get_vision_fallback": {
-						let settings: Record<string, unknown> = {};
-						try { settings = JSON.parse(await readFile(join(dataDir, "agent", "settings.json"), "utf8")) as Record<string, unknown>; }
-						catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+					case "get_vision_fallback":
 						respond(socket, id, await getVisionFallback());
 						break;
-					}
 					case "configure_vision_fallback":
-						respond(socket, id, await configureVisionFallback({ enabled: typeof op.enabled === "boolean" ? op.enabled : undefined, provider: typeof op.provider === "string" ? op.provider : undefined, model: typeof op.model === "string" ? op.model : undefined }));
+						respond(socket, id, await configureVisionFallback({
+							enabled: typeof op.enabled === "boolean" ? op.enabled : undefined,
+							model: typeof op.model === "string" ? op.model : undefined,
+							apiKey: typeof op.apiKey === "string" ? op.apiKey : undefined,
+						}));
 						break;
 					case "get_vision_fallback_models":
 						respond(socket, id, [
@@ -1970,11 +2318,29 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 							if (error.code === "ENOENT") return [];
 							throw error;
 						})).filter((entry) => entry.isFile() && entry.name.endsWith(".md")).map((entry) => entry.name).sort().reverse();
-						respond(socket, id, { meta: {}, projectCount, globalCount, archiveCount, digestCount: digestFiles.length, latestDigest: digestFiles[0] ?? null, hasVectors: false, hasLexicon: false, features: { proactiveInject: false, softExtractEveryTurn: false, autoSessionDigest: false, promoteUserToGlobal: false, searchArchive: true } });
+						const semanticStatus = getSemanticMemoryStatus();
+						respond(socket, id, {
+							meta: { embeddingModel: semanticStatus.modelName, vectorCount: semanticStatus.vectorCount },
+							projectCount,
+							globalCount,
+							archiveCount,
+							digestCount: digestFiles.length,
+							latestDigest: digestFiles[0] ?? null,
+							hasVectors: semanticStatus.modelCached && semanticStatus.vectorCount > 0,
+							hasLexicon: projectCount + globalCount > 0,
+							features: {
+								proactiveInject: true,
+								softExtractEveryTurn: true,
+								autoSessionDigest: true,
+								promoteUserToGlobal: true,
+								searchArchive: true,
+							},
+						});
 						break;
 					}
 					case "get_snapshot": {
-						const [sessions, taskRows] = await Promise.all([readSessions(), Promise.resolve(listTasks())]);
+						const [allSessions, taskRows] = await Promise.all([readSessions(), Promise.resolve(listTasks())]);
+						const sessions = allSessions.filter((session) => !isEphemeralSwarmSession(session));
 						const tasks = taskRows.map((row) => row.task);
 						const runs = taskRows.flatMap((row) => row.runs);
 						respond(socket, id, {
@@ -2024,22 +2390,45 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 						respond(socket, id, result);
 						break;
 					}
-					case "get_conversation":
+					case "watch_conversation": {
 						if (typeof op.instanceId !== "string") throw new Error("Missing instanceId");
-						respond(socket, id, await getConversation(
+						const before = activeTurns.get(op.instanceId);
+						const pending = await before?.control?.getPendingFollowUps?.().catch(() => undefined);
+						const turn = activeTurns.get(op.instanceId);
+						respond(socket, id, { snapshot: {
+							running: Boolean(turn) || activeDispatches.has(op.instanceId),
+							tools: turn?.tools ? [...turn.tools.values()] : [],
+							...(!turn ? { pendingFollowUps: 0 } : before === turn && pending !== undefined ? { pendingFollowUps: pending } : {}),
+						} });
+						break;
+					}
+					case "get_conversation": {
+						if (typeof op.instanceId !== "string") throw new Error("Missing instanceId");
+						const conversation = await getConversation(
 							op.instanceId,
 							typeof op.sinceEntryId === "string" ? op.sinceEntryId : undefined,
-						));
+						);
+						const dispatching = activeDispatches.has(op.instanceId);
+						const running = activeTurns.has(op.instanceId) || dispatching;
+						respond(socket, id, {
+							...conversation,
+							instance: { ...(conversation.instance as Record<string, unknown>), status: running ? "online" : "stopped" },
+							state: {
+								...(conversation.state as Record<string, unknown>),
+								isStreaming: running,
+								isDispatching: dispatching,
+							},
+						});
 						break;
+					}
 					default:
 					fail(socket, id, `unsupported app operation: ${name || "<missing>"}`);
 				}
 				break;
 			}
 			case "shutdown":
-			for (const turn of activeTurns.values()) turn.controller.abort(new Error("Daemon shutting down"));
 			socket.end(`${JSON.stringify({ type: "response", id, ok: true, data: { stopped: true } })}\n`);
-			void stopLanServer().finally(() => server.close(() => void removeSocketAndExit(0)));
+			beginShutdown();
 			break;
 		}
 	} catch (error) {
@@ -2063,11 +2452,94 @@ async function main(): Promise<void> {
 	if (recoveredMandates) console.log(`[security] expired ${recoveredMandates} interrupted mandate(s)`);
 	const prunedObservations = pruneExpiredWorldObservations();
 	if (prunedObservations) console.log(`[world-model] pruned ${prunedObservations} expired observation(s)`);
+	try {
+		const prunedEphemeral = await pruneStaleEphemeralSessions();
+		if (prunedEphemeral) console.log(`[sessions] pruned ${prunedEphemeral} stale ephemeral swarm session(s)`);
+		const hydratedTitles = await backfillUnnamedSessionTitles(readSessionTitleSeed);
+		if (hydratedTitles) console.log(`[sessions] backfilled titles/timestamps for ${hydratedTitles} session(s)`);
+	} catch (error) {
+		console.warn(`[sessions] startup hygiene skipped: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	try {
+		const prunedDb = pruneMaintenanceTables();
+		if (prunedDb.totalDeleted > 0 || prunedDb.vacuumed) {
+			console.log(`[db-retention] pruned ${prunedDb.totalDeleted} stale row(s) (audit=${prunedDb.securityAudit}, outbox=${prunedDb.deliveredOutbox}, traces=${prunedDb.conversationTraces}, auth=${prunedDb.actionAuthorizations}, vacuumed=${prunedDb.vacuumed})`);
+		}
+	} catch (error) {
+		console.warn(`[db-retention] startup prune skipped: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	void pruneStaleRunArtifacts()
+		.then((res) => {
+			if (res.removedEntries > 0) console.log(`[runs-retention] pruned ${res.removedEntries} stale run artifact(s), kept ${res.keptEntries}`);
+		})
+		.catch((error) => console.warn(`[runs-retention] startup prune skipped: ${error instanceof Error ? error.message : String(error)}`));
+	void pruneStaleRolloutSummaries()
+		.then((res) => {
+			if (res.removed > 0) console.log(`[memory-retention] pruned ${res.removed} stale rollout summary file(s), kept ${res.kept}`);
+		})
+		.catch((error) => console.warn(`[memory-retention] startup rollout prune skipped: ${error instanceof Error ? error.message : String(error)}`));
+	void pruneOrphanSwarmArtifacts()
+		.then((res) => {
+			if (res.removedSwarms > 0 || res.removedMemberMarkers > 0) {
+				console.log(`[swarm-retention] pruned ${res.removedSwarms} orphan swarm dir(s) and ${res.removedMemberMarkers} stale member marker(s)`);
+			}
+		})
+		.catch((error) => console.warn(`[swarm-retention] startup prune skipped: ${error instanceof Error ? error.message : String(error)}`));
+	// Self-heal MEMORY.md if legacy <ambient_desktop_context> tags were previously persisted
+	try {
+		const currentHandbook = readMemoryHandbook();
+		if (currentHandbook.includes("<ambient_desktop_context>") || currentHandbook.includes("Darling，")) {
+			void triggerMemoryConsolidation(false)
+				.then((res) => console.log(`[memory] self-healed MEMORY.md (${res.summaries} clean summaries)`))
+				.catch(() => undefined);
+		}
+	} catch { /* ignore */ }
+	// Run lightweight graph/memory maintenance on startup if last sleep consolidation was > 2h ago
+	try {
+		const graphSnap = getMemoryGraphSnapshot({ limitEntities: 1, limitEdges: 1, limitLog: 1 });
+		const lastSleepMs = graphSnap.stats.lastSleepConsolidationAt ? Date.parse(graphSnap.stats.lastSleepConsolidationAt) : 0;
+		if (!Number.isFinite(lastSleepMs) || Date.now() - lastSleepMs > 2 * 3600_000) {
+			void runMemorySleepConsolidationAsync()
+				.then((report) => {
+					if (report.merged || report.decayed || report.pruned || report.graphCleaned) {
+						console.log(`[mem-engine] startup maintenance: merged=${report.merged}, decayed=${report.decayed}, pruned=${report.pruned}, graphCleaned=${report.graphCleaned}`);
+					}
+				})
+				.catch(() => undefined);
+		}
+	} catch { /* ignore */ }
 	const worldRetentionTimer = setInterval(() => {
 		try { const pruned = pruneExpiredWorldObservations(); if (pruned) console.log(`[world-model] pruned ${pruned} expired observation(s)`); }
 		catch (error) { console.error(`[world-model] retention failed: ${error instanceof Error ? error.message : String(error)}`); }
+		try {
+			const prunedDb = pruneMaintenanceTables();
+			if (prunedDb.totalDeleted > 0 || prunedDb.vacuumed) console.log(`[db-retention] pruned ${prunedDb.totalDeleted} stale row(s) (vacuumed=${prunedDb.vacuumed})`);
+		} catch (error) {
+			console.error(`[db-retention] retention failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		void pruneStaleRunArtifacts().catch(() => undefined);
 	}, 15 * 60 * 1000);
 	worldRetentionTimer.unref();
+	// Background local bge-small-zh-v1.5 vector index backfill on startup (non-blocking, local cache only)
+	void backfillMemoryVectors({ allowDownload: false })
+		.then((res) => {
+			if (res.indexed > 0) console.log(`[semantic-memory] indexed ${res.indexed}/${res.total} memory vector(s) with bge-small-zh-v1.5`);
+		})
+		.catch((error) => console.warn(`[semantic-memory] startup backfill skipped: ${error instanceof Error ? error.message : String(error)}`));
+	const memSleepTimer = setInterval(() => {
+		if (activeTurns.size > 0 || activeDispatches.size > 0 || getPendingTurnsSinceSleep() < 2) return;
+		void runMemorySleepConsolidationAsync()
+			.then((report) => {
+				resetPendingTurnsSinceSleep();
+				if (report.merged || report.decayed || report.pruned || report.graphCleaned || report.vectorsIndexed) {
+					console.log(`[mem-engine] idle sleep consolidation: merged=${report.merged}, decayed=${report.decayed}, pruned=${report.pruned}, graphCleaned=${report.graphCleaned}, vectorsIndexed=${report.vectorsIndexed ?? 0}`);
+				}
+			})
+			.catch((error) => {
+				console.error(`[mem-engine] idle sleep consolidation failed: ${error instanceof Error ? error.message : String(error)}`);
+			});
+	}, 30 * 60 * 1000);
+	memSleepTimer.unref();
 	if (resolve(socketPath) === resolve(productionSocketPath)) {
 		throw new Error("the Node daemon's preview socket must be separate from the reserved production socket");
 	}
@@ -2085,8 +2557,17 @@ async function main(): Promise<void> {
 	// Do not let event producers create fresh work until all persisted runtime state is reconciled.
 	subscribeRuntimeEvent("*", (event) => { evaluateRuntimeTriggerEvent(event); });
 	subscribeRuntimeEvent("runtime.trigger.fired", executeRuntimeTriggerAction);
+	setAutoPilotTaskPublisher((task) => emitSessionEvent("*", { type: "autopilot_task_updated", task }, true));
 	startRuntimeEventDispatcher((event) => emitSessionEvent("*", event));
+	subscribeRuntimeSignal("world.observation.changed", (signal) => {
+		if (!["system-memory-sensor", "system-battery-sensor", "system-disk-sensor"].includes(signal.source)) return;
+		emitSessionEvent("*", { topic: signal.name, payload: signal.payload }, true);
+	});
 	startWorldSensors((sessionId) => activeTurns.has(sessionId) || activeDispatches.has(sessionId));
+	startJevDreamScheduler({
+		isIdle: () => activeTurns.size === 0 && activeDispatches.size === 0,
+		isBlocked: () => getSafetyStatus().globalKillSwitch === true,
+	});
 	startRuntimeTriggerEvaluator();
 	startCloudSyncLoop();
 	if (existsSync(socketPath)) {
@@ -2107,6 +2588,8 @@ async function main(): Promise<void> {
 	server.listen(socketPath, () => {
 		void chmod(socketPath, 0o600).then(() => {
 			console.log(`Node daemon listening at ${socketPath}`);
+			registerIdleSessionEventHandler((sessionId, event) => emitSessionEvent(sessionId, event));
+			if (!killSwitchRestored) enablePiWorkerPool();
 			void startLanServer({
 				listSessions: readSessions,
 				watch: async (sessionId, since) => {
@@ -2131,11 +2614,32 @@ async function main(): Promise<void> {
 }
 
 async function removeSocketAndExit(code: number): Promise<void> {
+	await drainPiWorkerPool();
+	await disposeAllPreviews().catch(() => undefined);
+	await disposeMcpPool().catch(() => undefined);
+	await disposeSemanticEncoder().catch(() => undefined);
 	await rm(socketPath, { force: true });
+	// Work around upstream onnxruntime-node C++ static destructor mutex crash
+	// (`__cxa_finalize_ranges -> std::terminate -> SIGABRT`) on macOS clean exit.
+	if (code === 0 && process.platform === "darwin" && wasSemanticEncoderLoaded()) {
+		process.removeAllListeners("SIGTERM");
+		process.kill(process.pid, "SIGTERM");
+		return;
+	}
 	process.exit(code);
 }
 
-process.on("SIGINT", () => { if (taskSchedulerTimer) clearInterval(taskSchedulerTimer); void stopLanServer().finally(() => server.close(() => void removeSocketAndExit(0))); });
-process.on("SIGTERM", () => { if (taskSchedulerTimer) clearInterval(taskSchedulerTimer); void stopLanServer().finally(() => server.close(() => void removeSocketAndExit(0))); });
+let shuttingDown = false;
+function beginShutdown(): void {
+	if (shuttingDown) return;
+	shuttingDown = true;
+	if (taskSchedulerTimer) clearInterval(taskSchedulerTimer);
+	for (const turn of activeTurns.values()) turn.controller.abort(new Error("Daemon shutting down"));
+	for (const dispatch of activeDispatches.values()) dispatch.abort(new Error("Daemon shutting down"));
+	server.close(() => void stopLanServer().finally(() => removeSocketAndExit(0)));
+	for (const socket of subscriptions.keys()) socket.end();
+}
+process.on("SIGINT", beginShutdown);
+process.on("SIGTERM", beginShutdown);
 
 void main();

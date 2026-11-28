@@ -52,6 +52,21 @@ test("Context Builder composes workspace facts and relevant referenced memories 
 		});
 		const refreshedContext = await refreshContext({ type: "context_with_system", messages: [baseSystem] });
 		assert.match(refreshedContext.messages[0].content, /"branch": "main"/, "the next Pi provider checkpoint observes updated World Model facts");
+		// Multi-turn Prefix Cache stability: when user messages exist, keep messages[0] (system) untouched and memoize per turn on the latest user message.
+		let turnRefresh;
+		piModule.createRuntimeContextRefreshExtension(cwd, "database migration")({ on: (name, handler) => { if (name === "context_with_system") turnRefresh = handler; } });
+		const userMsg = { role: "user", content: [{ type: "text", text: "please check migration" }], timestamp: 1 };
+		const multiTurn1 = await turnRefresh({ type: "context_with_system", messages: [baseSystem, userMsg] });
+		assert.equal(multiTurn1.messages[0].content, baseSystem.content, "system prompt prefix stays byte-identical for KV cache hits");
+		assert.ok(multiTurn1.messages[1].content.some((part) => part.type === "text" && part.text.includes('"branch": "main"')));
+		world.recordWorldObservation({
+			source: "test", sourceRef: "workspace-state-later", sourceNamespace: "workspace_path", sourceKey: cwd,
+			entityType: "workspace", attributes: { branch: "changed-mid-turn", changedFileCount: 9 },
+			authorizationScope: `local_workspace:${cwd}`,
+		});
+		const multiTurn2 = await turnRefresh({ type: "context_with_system", messages: [baseSystem, userMsg, { role: "assistant", content: [{ type: "text", text: "working" }], timestamp: 2 }] });
+		assert.equal(multiTurn2.messages[0].content, baseSystem.content, "system prompt prefix remains unchanged mid-turn");
+		assert.deepEqual(multiTurn2.messages[1].content, multiTurn1.messages[1].content, "latest user message snapshot stays byte-identical across tool steps in the same turn");
 		world.recordWorldObservation({ source: "test", sourceRef: "boundary-state", sourceNamespace: "workspace_path", sourceKey: cwd,
 			entityType: "workspace", attributes: { branch: "</aether_runtime_context>" }, authorizationScope: `local_workspace:${cwd}` });
 		const escaped = context.buildRuntimeContext(cwd, "database migration");

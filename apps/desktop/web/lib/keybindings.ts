@@ -128,7 +128,7 @@ export function handleKeybinding(
 					// Never abort if an interactive overlay (modal, popover, menu, file-picker) is active
 					if (typeof document !== "undefined") {
 						const hasOverlay = document.querySelector(
-							"[data-radix-popper-content-wrapper], .dialog-overlay, [role='dialog'], [role='menu'], .reference-slash-menu, .reference-file-picker, .model-popover",
+							"[data-radix-popper-content-wrapper], .code-autopilot-active-bar, .dialog-overlay, [role='dialog'], [role='menu'], .reference-slash-menu, .reference-file-picker, .model-popover",
 						);
 						if (hasOverlay) return false;
 					}

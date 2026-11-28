@@ -13,6 +13,70 @@ import { describeMcpError, finishMcpServerState, readMcpConfiguration, setMcpSer
 import { requestCapabilityApproval, type JevApprovalHandler } from "./capability-gateway.js";
 import { quote } from "shell-quote";
 import { hasOnlyProjectFileTargets, systemCommandRisk, systemToolArgumentsRisk } from "../jev-system-risk.js";
+import { dataDir } from "../paths.js";
+
+type PooledMcpConnection = {
+	key: string;
+	client: Client;
+	discovered: Tool[];
+	activeLeases: number;
+	connectionStates: Map<string, { scope: string; digest: string; connectionId: string }>;
+	idleTimer?: NodeJS.Timeout;
+	broken: boolean;
+};
+
+const MCP_POOL_IDLE_MS = 10 * 60_000;
+const MCP_POOL_MAX_ENTRIES = 16;
+const mcpPool = new Map<string, PooledMcpConnection>();
+const mcpConnecting = new Map<string, Promise<PooledMcpConnection>>();
+const mcpConnectionAborts = new Map<string, AbortController>();
+
+function clearPoolIdleTimer(entry: PooledMcpConnection): void {
+	if (entry.idleTimer) {
+		clearTimeout(entry.idleTimer);
+		entry.idleTimer = undefined;
+	}
+}
+
+function finishPooledStates(entry: PooledMcpConnection): void {
+	for (const { scope, digest, connectionId } of entry.connectionStates.values()) {
+		finishMcpServerState(scope, digest, connectionId);
+	}
+	entry.connectionStates.clear();
+}
+
+function evictPooledEntry(entry: PooledMcpConnection): void {
+	entry.broken = true;
+	finishPooledStates(entry);
+	clearPoolIdleTimer(entry);
+	if (mcpPool.get(entry.key) === entry) mcpPool.delete(entry.key);
+	void entry.client.close().catch(() => undefined);
+}
+
+function schedulePoolIdleEviction(entry: PooledMcpConnection): void {
+	clearPoolIdleTimer(entry);
+	if (entry.activeLeases > 0 || entry.broken) return;
+	entry.idleTimer = setTimeout(() => {
+		if (entry.activeLeases === 0) evictPooledEntry(entry);
+	}, MCP_POOL_IDLE_MS);
+	entry.idleTimer.unref();
+}
+
+/** Close every warm pooled MCP connection (called on MCP config edits, kill switch, or daemon shutdown). */
+export async function disposeMcpPool(): Promise<void> {
+	const entries = [...mcpPool.values()];
+	mcpPool.clear();
+	const connecting = [...mcpConnecting.values()];
+	mcpConnecting.clear();
+	for (const controller of mcpConnectionAborts.values()) controller.abort(new Error("MCP pool disposed"));
+	mcpConnectionAborts.clear();
+	await Promise.allSettled([...connecting, ...entries.map(async (entry) => {
+		entry.broken = true;
+		finishPooledStates(entry);
+		clearPoolIdleTimer(entry);
+		await entry.client.close().catch(() => undefined);
+	})]);
+}
 
 function toolName(server: ConfiguredMcpServer, tool: Tool): string {
 	const digest = createHash("sha256").update(`${server.digest}\0${tool.name}`).digest("hex").slice(0, 12);
@@ -28,9 +92,104 @@ function toolContent(result: CallToolResult) {
 	});
 }
 
+async function connectMcpServer(server: ConfiguredMcpServer, cwd: string, signal: AbortSignal): Promise<{ client: Client; discovered: Tool[] }> {
+	const client = new Client({ name: "AetherOS", version: "1.2.0" }, { capabilities: { roots: {} } });
+	client.setRequestHandler(ListRootsRequestSchema, async () => {
+		return { roots: [{ uri: pathToFileURL(cwd).href, name: "Active workspace" }] };
+	});
+	const config = server.config;
+	const transport = config.transport === "stdio"
+		? new StdioClientTransport({ command: config.command!, args: config.args, env: config.env, cwd, stderr: "pipe" })
+		: config.transport === "sse"
+			? new SSEClientTransport(new URL(config.url!), { requestInit: { headers: config.headers } })
+			: new StreamableHTTPClientTransport(new URL(config.url!), { requestInit: { headers: config.headers } });
+	if (transport instanceof StdioClientTransport) transport.stderr?.on("data", () => {});
+	try {
+		await client.connect(transport, { signal, timeout: config.timeoutMs });
+		const discovered: Tool[] = [];
+		const cursors = new Set<string>();
+		let cursor: string | undefined;
+		while (client.getServerCapabilities()?.tools) {
+			const page = await client.listTools(cursor ? { cursor } : undefined, { signal, timeout: config.timeoutMs });
+			discovered.push(...page.tools);
+			cursor = page.nextCursor;
+			if (cursor && cursors.has(cursor)) throw new Error("MCP tools/list repeated a pagination cursor");
+			if (cursor) cursors.add(cursor);
+			if (!cursor) break;
+		}
+		return { client, discovered };
+	} catch (error) {
+		await client.close().catch(() => undefined);
+		throw error;
+	}
+}
+
+async function acquirePooledMcpServer(server: ConfiguredMcpServer, cwd: string, signal: AbortSignal): Promise<PooledMcpConnection> {
+	const key = `${dataDir}\0${server.digest}\0${cwd}`;
+	const existing = mcpPool.get(key);
+	if (existing && !existing.broken) {
+		clearPoolIdleTimer(existing);
+		existing.activeLeases += 1;
+		return existing;
+	}
+	let inflight = mcpConnecting.get(key);
+	if (!inflight) {
+		const controller = new AbortController();
+		mcpConnectionAborts.set(key, controller);
+		inflight = (async () => {
+			// Connect without tying the shared transport lifetime to one turn's AbortSignal;
+			// per-turn cancellation aborts only that turn's tool calls and waits.
+			const { client, discovered } = await connectMcpServer(server, cwd, controller.signal);
+			if (controller.signal.aborted) {
+				await client.close().catch(() => undefined);
+				controller.signal.throwIfAborted();
+			}
+			const entry: PooledMcpConnection = { key, client, discovered, activeLeases: 0, connectionStates: new Map(), broken: false };
+			client.onclose = () => {
+				entry.broken = true;
+				finishPooledStates(entry);
+				clearPoolIdleTimer(entry);
+				if (mcpPool.get(key) === entry) mcpPool.delete(key);
+			};
+			client.onerror = () => {
+				entry.broken = true;
+				finishPooledStates(entry);
+				clearPoolIdleTimer(entry);
+				if (mcpPool.get(key) === entry) mcpPool.delete(key);
+			};
+			if (mcpPool.size >= MCP_POOL_MAX_ENTRIES) {
+				const idleCandidate = [...mcpPool.values()].find((item) => item.activeLeases === 0);
+				if (idleCandidate) evictPooledEntry(idleCandidate);
+			}
+			mcpPool.set(key, entry);
+			schedulePoolIdleEviction(entry);
+			return entry;
+		})();
+		mcpConnecting.set(key, inflight);
+		void inflight.then(
+			() => { if (mcpConnecting.get(key) === inflight) { mcpConnecting.delete(key); mcpConnectionAborts.delete(key); } },
+			() => { if (mcpConnecting.get(key) === inflight) { mcpConnecting.delete(key); mcpConnectionAborts.delete(key); } },
+		);
+	}
+	const entry = await new Promise<PooledMcpConnection>((resolve, reject) => {
+		if (signal.aborted) { reject(signal.reason); return; }
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		inflight.then(
+			(value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+			(error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+		);
+	});
+	clearPoolIdleTimer(entry);
+	entry.activeLeases += 1;
+	return entry;
+}
+
 /** MCP supplies capabilities to the official Pi tool registry through an authorized SDK client. */
 export async function loadMcpTools(input: {
 	cwd: string; mandateId: string; scope?: string; signal?: AbortSignal; requestApproval?: JevApprovalHandler;
+	/** Reuse warm daemon-side MCP clients across turns after per-turn authorization succeeds. */
+	pooled?: boolean;
 	onServerState?: (state: { scope: string; digest: string; connectionId: string; state: McpServerState }) => void;
 }): Promise<{ tools: ToolDefinition[]; dispose(): Promise<void> }> {
 	const configuration = await readMcpConfiguration();
@@ -39,9 +198,11 @@ export async function loadMcpTools(input: {
 	if (!servers.length) return { tools, dispose: async () => {} };
 	const cwd = await realpath(input.cwd);
 	const scope = input.scope ?? input.mandateId;
+	const usePool = input.pooled === true;
 	const controller = new AbortController();
 	const signal = input.signal ? AbortSignal.any([input.signal, controller.signal]) : controller.signal;
-	const clients: Array<{ client: Client; server: ConfiguredMcpServer; connectionId: string }> = [];
+	const directClients: Array<{ client: Client; server: ConfiguredMcpServer; connectionId: string }> = [];
+	const pooledLeases: Array<{ entry: PooledMcpConnection; server: ConfiguredMcpServer; connectionId: string }> = [];
 	const statesByConnection = new Map<string, { server: ConfiguredMcpServer; connectionId: string; state: McpServerState }>();
 	let closing: Promise<void> | undefined;
 	const unregister = registerMandateRevocationHandler(input.mandateId, () => controller.abort(new Error("MCP capability revoked")));
@@ -49,7 +210,12 @@ export async function loadMcpTools(input: {
 		closing ??= (async () => {
 			unregister();
 			signal.removeEventListener("abort", abort);
-			await Promise.all(clients.map(async ({ client, server, connectionId }) => {
+			for (const { entry } of pooledLeases) {
+				entry.activeLeases = Math.max(0, entry.activeLeases - 1);
+				if (entry.broken) evictPooledEntry(entry);
+				else schedulePoolIdleEviction(entry);
+			}
+			await Promise.all(directClients.map(async ({ client, server, connectionId }) => {
 				try { await client.close(); }
 				catch (error) { setMcpServerState(scope, server.digest, connectionId, { name: server.config.name, status: "error", toolCount: 0, toolNames: [], error: describeMcpError(server.config, error) }); }
 				finally { finishState(server, connectionId); }
@@ -98,52 +264,51 @@ export async function loadMcpTools(input: {
 	try {
 		signal.throwIfAborted();
 		await grantMandateCapability({ mandateId: input.mandateId, capability: "mcp.invoke", scopePath: cwd, constraints: { approvalRequired: true, serverDigests: servers.map((server) => server.digest) } });
-		for (const server of servers) {
+		// Connect and discover tools across all configured MCP servers concurrently rather than serially.
+		const perServerTools = await Promise.all(servers.map(async (server): Promise<ToolDefinition[]> => {
 			const connectionId = randomUUID();
 			let authorizationId: string | undefined;
-			let client: Client | undefined;
+			let directClient: Client | undefined;
 			try {
 				setState(server, connectionId, "approval_required");
 				const systemRisk = server.config.command ? systemCommandRisk(quote([server.config.command, ...server.config.args]), cwd) : undefined;
 				authorizationId = await authorize(server, "connect", {}, signal, systemRisk ? 0.95 : 0.6, systemRisk);
-				if (!authorizationId) { setState(server, connectionId, "approval_required"); continue; }
+				if (!authorizationId) { setState(server, connectionId, "approval_required"); return []; }
 				setState(server, connectionId, "starting");
-				client = new Client({ name: "AetherOS", version: "1.2.0" }, { capabilities: { roots: {} } });
-				client.setRequestHandler(ListRootsRequestSchema, async () => {
-					signal.throwIfAborted();
-					return { roots: [{ uri: pathToFileURL(cwd).href, name: "Active workspace" }] };
-				});
 				const config = server.config;
-				const transport = config.transport === "stdio"
-					? new StdioClientTransport({ command: config.command!, args: config.args, env: config.env, cwd, stderr: "pipe" })
-					: config.transport === "sse"
-						? new SSEClientTransport(new URL(config.url!), { requestInit: { headers: config.headers } })
-						: new StreamableHTTPClientTransport(new URL(config.url!), { requestInit: { headers: config.headers } });
-				if (transport instanceof StdioClientTransport) transport.stderr?.on("data", () => {});
-				clients.push({ client, server, connectionId });
-				await client.connect(transport, { signal, timeout: config.timeoutMs });
-				const discovered: Tool[] = [];
-				const cursors = new Set<string>();
-				let cursor: string | undefined;
-				while (client.getServerCapabilities()?.tools) {
-					assertActionAuthorizationExecutable(authorizationId);
-					const page = await client.listTools(cursor ? { cursor } : undefined, { signal, timeout: config.timeoutMs });
-					discovered.push(...page.tools);
-					cursor = page.nextCursor;
-					if (cursor && cursors.has(cursor)) throw new Error("MCP tools/list repeated a pagination cursor");
-					if (cursor) cursors.add(cursor);
-					if (!cursor) break;
+				let connectedClient: Client;
+				let discovered: Tool[];
+				let pooledEntry: PooledMcpConnection | undefined;
+				if (usePool) {
+					pooledEntry = await acquirePooledMcpServer(server, cwd, signal);
+					pooledLeases.push({ entry: pooledEntry, server, connectionId });
+					connectedClient = pooledEntry.client;
+					discovered = pooledEntry.discovered;
+				} else {
+					const connected = await connectMcpServer(server, cwd, signal);
+					directClient = connected.client;
+					directClients.push({ client: directClient, server, connectionId });
+					connectedClient = connected.client;
+					discovered = connected.discovered;
 				}
 				signal.throwIfAborted();
 				assertActionAuthorizationExecutable(authorizationId);
 				updateActionAuthorization(authorizationId, "succeeded", `Discovered ${discovered.length} MCP tools`);
 				const names = discovered.map((tool) => toolName(server, tool));
 				setState(server, connectionId, "connected", names);
-				client.onclose = () => finishState(server, connectionId);
-				client.onerror = (error) => setState(server, connectionId, "error", names, describeMcpError(config, error));
-				const connectedClient = client;
-				for (const tool of discovered) tools.push({
+				if (pooledEntry) {
+					const states = pooledEntry.connectionStates;
+					if (!states.has(scope) && states.size >= 200) states.delete(states.keys().next().value!);
+					states.set(scope, { scope, digest: server.digest, connectionId });
+				}
+				if (!usePool) {
+					connectedClient.onclose = () => finishState(server, connectionId);
+					connectedClient.onerror = (error) => setState(server, connectionId, "error", names, describeMcpError(config, error));
+				}
+				return discovered.map((tool) => ({
 					name: toolName(server, tool), label: `${config.name}: ${tool.title ?? tool.name}`, description: tool.description ?? `Call ${tool.name} on MCP server ${config.name}`,
+					namespace: { name: config.name },
+					...(config.exposure ? { exposure: config.exposure } : {}),
 					parameters: Type.Unsafe(tool.inputSchema),
 					execute: async (_callId, args, callSignal) => {
 						const requestSignal = callSignal ? AbortSignal.any([signal, callSignal]) : signal;
@@ -162,24 +327,138 @@ export async function loadMcpTools(input: {
 							return { content: toolContent(result as CallToolResult), details: { server: config.name, tool: tool.name, structuredContent: result.structuredContent }, ...(result.isError ? { isError: true } : {}) };
 						} catch (error) {
 							const message = describeMcpError(config, error);
+							if (pooledEntry && /closed|broken pipe|EPIPE|not connected|connection/i.test(message)) {
+								evictPooledEntry(pooledEntry);
+							}
 							if (actionId) updateActionAuthorization(actionId, "failed", message);
 							return { content: [{ type: "text", text: message }], details: undefined, isError: true };
 						}
 					},
-				});
+				}));
 			} catch (error) {
 				const message = describeMcpError(server.config, error);
 				if (authorizationId) updateActionAuthorization(authorizationId, "failed", message);
 				setState(server, connectionId, "error", [], message);
-				await client?.close().catch(() => undefined);
-				signal.throwIfAborted();
+				await directClient?.close().catch(() => undefined);
+				if (signal.aborted) throw error;
+				return [];
 			}
-		}
+		}));
+		for (const serverTools of perServerTools) tools.push(...serverTools);
 		return { tools, dispose };
 	} catch (error) {
 		for (const server of servers) setState(server, randomUUID(), "error", [], describeMcpError(server.config, error));
 		await dispose();
 		signal.throwIfAborted();
 		return { tools: [], dispose };
+	}
+}
+
+export type McpServerProbeResult = {
+	ok: boolean;
+	name: string;
+	status: McpServerState["status"];
+	toolCount: number;
+	toolNames: string[];
+	tools: Array<{ name: string; description: string }>;
+	latencyMs: number;
+	error?: string;
+};
+
+/**
+ * Owner-initiated live connectivity probe for one configured MCP server.
+ * Connects using the official MCP SDK client, enumerates exposed tools, caches the observed status
+ * for the Settings UI, and closes the probe connection cleanly.
+ */
+export async function testMcpServerConnection(input: {
+	name: string;
+	cwd: string;
+	scope?: string;
+	timeoutMs?: number;
+}): Promise<McpServerProbeResult> {
+	const startedAt = Date.now();
+	const configuration = await readMcpConfiguration();
+	const target = configuration.servers.find((entry) => entry.config.name === input.name.trim());
+	if (!target) {
+		return {
+			ok: false,
+			name: input.name,
+			status: "error",
+			toolCount: 0,
+			toolNames: [],
+			tools: [],
+			latencyMs: Date.now() - startedAt,
+			error: `未找到名为「${input.name}」的 MCP 服务配置`,
+		};
+	}
+	if (!target.config.enabled || target.config.disabled) {
+		return {
+			ok: false,
+			name: target.config.name,
+			status: "disabled",
+			toolCount: 0,
+			toolNames: [],
+			tools: [],
+			latencyMs: Date.now() - startedAt,
+			error: "该 MCP 服务当前处于停用状态，请先启用后再测试连接",
+		};
+	}
+	const scope = input.scope?.trim() || "mcp-probe";
+	const connectionId = randomUUID();
+	const cwd = await realpath(input.cwd).catch(() => input.cwd);
+	const timeoutMs = Math.max(2_000, Math.min(input.timeoutMs ?? target.config.timeoutMs ?? 15_000, 30_000));
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(new Error(`连接超时 (${Math.round(timeoutMs / 1000)}s)`)), timeoutMs);
+	timer.unref();
+	let client: Client | undefined;
+	try {
+		const connected = await connectMcpServer(
+			{ ...target, config: { ...target.config, timeoutMs } },
+			cwd,
+			controller.signal,
+		);
+		client = connected.client;
+		const toolSummaries = connected.discovered.map((tool) => ({
+			name: tool.name,
+			description: (tool.description ?? "").trim().slice(0, 200),
+		}));
+		const names = toolSummaries.map((t) => t.name);
+		setMcpServerState(scope, target.digest, connectionId, {
+			name: target.config.name,
+			status: "connected",
+			toolCount: names.length,
+			toolNames: names,
+		});
+		return {
+			ok: true,
+			name: target.config.name,
+			status: "connected",
+			toolCount: names.length,
+			toolNames: names,
+			tools: toolSummaries,
+			latencyMs: Date.now() - startedAt,
+		};
+	} catch (error) {
+		const message = describeMcpError(target.config, error);
+		setMcpServerState(scope, target.digest, connectionId, {
+			name: target.config.name,
+			status: "error",
+			toolCount: 0,
+			toolNames: [],
+			error: message,
+		});
+		return {
+			ok: false,
+			name: target.config.name,
+			status: "error",
+			toolCount: 0,
+			toolNames: [],
+			tools: [],
+			latencyMs: Date.now() - startedAt,
+			error: message,
+		};
+	} finally {
+		clearTimeout(timer);
+		await client?.close().catch(() => undefined);
 	}
 }

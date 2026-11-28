@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { dataDir } from "./paths.js";
 
@@ -28,8 +28,103 @@ import { dataDir } from "./paths.js";
 const MAX_TRACE_BYTES = 8 * 1024 * 1024;
 /** A rejected request is worth keeping in full enough to reproduce; errors are short. */
 const MAX_ERROR_CHARS = 8 * 1024;
+/** Keep trace directories bounded so opt-in tracing cannot silently consume hundreds of MB. */
+const DEFAULT_MAX_TRACE_FILES = 200;
+const DEFAULT_MAX_TRACE_DIR_BYTES = 50 * 1024 * 1024;
+const PRUNE_EVERY_WRITES = 20;
+const PRESERVED_TRACE_NAMES = new Set(["ENABLED", "enabled.json"]);
 
 let installed = false;
+let writesSincePrune = 0;
+let pruneInFlight: Promise<void> | undefined;
+
+function configuredMaxTraceFiles(): number {
+	const raw = Number(process.env.AETHER_TRACE_MAX_FILES);
+	return Number.isFinite(raw) && raw >= 2 ? Math.floor(raw) : DEFAULT_MAX_TRACE_FILES;
+}
+
+function configuredMaxTraceDirBytes(): number {
+	const raw = Number(process.env.AETHER_TRACE_MAX_MB);
+	return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw * 1024 * 1024) : DEFAULT_MAX_TRACE_DIR_BYTES;
+}
+
+/** Evict oldest trace files (.sse / .json / .error.json) beyond count or byte budgets. */
+export async function pruneTraceDirectory(
+	directory: string,
+	options: { maxFiles?: number; maxBytes?: number } = {},
+): Promise<{ removedFiles: number; freedBytes: number }> {
+	const maxFiles = Math.max(2, options.maxFiles ?? configuredMaxTraceFiles());
+	const maxBytes = Math.max(1024, options.maxBytes ?? configuredMaxTraceDirBytes());
+	let names: string[];
+	try {
+		names = await readdir(directory);
+	} catch {
+		return { removedFiles: 0, freedBytes: 0 };
+	}
+	const candidates = names.filter(
+		(name) => !PRESERVED_TRACE_NAMES.has(name) && (name.endsWith(".sse") || name.endsWith(".json")),
+	);
+	if (candidates.length === 0) return { removedFiles: 0, freedBytes: 0 };
+
+	const entries = (
+		await Promise.all(
+			candidates.map(async (name) => {
+				const fullPath = join(directory, name);
+				try {
+					const info = await stat(fullPath);
+					if (!info.isFile()) return null;
+					return { name, fullPath, mtimeMs: info.mtimeMs, size: info.size };
+				} catch {
+					return null;
+				}
+			}),
+		)
+	).filter((item): item is { name: string; fullPath: string; mtimeMs: number; size: number } => item !== null);
+
+	// Newest first; keep up to maxFiles and maxBytes, delete the tail.
+	entries.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+	let keptFiles = 0;
+	let keptBytes = 0;
+	const toDelete: typeof entries = [];
+	for (const entry of entries) {
+		if (keptFiles < maxFiles && keptBytes + entry.size <= maxBytes) {
+			keptFiles += 1;
+			keptBytes += entry.size;
+		} else {
+			toDelete.push(entry);
+		}
+	}
+	if (toDelete.length === 0) return { removedFiles: 0, freedBytes: 0 };
+	let removedFiles = 0;
+	let freedBytes = 0;
+	for (const entry of toDelete) {
+		try {
+			await rm(entry.fullPath, { force: true });
+			removedFiles += 1;
+			freedBytes += entry.size;
+		} catch {
+			// Ignore concurrent deletion
+		}
+	}
+	return { removedFiles, freedBytes };
+}
+
+function scheduleTracePrune(directory: string, force = false): void {
+	if (!force) {
+		writesSincePrune += 1;
+		if (writesSincePrune < PRUNE_EVERY_WRITES) return;
+	}
+	if (pruneInFlight) return;
+	writesSincePrune = 0;
+	pruneInFlight = pruneTraceDirectory(directory)
+		.then(({ removedFiles }) => {
+			if (removedFiles > 0) console.error(`[trace] pruned ${removedFiles} old trace file(s) from ${directory}`);
+		})
+		.catch(() => undefined)
+		.finally(() => {
+			pruneInFlight = undefined;
+		});
+}
 
 function traceDirectory(): string | undefined {
 	const setting = process.env.AETHER_TRACE_PROVIDER_STREAM;
@@ -183,19 +278,14 @@ export function installProviderStreamTrace(): void {
 					errorBody,
 				}, null, 2)}\n`, "utf8");
 				console.error(`[trace] ${String(metadata.model ?? "?")} HTTP ${response.status} -> ${base}.error.json`);
+				scheduleTracePrune(directory);
 			})().catch((error: unknown) => console.error(`[trace] could not write ${base}.error.json: ${error instanceof Error ? error.message : String(error)}`));
 			return response;
 		}
 
 		if (!contentType.includes("text/event-stream") || !response.body) return response;
 
-		const meta: Record<string, unknown> = {
-			url,
-			...(metadataPromise ? await metadataPromise : {}),
-			requestHeaders: redactedRequestHeaders(input, init),
-			contentType,
-		};
-
+		const requestHeaders = redactedRequestHeaders(input, init);
 		let raw = "";
 		let truncated = false;
 		let finalized = false;
@@ -206,20 +296,32 @@ export function installProviderStreamTrace(): void {
 		 * `cancel`, because the OpenAI SDK cancels the response as soon as it sees
 		 * `[DONE]` — with `pipeThrough` the transform's `flush` never ran, so a
 		 * recording that only listened for the end silently wrote nothing at all.
+		 *
+		 * Metadata hashing/parsing is resolved here asynchronously rather than before
+		 * returning the Response stream, so tracing never delays Time-To-First-Token.
 		 */
 		const finalize = (): void => {
 			if (finalized) return;
 			finalized = true;
 			if (raw.length < MAX_TRACE_BYTES) raw += decoder.decode();
 			const summary = summarize(raw);
-			void mkdir(directory, { recursive: true })
-				.then(() => Promise.all([
-					writeFile(`${base}.sse`, raw, "utf8"),
-					writeFile(`${base}.json`, `${JSON.stringify({ ...meta, truncated, summary }, null, 2)}\n`, "utf8"),
-				]))
-				.then(() => {
+			void Promise.resolve(metadataPromise)
+				.catch(() => ({}))
+				.then(async (metadata) => {
+					const meta: Record<string, unknown> = {
+						url,
+						...(metadata ?? {}),
+						requestHeaders,
+						contentType,
+					};
+					await mkdir(directory, { recursive: true });
+					await Promise.all([
+						writeFile(`${base}.sse`, raw, "utf8"),
+						writeFile(`${base}.json`, `${JSON.stringify({ ...meta, truncated, summary }, null, 2)}\n`, "utf8"),
+					]);
 					const shape = summary.fragments.map((fragment) => `${fragment.index}:${fragment.size}`).join(",");
 					console.error(`[trace] ${meta.model ?? "?"} fragments=[${shape}] parseable=${summary.parseable} -> ${base}.sse`);
+					scheduleTracePrune(directory);
 				})
 				.catch((error: unknown) => console.error(`[trace] could not write ${base}: ${error instanceof Error ? error.message : String(error)}`));
 		};
@@ -263,5 +365,6 @@ export function installProviderStreamTrace(): void {
 			`${JSON.stringify({ since: new Date().toISOString(), pid: process.pid }, null, 2)}\n`,
 			"utf8",
 		))
+		.then(() => scheduleTracePrune(directory, true))
 		.catch((error: unknown) => console.error(`[trace] could not mark tracing enabled: ${error instanceof Error ? error.message : String(error)}`));
 }

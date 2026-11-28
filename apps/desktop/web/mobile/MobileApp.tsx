@@ -97,7 +97,7 @@ export function MobileApp() {
 		return (
 			<div className="m-root m-centered">
 				<div className="m-login">
-					<div className="m-logo">OpenPI</div>
+					<div className="m-logo">AetherOS</div>
 					<p className="m-login-sub">登录后即可在手机上查看 Mac 上的会话、任务与记忆。</p>
 					<form onSubmit={handleSignIn}>
 						<input
@@ -134,7 +134,7 @@ export function MobileApp() {
 						‹ 返回
 					</button>
 				) : (
-					<span className="m-brand">OpenPI</span>
+					<span className="m-brand">AetherOS</span>
 				)}
 				<span className="m-header-title">
 					{openConversation ? openConversation.name : tab === "chats" ? "会话" : tab === "tasks" ? "任务" : "记忆"}

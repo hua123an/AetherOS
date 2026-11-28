@@ -36,13 +36,12 @@ export const macOSOnlyChannels = new Set([
 	"set_island_mouse_ignore",
 ]);
 
-// The current Rust bridge has no notification or speech-recognition implementation.
-// Do not advertise an OS capability merely because the old stub returned true.
+// Electron implements native desktop notifications on supported desktop platforms.
 export const desktopCapabilities = {
-	dynamicIsland: isMacOS,
+	dynamicIsland: false,
 	screenCapture: isMacOS,
 	activeApp: isMacOS,
 	nativeClipboard: isMacOS,
-	desktopNotifications: false,
+	desktopNotifications: isMacOS || currentPlatform === "win32" || currentPlatform === "linux",
 	speechRecognition: false,
 } as const;

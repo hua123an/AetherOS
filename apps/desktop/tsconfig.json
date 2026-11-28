@@ -6,7 +6,11 @@
     "jsx": "react-jsx",
     "types": ["vite/client"],
     "module": "esnext",
-    "moduleResolution": "bundler"
+    "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./web/*"]
+    }
   },
   "include": ["web/**/*.ts", "web/**/*.tsx"]
 }

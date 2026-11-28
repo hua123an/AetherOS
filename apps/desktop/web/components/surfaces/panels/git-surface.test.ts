@@ -31,6 +31,10 @@ vi.mock("react", async () => ({
 		});
 	},
 }));
+const agentOSMock = vi.hoisted(() => ({
+	useAgentOS: vi.fn(),
+}));
+vi.mock("../../../lib/agent-os", () => ({ useAgentOS: agentOSMock.useAgentOS }));
 vi.mock("../../../api", () => ({ desktopApi: {
 	getGitStatus: vi.fn(), getGitBranches: vi.fn(), getGitDiff: vi.fn(), gitStage: vi.fn(),
 } }));
@@ -78,71 +82,23 @@ function panel(cwd: string, onRefresh = vi.fn()) {
 
 beforeEach(() => { harness = fresh(); panelKey = null; vi.resetAllMocks(); });
 
-describe("Git status IPC workspace isolation", () => {
-	it("keeps B when B resolves before delayed A, and clears A on the first B render", async () => {
-		const a = deferred<GitStatusResult>(), b = deferred<GitStatusResult>();
-		vi.mocked(desktopApi.getGitStatus).mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise);
-		render(() => useGitStatus("A"));
-		let result = render(() => useGitStatus("B"));
-		expect(result.gitStatus).toBeNull();
+describe("Git status Agent OS adapter", () => {
+	it("reads the current workspace snapshot from the shared store and exposes its refresh action", () => {
+		const refreshGitStatus = vi.fn(async () => {});
+		agentOSMock.useAgentOS.mockReturnValue({ gitStatus: status("A"), gitLoading: true, refreshGitStatus });
+		const result = render(() => useGitStatus("A"));
+		expect(agentOSMock.useAgentOS).toHaveBeenCalledWith({ workspace: "A" });
+		expect(result.gitStatus?.branch).toBe("A");
 		expect(result.gitLoading).toBe(true);
-		b.resolve(status("B")); await flush();
-		expect(render(() => useGitStatus("B")).gitStatus?.branch).toBe("B");
-		a.resolve(status("A")); await flush();
-		result = render(() => useGitStatus("B"));
-		expect(result.gitStatus?.branch).toBe("B");
-		expect(result.gitLoading).toBe(false);
-		expect(desktopApi.getGitStatus).toHaveBeenNthCalledWith(1, "A");
-		expect(desktopApi.getGitStatus).toHaveBeenNthCalledWith(2, "B");
+		expect(result.loadGitStatus).toBe(refreshGitStatus);
 	});
 
-	it("does not let an old rejection clear B or stop B's loading", async () => {
-		const a = deferred<GitStatusResult>(), b = deferred<GitStatusResult>();
-		vi.mocked(desktopApi.getGitStatus).mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise);
-		render(() => useGitStatus("A")); render(() => useGitStatus("B"));
-		a.reject(new Error("late A")); await flush();
-		expect(render(() => useGitStatus("B")).gitLoading).toBe(true);
-		b.resolve(status("B")); await flush();
-		expect(render(() => useGitStatus("B")).gitStatus?.branch).toBe("B");
-	});
-
-	it("hides a loaded A immediately, and rejects an old A refresh handler", async () => {
-		vi.mocked(desktopApi.getGitStatus).mockResolvedValue(status("A"));
-		const old = render(() => useGitStatus("A")); await flush();
-		expect(render(() => useGitStatus("A")).gitStatus?.branch).toBe("A");
-		const b = deferred<GitStatusResult>();
-		vi.mocked(desktopApi.getGitStatus).mockReturnValue(b.promise);
-		expect(render(() => useGitStatus("B")).gitStatus).toBeNull();
-		await old.loadGitStatus();
-		expect(desktopApi.getGitStatus).toHaveBeenCalledTimes(2);
-	});
-
-	it("uses request generations for same-cwd refreshes and A → B → A", async () => {
-		const first = deferred<GitStatusResult>(), second = deferred<GitStatusResult>(), b = deferred<GitStatusResult>(), last = deferred<GitStatusResult>();
-		vi.mocked(desktopApi.getGitStatus).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise).mockReturnValueOnce(b.promise).mockReturnValueOnce(last.promise);
-		const a = render(() => useGitStatus("A"));
-		const refresh = a.loadGitStatus();
-		second.resolve(status("A-new")); await refresh;
-		first.resolve(status("A-old")); await flush();
-		expect(render(() => useGitStatus("A")).gitStatus?.branch).toBe("A-new");
-		render(() => useGitStatus("B")); render(() => useGitStatus("A"));
-		last.resolve(status("A-return")); await flush();
-		b.resolve(status("B-old")); await flush();
-		expect(render(() => useGitStatus("A")).gitStatus?.branch).toBe("A-return");
-	});
-
-	it("invalidates pending work when there is no workspace or the hook unmounts", async () => {
-		const a = deferred<GitStatusResult>();
-		vi.mocked(desktopApi.getGitStatus).mockReturnValue(a.promise);
-		const previous = render(() => useGitStatus("A"));
-		render(() => useGitStatus(undefined));
-		a.resolve(status("A")); await flush();
-		const empty = render(() => useGitStatus(undefined));
-		expect(empty.gitStatus).toBeNull(); expect(empty.gitLoading).toBe(false);
-		await previous.loadGitStatus(); expect(desktopApi.getGitStatus).toHaveBeenCalledTimes(1);
-		render(() => useGitStatus("A")); unmount();
-		const before = harness.slots.slice(); await flush();
-		expect(harness.slots).toEqual(before);
+	it("keeps the empty workspace state explicit", () => {
+		const refreshGitStatus = vi.fn(async () => {});
+		agentOSMock.useAgentOS.mockReturnValue({ gitStatus: null, gitLoading: false, refreshGitStatus });
+		const result = render(() => useGitStatus(undefined));
+		expect(agentOSMock.useAgentOS).toHaveBeenCalledWith({ workspace: undefined });
+		expect(result).toEqual({ gitStatus: null, gitLoading: false, loadGitStatus: refreshGitStatus });
 	});
 });
 
@@ -190,7 +146,7 @@ describe("GitSurface workspace state", () => {
 		expect(desktopApi.gitStage).toHaveBeenCalledWith({ cwd: "A", paths: undefined, all: true });
 	});
 
-	it("App uses the guarded hook for the same cwd shown in the Git panel", () => {
+	it("App reads Git status through the shared Agent OS store", () => {
 		const app = readFileSync(new URL("../../../App.tsx", import.meta.url), "utf8");
 		expect(app).toContain("useGitStatus(selectedWorkspace ?? setup.workspace)");
 		expect(app).not.toContain("setGitStatus(res)");

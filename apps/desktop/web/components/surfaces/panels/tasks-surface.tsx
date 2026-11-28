@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
 	ArrowLeft,
 	Check,
@@ -18,9 +19,37 @@ import {
 	X,
 } from "../../icons.tsx";
 import type { TaskFilter } from "../../../lib/app-types";
-import { formatDate, scheduleLabel, shortWorkspacePath, statusLabel } from "../../../lib/helpers";
-import type { TaskDefinition, TaskRun } from "../../../types";
+import { formatDate, formatDuration, scheduleLabel, shortWorkspacePath, statusLabel } from "../../../lib/helpers";
+import type { TaskDefinition, TaskRun, TaskRunTraceEvent } from "../../../types";
 import { TaskDagFlow } from "./task-dag-flow.tsx";
+
+export function taskRunDuration(run: TaskRun, now = Date.now()): string {
+	const start = Date.parse(run.startedAt ?? run.createdAt ?? "");
+	if (!Number.isFinite(start)) return "—";
+	const end = run.finishedAt ? Date.parse(run.finishedAt) : run.status === "running" ? now : start;
+	return formatDuration(Math.max(0, end - start)) || "—";
+}
+
+export function taskRunResourceSummary(run: TaskRun, now = Date.now()): string | null {
+	if (run.maxTotalTokens === undefined || run.maxToolCalls === undefined || run.maxDurationMs === undefined) return null;
+	const memory = run.maxMemoryMb === undefined ? "" : ` · 峰值内存 ${run.peakRssBytes ? `${(run.peakRssBytes / (1024 * 1024)).toFixed(0)} MiB` : "未采样"} / ${run.maxMemoryMb} MiB`;
+	const cpu = run.maxCpuSeconds === undefined ? "" : ` · CPU 时间 ${run.totalCpuMillisUsed ? (Math.max(0, run.totalCpuMillisUsed) / 1000).toFixed(1) : "未采样"} / ${new Intl.NumberFormat().format(run.maxCpuSeconds)} 秒`;
+	if (!run.usageRecorded) return `配额：${new Intl.NumberFormat().format(run.maxTotalTokens)} tokens · ${run.maxToolCalls} 次工具调用 · ${formatDuration(run.maxDurationMs)}${cpu}${memory}（该运行没有可用用量记录）`;
+	const startedAt = Date.parse(run.startedAt ?? run.createdAt);
+	const elapsedMs = Math.max(0, now - (Number.isFinite(startedAt) ? startedAt : now));
+	const usedTokens = new Intl.NumberFormat().format(run.totalTokensUsed ?? 0);
+	const maxTokens = new Intl.NumberFormat().format(run.maxTotalTokens);
+	return `资源用量：${usedTokens} / ${maxTokens} tokens · ${run.totalToolCallsUsed ?? 0} / ${run.maxToolCalls} 次工具调用 · ${formatDuration(Math.min(elapsedMs, run.maxDurationMs)) || "0s"} / ${formatDuration(run.maxDurationMs)}${cpu}${memory}`;
+}
+
+function taskLimitReasonLabel(reason: string): string {
+	if (reason === "token_budget") return "任务达到 Token 配额上限，已停止。";
+	if (reason === "tool_call_budget") return "任务达到工具调用配额上限，已停止。";
+	if (reason === "duration_budget") return "任务达到最长运行时间，已停止。";
+	if (reason === "memory_budget") return "任务达到进程树内存上限，已停止。";
+	if (reason === "cpu_budget") return "任务达到累计 CPU 时间上限，已停止。";
+	return "任务因资源配额上限停止。";
+}
 
 export function TasksSurface({
 	tasks,
@@ -28,6 +57,7 @@ export function TasksSurface({
 	selectedTask,
 	taskRuns,
 	selectedRun,
+	traceEvents,
 	filter,
 	query,
 	log,
@@ -40,16 +70,19 @@ export function TasksSurface({
 	onOpenSidebar,
 	onClose,
 	onRun,
+	onResume,
 	onPause,
 	onDelete,
 	onCancel,
 	onLoadLog,
+	onLoadTrace,
 }: {
 	tasks: TaskDefinition[];
 	taskCount: number;
 	selectedTask?: TaskDefinition;
 	taskRuns: TaskRun[];
 	selectedRun?: TaskRun;
+	traceEvents: TaskRunTraceEvent[];
 	filter: TaskFilter;
 	query: string;
 	log?: string;
@@ -62,14 +95,33 @@ export function TasksSurface({
 	onOpenSidebar(): void;
 	onClose?(): void;
 	onRun(taskId: string): Promise<unknown>;
+	onResume(runId: string): Promise<unknown>;
 	onPause(taskId: string, paused: boolean): Promise<unknown>;
 	onDelete(taskId: string): Promise<unknown>;
 	onCancel(runId: string): Promise<unknown>;
 	onLoadLog(run: TaskRun, stream: "stdout" | "stderr"): Promise<void>;
+	onLoadTrace(runId: string): Promise<void>;
 }) {
+	const activeRun = selectedRun || taskRuns[0];
+	const [clockNow, setClockNow] = useState(Date.now());
+	const [runDetailTab, setRunDetailTab] = useState<"trace" | "output">("trace");
+	useEffect(() => {
+		if (activeRun?.status !== "running") return;
+		const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
+		return () => window.clearInterval(timer);
+	}, [activeRun?.id, activeRun?.status]);
+	useEffect(() => {
+		if (!activeRun) return;
+		let cancelled = false;
+		const refresh = () => { if (!cancelled) void onLoadTrace(activeRun.id); };
+		refresh();
+		if (activeRun.status !== "running") return () => { cancelled = true; };
+		const timer = window.setInterval(refresh, 1500);
+		return () => { cancelled = true; window.clearInterval(timer); };
+	}, [activeRun?.id, activeRun?.status, onLoadTrace]);
 	return (
 		<section className="tasks-surface">
-			<header className="surface-header task-page-header" data-tauri-drag-region>
+			<header className="surface-header task-page-header">
 				{onClose ? (
 					<button
 						type="button"
@@ -134,7 +186,7 @@ export function TasksSurface({
 								<span className={`task-status ${task.status}`} />
 								<span>
 									<strong>{task.title}</strong>
-									<small>{task.nextRunAt ? formatDate(task.nextRunAt) : "已暂停"}</small>
+									<small>{task.nextRunAt ? formatDate(task.nextRunAt) : task.status === "completed" ? "已完成" : task.status === "paused" ? "已暂停" : "未安排时间"}</small>
 								</span>
 								<ChevronRight size={15} />
 							</button>
@@ -168,6 +220,13 @@ export function TasksSurface({
 										<Play size={15} />
 										立即运行
 									</button>
+					{activeRun?.status === "interrupted" && (
+						<button type="button" className="button" disabled={Boolean(busy)} onClick={() => void onResume(activeRun.id)}>
+							<RefreshCw size={15} />
+							从检查点恢复
+						</button>
+					)}
+					{activeRun?.status === "failed" && <button type="button" className="button" disabled={Boolean(busy)} onClick={() => void onRun(selectedTask.id)}><RefreshCw size={15} />重试任务</button>}
 									<button
 										type="button"
 										className="icon-button"
@@ -212,8 +271,12 @@ export function TasksSurface({
 										{selectedTask.cwd ? shortWorkspacePath(selectedTask.cwd) : "默认"}
 									</strong>
 								</div>
+				{selectedTask.goalId && <div>
+					<span>关联目标</span>
+					<strong>{selectedTask.goalTitle || selectedTask.goalId}</strong>
+				</div>}
 							</div>
-							<TaskDagFlow task={selectedTask} run={selectedRun || taskRuns[0]} />
+							<TaskDagFlow task={selectedTask} run={activeRun} />
 							<div className="task-run-grid">
 								<section className="runs-panel">
 									<div className="section-title">
@@ -244,10 +307,10 @@ export function TasksSurface({
 													<strong>{statusLabel(run.status)}</strong>
 													<small>
 														{formatDate(run.startedAt ?? run.createdAt ?? (run as any).started_at ?? (run as any).created_at)} ·{" "}
-														{run.trigger === "manual" ? "手动" : "定时"}
+														{run.trigger === "manual" ? "手动" : run.trigger === "superagent" ? "Agent" : "定时"} · 用时 {taskRunDuration(run, clockNow)}
 													</small>
 												</span>
-												<code>{run.id.slice(0, 8)}</code>
+												<code title={run.pid ? `Node daemon PID ${run.pid}` : run.id}>{run.pid ? `PID ${run.pid}` : run.id.slice(0, 8)}</code>
 											</button>
 										))}
 										{taskRuns.length === 0 && (
@@ -282,14 +345,34 @@ export function TasksSurface({
 												<span className={`run-chip ${selectedRun.status}`}>
 													{statusLabel(selectedRun.status)}
 												</span>
+												<span>用时 {taskRunDuration(selectedRun, clockNow)}</span>
+												{selectedRun.pid && <span>进程 PID {selectedRun.pid}</span>}
 												<span>退出码 {selectedRun.exitCode ?? "—"}</span>
 												<span>{formatDate(selectedRun.finishedAt)}</span>
 											</div>
-											<div className="log-tabs">
+											<div className="task-resource-summary">
+												<span>{taskRunResourceSummary(selectedRun, clockNow) ?? "该运行没有资源配额数据"}</span>
+												{selectedRun.limitReason && <strong role="status">{taskLimitReasonLabel(selectedRun.limitReason)}</strong>}
+											</div>
+										<div className="log-tabs">
+											<button className={runDetailTab === "trace" ? "selected" : ""} onClick={() => setRunDetailTab("trace")}>运行轨迹</button>
+											<button className={runDetailTab === "output" ? "selected" : ""} onClick={() => setRunDetailTab("output")}>输出</button>
+											{runDetailTab === "output" && <>
 												<button onClick={() => void onLoadLog(selectedRun, "stdout")}>stdout</button>
 												<button onClick={() => void onLoadLog(selectedRun, "stderr")}>stderr</button>
-											</div>
-											<pre>{log ?? selectedRun.result ?? selectedRun.error ?? "暂无输出。"}</pre>
+											</>}
+										</div>
+										{runDetailTab === "trace" ? (
+											<ol className="task-run-trace">
+												{traceEvents.filter((event) => event.runId === selectedRun.id).map((event) => (
+													<li key={event.id}>
+														<time>{new Date(event.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time>
+														<span>{event.summary}</span>
+													</li>
+												))}
+												{traceEvents.every((event) => event.runId !== selectedRun.id) && <li className="empty">暂无运行事件。</li>}
+											</ol>
+										) : <pre>{log ?? selectedRun.result ?? selectedRun.error ?? "暂无输出。"}</pre>}
 										</>
 									) : (
 										<div className="panel-empty">

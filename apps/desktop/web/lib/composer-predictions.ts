@@ -30,7 +30,7 @@ export function predictionMessages(messages: ConversationMessage[]): PredictionM
 
 export async function requestPrediction(request: PredictionRequest): Promise<string | null> {
 	if (typeof window === "undefined") return null;
-	const bridge = (window as unknown as { openpi?: { invoke(channel: string, args: unknown): Promise<unknown> } }).openpi;
+	const bridge = (window as unknown as { aether?: { invoke(channel: string, args: unknown): Promise<unknown> } }).aether;
 	if (!bridge) return null;
 	// No automatic retries: this optional request must not multiply model usage.
 	const result = await bridge.invoke("predict_next_message", request) as { prediction?: unknown };

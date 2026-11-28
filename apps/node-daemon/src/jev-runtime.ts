@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { dataDir } from "./paths.js";
 import { processJevOutput } from "./jev-ops.js";
+import { resolveDreamPolicy } from "./jev-dreamer.js";
 
 const auditPath = join(dataDir, "jev_audit.jsonl");
 const telemetryPath = join(dataDir, "jev_telemetry.json");
@@ -97,12 +98,16 @@ function noteFailure(sessionId: string, command: string, output: string, failed:
 	return undefined;
 }
 
-export async function wrapJevTools<T extends { name: string; execute: (...args: any[]) => Promise<any> }>(tools: T[], sessionId: string, onEvent?: (event: Record<string, unknown>) => void): Promise<T[]> {
+export async function wrapJevTools<T extends { name: string; execute: (...args: any[]) => Promise<any> }>(
+	tools: T[],
+	sessionId: string,
+	onEvent?: (event: Record<string, unknown>) => void,
+	promptContext?: string,
+): Promise<T[]> {
 	let threshold = 3;
 	try {
-		const state = JSON.parse(await readFile(join(dataDir, "jev_dream_state.json"), "utf8")) as Record<string, unknown>;
-		const beta = Number(state.optimalBeta ?? state.optimal_beta ?? 0.5);
-		threshold = beta <= 0.3 ? 2 : beta >= 0.7 ? 4 : 3;
+		const policy = await resolveDreamPolicy(promptContext);
+		threshold = policy.loopBreakerThreshold;
 	} catch { /* use balanced default */ }
 	if (loopHistories.size > 200) loopHistories.delete(loopHistories.keys().next().value as string);
 	return tools.map((tool) => {

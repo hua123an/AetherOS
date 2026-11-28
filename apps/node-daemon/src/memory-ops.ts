@@ -1,5 +1,7 @@
 import { rankMemoryCandidates, type MemoryCandidate } from "./memory-ranking.js";
 import { recordMemoryRevision, canReadMemory, setMemoryAccess, listMemoryRevisions, normalizeMemoryAttribution, type MemoryAttribution } from "./memory-governance.js";
+import { queryMemoryGraph, textSimilarity, touchRecalledMemories } from "./mem-engine.js";
+import { indexMemoryVector } from "./semantic-memory.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
@@ -104,15 +106,72 @@ function contextTerms(query: string): string[] {
 	return [...new Set(terms)].slice(0, 40);
 }
 
+/** Strip internal desktop/runtime XML tags and persona filler before persisting memory digests. */
+export function cleanMemoryDigestText(raw: string): string {
+	return raw
+		.replace(/<ambient_desktop_context>[\s\S]*?<\/ambient_desktop_context>/gi, " ")
+		.replace(/<ambient_desktop_context\b[\s\S]*$/gi, " ")
+		.replace(/<aether-vision-context[\s\S]*?<\/aether-vision-context>/gi, " ")
+		.replace(/<aether-attachments>[\s\S]*?<\/aether-attachments>/gi, " ")
+		.replace(/<aether-session-refs>[\s\S]*?<\/aether-session-refs>/gi, " ")
+		.replace(/<aether_runtime_context>[\s\S]*?<\/aether_runtime_context>/gi, " ")
+		.replace(/<aether-session-ref[\s\S]*?<\/aether-session-ref>/gi, " ")
+		.replace(/```[\s\S]*?```/g, " ")
+		.replace(/^\s*(?:Darling[，,\s—-]+|明白[，,\s]*Darling[，,\s—-]+|收到[，,\s]*Darling[，,\s—-]+|好哒[，,\s]*|哼哼[，,\s]*|遵命[，,\s]*)/i, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function extractCleanDigestDecisions(answer: string, maxLines = 3): string[] {
+	const cleanedBody = answer
+		.replace(/<ambient_desktop_context>[\s\S]*?<\/ambient_desktop_context>/gi, "\n")
+		.replace(/<ambient_desktop_context\b[\s\S]*$/gi, "\n")
+		.replace(/<aether-vision-context[\s\S]*?<\/aether-vision-context>/gi, "\n")
+		.replace(/<aether-attachments>[\s\S]*?<\/aether-attachments>/gi, "\n")
+		.replace(/<aether-session-refs>[\s\S]*?<\/aether-session-refs>/gi, "\n")
+		.replace(/```[\s\S]*?```/g, "\n")
+		.replace(/\r/g, "");
+	const lines = cleanedBody
+		.split(/\n+/)
+		.map((line) => cleanMemoryDigestText(line))
+		.filter((line) => {
+			if (!line || line.length < 8) return false;
+			if (line.startsWith("#") || line.startsWith("---") || /^\|[\s:|-]+\|$/.test(line)) return false;
+			if (/^\|.*\|$/.test(line) && line.split("|").length >= 4) return false;
+			if (/^(?:哼哼|收到啦|好哒|遵命|看到啦|太好了|没问题)/.test(line)) return false;
+			return true;
+		})
+		.map((line) => [...line].slice(0, 180).join(""));
+	return [...new Set(lines)].slice(0, maxLines);
+}
+
 /** Retrieve bounded references from the independent memory domain for one agent turn. */
-export function selectContextMemories(cwd: string, query: string, limit = 8, agentId?: string): ContextMemoryRecord[] {
+export function selectContextMemories(
+	cwd: string,
+	query: string,
+	limit = 8,
+	agentId?: string,
+	options: { crossWorkspace?: boolean } = {},
+): ContextMemoryRecord[] {
 	const terms = contextTerms(query);
 	if (!terms.length || !existsSync(databasePath)) return [];
+	const crossWorkspace = options.crossWorkspace === true;
 	const db = openDatabase(true);
 	try {
-		const entries = db.prepare(`SELECT id, scope, entry_type AS type, key, value, body, updated_at AS updatedAt
-			FROM memory_entries WHERE (cwd = ? AND scope = 'project') OR scope = 'global'`)
-			.all(cwd) as Array<{ id: string; scope: string; type: string; key: string; value: string; body: string | null; updatedAt: string }>;
+		const entries = (crossWorkspace
+			? db.prepare(`SELECT id, cwd AS entryCwd, scope, entry_type AS type, key, value, body, updated_at AS updatedAt
+				FROM memory_entries`).all()
+			: db.prepare(`SELECT id, cwd AS entryCwd, scope, entry_type AS type, key, value, body, updated_at AS updatedAt
+				FROM memory_entries WHERE (cwd = ? AND scope = 'project') OR scope = 'global'`).all(cwd)) as Array<{
+					id: string;
+					entryCwd: string;
+					scope: string;
+					type: string;
+					key: string;
+					value: string;
+					body: string | null;
+					updatedAt: string;
+				}>;
 		const personal = db.prepare(`SELECT id, category, content, confidence, importance, tags, updated_at AS updatedAt
 			FROM personal_memories WHERE expires_at IS NULL OR expires_at > ?`)
 			.all(new Date().toISOString()) as Array<{ id: string; category: string; content: string; confidence: number; importance: number; tags: string; updatedAt: string }>;
@@ -122,11 +181,24 @@ export function selectContextMemories(cwd: string, query: string, limit = 8, age
 			const fullContent = `${entry.key}\n${entry.value}${entry.body ? `\n${entry.body}` : ""}`;
 			const content = fullContent.slice(0, 12_000);
 			const haystack = `${entry.type}\n${fullContent}`.toLocaleLowerCase();
+			const sameWs = entry.entryCwd === cwd || entry.scope === "global";
+			const wsTag = !sameWs && entry.entryCwd ? ` [${entry.entryCwd.replace(/\\/g, "/").split("/").filter(Boolean).at(-1) ?? ""}]` : "";
 
-			ranked.push({ text: haystack, identity: `${entry.scope}\n${fullContent}`, updatedAt: entry.updatedAt, prior: entry.scope === "project" ? 2 : 0, record: {
-				id: entry.id, source: "project_memory", scope: entry.scope, label: `${entry.type}: ${entry.key}`, content,
-				version: createHash("sha256").update(fullContent).digest("hex"), totalChars: fullContent.length,
-			} });
+			ranked.push({
+				text: haystack,
+				identity: `${entry.scope}\n${fullContent}`,
+				updatedAt: entry.updatedAt,
+				prior: sameWs ? (entry.scope === "project" ? 2 : 0.8) : 0,
+				record: {
+					id: entry.id,
+					source: "project_memory",
+					scope: entry.scope,
+					label: `${entry.type}: ${entry.key}${wsTag}`,
+					content,
+					version: createHash("sha256").update(fullContent).digest("hex"),
+					totalChars: fullContent.length,
+				},
+			});
 		}
 		for (const memory of personal) {
 			if (!canReadMemory(db, memory.id, agentId)) continue;
@@ -141,24 +213,70 @@ export function selectContextMemories(cwd: string, query: string, limit = 8, age
 				confidence: Number(memory.confidence), importance: Number(memory.importance),
 			} });
 		}
-		return rankMemoryCandidates(ranked, terms, Number.isFinite(limit) ? Math.max(1, Math.min(20, Math.trunc(limit))) : 8);
+		const boundedLimit = Number.isFinite(limit) ? Math.max(1, Math.min(20, Math.trunc(limit))) : 8;
+		const selected = rankMemoryCandidates(ranked, terms, boundedLimit);
+		const selectedIds = new Set(selected.map((item) => item.id));
+
+		// 1-hop Entity-Relation Graph expansion: recall graph-linked memories even without exact keyword overlap
+		if (selected.length < boundedLimit) {
+			const graph = queryMemoryGraph(query, 6, agentId);
+			if (graph.linkedMemoryIds.length > 0) {
+				const personalById = new Map(personal.map((item) => [item.id, item]));
+				for (const memId of graph.linkedMemoryIds) {
+					if (selected.length >= boundedLimit) break;
+					if (selectedIds.has(memId)) continue;
+					const memory = personalById.get(memId);
+					if (!memory || !canReadMemory(db, memory.id, agentId)) continue;
+					const fullContent = String(memory.content ?? "");
+					selected.push({
+						id: memory.id,
+						source: "personal_memory",
+						scope: "user",
+						label: `${memory.category} (graph)`,
+						content: fullContent.slice(0, 12_000),
+						version: createHash("sha256").update(fullContent).digest("hex"),
+						totalChars: fullContent.length,
+						confidence: Number(memory.confidence),
+						importance: Number(memory.importance),
+					});
+					selectedIds.add(memId);
+				}
+			}
+		}
+
+		const recalledPersonalIds = selected.filter((item) => item.source === "personal_memory").map((item) => item.id);
+		if (recalledPersonalIds.length > 0) touchRecalledMemories(recalledPersonalIds);
+		return selected;
 	} finally { db.close(); }
 }
 
 /** Read one bounded page from a memory reference selected for this prompt. */
-export function recallContextMemory(cwd: string, query: string, referenceId: string, offset = 0, pageSize = 4_000, expectedVersion?: string, agentId?: string, knownReference?: ContextMemoryRecord): ContextMemoryPage | undefined {
+export function recallContextMemory(
+	cwd: string,
+	query: string,
+	referenceId: string,
+	offset = 0,
+	pageSize = 4_000,
+	expectedVersion?: string,
+	agentId?: string,
+	knownReference?: ContextMemoryRecord,
+	options: { crossWorkspace?: boolean } = {},
+): ContextMemoryPage | undefined {
 	if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(pageSize) || pageSize < 1) throw new Error("Invalid memory page bounds");
 	if (expectedVersion !== undefined && !/^[a-f0-9]{64}$/.test(expectedVersion)) throw new Error("Invalid memory reference version");
 	const workspace = resolve(cwd);
-	const selected = selectContextMemories(workspace, query, 8, agentId).find((item) => item.id === referenceId) ?? knownReference;
+	const allowCrossWorkspace = options.crossWorkspace === true || Boolean(knownReference);
+	const selected = selectContextMemories(workspace, query, 8, agentId, { crossWorkspace: options.crossWorkspace === true }).find((item) => item.id === referenceId) ?? knownReference;
 	if (!selected || !existsSync(databasePath)) return undefined;
 	const db = openDatabase(true);
 	try {
 		if (!canReadMemory(db,referenceId,agentId)) return undefined;
 		let content: string | undefined;
 		if (selected.source === "project_memory") {
-			const row = db.prepare(`SELECT scope, entry_type AS type, key, value, body FROM memory_entries
-				WHERE id=? AND ((cwd=? AND scope='project') OR scope='global')`).get(referenceId, workspace) as
+			const row = (allowCrossWorkspace
+				? db.prepare(`SELECT scope, entry_type AS type, key, value, body FROM memory_entries WHERE id=?`).get(referenceId)
+				: db.prepare(`SELECT scope, entry_type AS type, key, value, body FROM memory_entries
+					WHERE id=? AND ((cwd=? AND scope='project') OR scope='global')`).get(referenceId, workspace)) as
 				{ scope: string; type: string; key: string; value: string; body: string | null } | undefined;
 			if (row) content = `${row.key}\n${row.value}${row.body ? `\n${row.body}` : ""}`;
 		} else {
@@ -218,18 +336,42 @@ export async function getMemoryHub(cwd: string): Promise<Record<string, unknown>
 		const stem = entry.name.slice(0, -3);
 		rolloutSummaries.push({ slug: stem, fileName: entry.name, date: new Date().toISOString().slice(0, 10), content: await readText(join(projectMemoryDir, entry.name)) });
 	}
-	const skills: Array<{ name: string; content: string }> = [];
+	const skills: Array<{
+		name: string;
+		content: string;
+		description?: string;
+		origin: "curated" | "synthesized" | "custom";
+		synthesized: boolean;
+	}> = [];
 	const seenSkills = new Set<string>();
-	for (const skillsDir of [join(agent, "skills"), join(memories, "skills")]) {
+	for (const [originBase, skillsDir] of [
+		["curated", join(agent, "skills")],
+		["memories", join(memories, "skills")],
+	] as const) {
 		for (const entry of await readdir(skillsDir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
 			if (error.code === "ENOENT") return [];
 			throw error;
 		})) {
-			if (!entry.isDirectory() || seenSkills.has(entry.name)) continue;
+			if (!entry.isDirectory() || entry.name.startsWith(".") || seenSkills.has(entry.name)) continue;
 			const content = await readText(join(skillsDir, entry.name, "SKILL.md"));
-			if (content) { seenSkills.add(entry.name); skills.push({ name: entry.name, content }); }
+			if (!content) continue;
+			seenSkills.add(entry.name);
+			const isSynthesized = originBase === "memories" && /^synthesized:\s*true\b/m.test(content);
+			const descMatch = /^description:\s*["']?(.+?)["']?\s*$/m.exec(content);
+			skills.push({
+				name: entry.name,
+				content,
+				...(descMatch?.[1] ? { description: descMatch[1].trim() } : {}),
+				origin: originBase === "curated" ? "curated" : isSynthesized ? "synthesized" : "custom",
+				synthesized: isSynthesized,
+			});
 		}
 	}
+	// Show high-signal synthesized/custom skills first, then curated skills alphabetically
+	skills.sort((a, b) => {
+		const rank = (o: string) => (o === "synthesized" ? 0 : o === "custom" ? 1 : 2);
+		return rank(a.origin) - rank(b.origin) || a.name.localeCompare(b.name);
+	});
 	const db = openDatabase(true);
 	let memoryEntries = 0;
 	try { memoryEntries = Number((db.prepare("SELECT COUNT(*) AS count FROM memory_entries").get() as { count: number }).count); }
@@ -309,17 +451,15 @@ export async function recordConversationMemory(input: {
 }): Promise<boolean> {
 	assertNodeWritesEnabled();
 	const { sessionId, cwd } = input;
-	const prompt = input.userPrompt.replace(/\s+/g, " ").trim();
+	const prompt = cleanMemoryDigestText(input.userPrompt);
 	const answer = input.assistantAnswer.replace(/\r/g, "").trim();
 	if (!/^[A-Za-z0-9._-]{1,128}$/.test(sessionId) || !cwd.trim() || prompt.length < 12 || !answer) return false;
 	if (/^(hi|hello|hey|你好|您好|早上好|晚上好|谢谢|感谢|ok|okay|收到|好的)[!！。,.，\s]*$/i.test(prompt)) return false;
 	// Never copy obvious credentials into long-term memory.
 	const secretPattern = /(?:sk-[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{16,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:password|passwd|api[_ -]?key)\s*[:=]\s*\S{8,})/i;
 	if (secretPattern.test(prompt) || secretPattern.test(answer)) return false;
-	const focus = [...prompt].slice(0, 220).join("");
-	const usefulLines = answer.split(/\n+/).map((line) => line.trim())
-		.filter((line) => line && !line.startsWith("#") && !line.startsWith("---") && !/^(哼哼|收到啦|好哒|遵命|看到啦)/.test(line))
-		.slice(0, 4).map((line) => [...line].slice(0, 240).join(""));
+	const focus = [...prompt].slice(0, 180).join("");
+	const usefulLines = extractCleanDigestDecisions(answer, 3);
 	const decision = usefulLines.join("\n") || "执行完成并闭环";
 	const date = new Intl.DateTimeFormat("en-CA").format(new Date());
 	const cwdHash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
@@ -329,9 +469,13 @@ export async function recordConversationMemory(input: {
 		if (error.code === "ENOENT") return "";
 		throw error;
 	});
-	const previousFocus = section(previous, "Focus").split(/\r?\n/).map((line) => line.trim()).find((line) => line.startsWith("- "))?.slice(2);
-	const oldDecisions = section(previous, "Decisions & Key Actions").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-	const decisions = [...new Set([...oldDecisions, ...usefulLines])].slice(-12);
+	const rawPreviousFocus = section(previous, "Focus").split(/\r?\n/).map((line) => line.trim()).find((line) => line.startsWith("- "))?.slice(2);
+	const previousFocus = rawPreviousFocus ? cleanMemoryDigestText(rawPreviousFocus) : undefined;
+	const oldDecisions = section(previous, "Decisions & Key Actions")
+		.split(/\r?\n/)
+		.map((line) => cleanMemoryDigestText(line))
+		.filter((line) => line.length >= 8);
+	const decisions = [...new Set([...oldDecisions, ...usefulLines])].slice(-8);
 	const markdown = [
 		`# session / ${sessionId}`, "", "## Continuity digest (auto)", "",
 		"### Focus", `- ${previousFocus || focus}`, "", "### Decisions & Key Actions",
@@ -465,12 +609,15 @@ export function readMemoryHandbook(): string {
 }
 
 /** Build the memory index from persisted rollout summaries and mirror the handbook files. */
-export async function triggerMemoryConsolidation(reconcileExisting = true): Promise<{ ok: true; consolidated: true; summaries: number }> {
+export async function triggerMemoryConsolidation(
+	reconcileExisting = true,
+	options: { synthesizeSkills?: boolean } = {},
+): Promise<{ ok: true; consolidated: true; summaries: number; skillsSynthesized?: number; skillsPruned?: number }> {
 	assertNodeWritesEnabled();
 	if (reconcileExisting) await reconcileRolloutSummaries();
 	const memories = join(dataDir, "memories");
 	const rollouts = join(memories, "rollout_summaries");
-	const summaries: Array<{ date: string; focus: string; decisions: string[] }> = [];
+	const summaries: Array<{ name: string; date: string; focus: string; decisions: string[]; raw: string }> = [];
 	const names = await readdir(rollouts).catch((error: NodeJS.ErrnoException) => {
 		if (error.code === "ENOENT") return [];
 		throw error;
@@ -479,23 +626,26 @@ export async function triggerMemoryConsolidation(reconcileExisting = true): Prom
 		const path = join(rollouts, name);
 		const content = await readFile(path, "utf8").catch(() => "");
 		const focus = section(content, "Focus").split(/\r?\n/).find((line) => /^-\s+/.test(line.trim()));
-		const focusText = focus?.trim().replace(/^-\s+/, "");
-		if (!focusText) continue;
-		const decisions = section(content, "Decisions & Key Actions").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 8);
-		summaries.push({ date: name.slice(0, 10), focus: focusText, decisions });
-		await synthesizeSummarySkill(name, content, focusText, decisions.join("\n"));
-		if (summaries.length >= 15) break;
+		const rawFocusText = focus?.trim().replace(/^-\s+/, "") ?? "";
+		const focusText = [...cleanMemoryDigestText(rawFocusText)].slice(0, 140).join("");
+		if (!focusText || focusText.length < 4) continue;
+		// Deduplicate near-identical session focus entries so MEMORY.md stays crisp & high-signal
+		if (summaries.some((existing) => textSimilarity(existing.focus, focusText) >= 0.72)) continue;
+		const decisions = extractCleanDigestDecisions(section(content, "Decisions & Key Actions"), 3);
+		summaries.push({ name, date: name.slice(0, 10), focus: focusText, decisions, raw: content });
+		if (summaries.length >= 25) break;
 	}
+	const handbookSummaries = summaries.slice(0, 12);
 	const handbook = [
 		"# AetherOS 长期记忆手册",
 		"",
 		"## 最近会话沉淀",
-		...(summaries.length ? summaries.map((item) => `- [${item.date}] ${item.focus}`) : ["- 暂无可合并的会话摘要。"]),
+		...(handbookSummaries.length ? handbookSummaries.map((item) => `- [${item.date}] ${item.focus}`) : ["- 暂无可合并的会话摘要。"]),
 		"",
-		...summaries.flatMap((item) => item.decisions.length ? [`### ${item.date} 决策`, ...item.decisions] : []),
+		...handbookSummaries.slice(0, 8).flatMap((item) => item.decisions.length ? [`### ${item.date} · ${item.focus.slice(0, 36)}`, ...item.decisions.map((d) => `- ${d}`)] : []),
 		"",
 	].join("\n");
-	const summaryIndex = ["# AetherOS 记忆索引", "", `最近沉淀：${summaries.length} 条`, "", ...summaries.map((item) => `- [${item.date}] ${item.focus}`), ""].join("\n");
+	const summaryIndex = ["# AetherOS 记忆索引", "", `最近沉淀：${handbookSummaries.length} 条`, "", ...handbookSummaries.map((item) => `- [${item.date}] ${item.focus}`), ""].join("\n");
 	await writeAtomic(join(memories, "MEMORY.md"), handbook);
 	await writeAtomic(join(memories, "memory_summary.md"), summaryIndex);
 	await writeAtomic(join(dataDir, "agent", "MEMORY.md"), summaryIndex);
@@ -506,32 +656,209 @@ export async function triggerMemoryConsolidation(reconcileExisting = true): Prom
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
 			.run("memory_handbook", handbook, new Date().toISOString());
 	} finally { db.close(); }
-	return { ok: true, consolidated: true, summaries: summaries.length };
+
+	// Only synthesize skills on explicit consolidation — NEVER auto-dump every single chat turn into SKILL.md!
+	let skillsSynthesized = 0;
+	let skillsPruned = 0;
+	if (options.synthesizeSkills) {
+		const pruned = await pruneLowQualitySynthesizedSkills();
+		skillsPruned = pruned.removed;
+		// Require recurrence (>= 2 related sessions) AND strict executable SOP quality before creating a skill
+		for (let i = 0; i < summaries.length; i += 1) {
+			const item = summaries[i]!;
+			const recurringPeers = summaries.filter(
+				(peer, j) => j !== i && textSimilarity(item.focus, peer.focus) >= 0.42,
+			);
+			if (recurringPeers.length === 0) continue;
+			const combinedDecisions = [...new Set([...item.decisions, ...recurringPeers.flatMap((p) => p.decisions)])].slice(0, 8);
+			const created = await synthesizeSummarySkill(item.name, item.raw, item.focus, combinedDecisions.join("\n"));
+			if (created) skillsSynthesized += 1;
+		}
+	}
+
+	return {
+		ok: true,
+		consolidated: true,
+		summaries: handbookSummaries.length,
+		...(options.synthesizeSkills ? { skillsSynthesized, skillsPruned } : {}),
+	};
 }
 
-async function synthesizeSummarySkill(summaryName: string, summary: string, focus: string, decisions: string): Promise<void> {
-	if (!decisions.trim() || /(?:sk-[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{16,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)/i.test(summary)) return;
-	const substantial = /\b(bash|npm|node|fix|build|compile|refactor)\b|配置|排查|编译|重构|解决/i.test(decisions) || decisions.split(/\r?\n/).length >= 2;
-	if (!substantial) return;
+const MAX_SYNTHESIZED_SKILLS = 18;
+const JUNK_SLUG_RE = /^(?:\d+(?:-|$)|[a-z]{1,4}$|agent(?:agent|skill|turn)?$|ai$|ls-la|(?:ok|okay|好的|好哒|请|帮我|你来|你看|现在|顺便|对了)-)/i;
+const MODEL_PREFIX_SLUG_RE = /^\d+-(?:gemini|gateway|qwen|claude|gpt|deepseek)-/i;
+const NON_PROCEDURAL_TITLE_RE = /(?:梳理|架构定位|方案对比|代码结构|深度剖析|核心工程开发与调试推进|是什么|怎么回事|了解一下|介绍一下|聊聊|帮我看看)/i;
+const ACTIONABLE_INTENT_RE = /(?:排查|修复|排错|解决|部署|打包|签名|迁移|编译|构建|配置|自愈|恢复|fix|debug|deploy|build|compile|migrate|sign|troubleshoot|workflow|playbook|sop)/i;
+const CONCRETE_TECH_SIGNAL_RE = /(?:`[^`]{3,}`|\b(?:yarn|npm|pnpm|git|curl|lsof|brew|docker|pytest|cargo|swiftc|xcodebuild|osascript|codesign|ditto|sqlite3|launchctl|adb|ssh|rsync|chmod|pkill)\b|\.[a-z]{1,4}\b|Error\s*#?\d+|TS\d{4}|EADDRINUSE|ENOENT|ECONNREFUSED|HTTP\s*[45]\d\d|--[a-z][\w-]+)/i;
+const BOILERPLATE_LINE_RE = /^(?:避免盲目全量覆盖|严格检查前置依赖|必须通过原生测试|保证进程稳定存活|按摘要中记录的验证步骤确认结果|执行完成并闭环|适用场景|核心特征|针对该类技术栈)/;
+
+export function evaluateSynthesizedSkillQuality(input: {
+	slug: string;
+	title: string;
+	body: string;
+}): { ok: boolean; score: number; reason?: string } {
+	const slug = input.slug.trim();
+	const title = input.title.trim();
+	if (slug.length < 5 || slug.length > 68) return { ok: false, score: 0, reason: "slug_length" };
+	if (JUNK_SLUG_RE.test(slug) || MODEL_PREFIX_SLUG_RE.test(slug)) return { ok: false, score: 0, reason: "junk_slug" };
+	if (NON_PROCEDURAL_TITLE_RE.test(title) && !ACTIONABLE_INTENT_RE.test(title)) {
+		return { ok: false, score: 0, reason: "non_procedural_title" };
+	}
+
+	// Strip YAML frontmatter and headings, keep only real content lines
+	const withoutFrontmatter = input.body.trim().startsWith("---")
+		? input.body.trim().split("---").slice(2).join("---")
+		: input.body;
+
+	const substantiveLines = withoutFrontmatter
+		.split(/\r?\n/)
+		.map((line) => line.replace(/^[-*\d.)\s]+/, "").trim())
+		.filter((line) => {
+			if (line.length < 16) return false;
+			if (line.startsWith("#")) return false;
+			if (BOILERPLATE_LINE_RE.test(line)) return false;
+			if (/^\*\*适用场景\*\*|^\*\*核心特征\*\*/.test(line)) return false;
+			return true;
+		});
+
+	if (substantiveLines.length < 3) {
+		return { ok: false, score: substantiveLines.length, reason: "insufficient_substantive_steps" };
+	}
+
+	const joined = substantiveLines.join("\n");
+	const hasIntent = ACTIONABLE_INTENT_RE.test(`${title}\n${joined}`);
+	const hasConcreteSignal = CONCRETE_TECH_SIGNAL_RE.test(joined);
+	if (!hasIntent || !hasConcreteSignal) {
+		return { ok: false, score: 1, reason: !hasIntent ? "missing_reusable_intent" : "missing_concrete_commands_or_artifacts" };
+	}
+
+	const score = substantiveLines.length * 2 + (joined.match(new RegExp(CONCRETE_TECH_SIGNAL_RE.source, "gi"))?.length ?? 0);
+	return { ok: true, score };
+}
+
+/** Safely prune low-quality/duplicate/boilerplate `synthesized: true` skills in `~/.aether/memories/skills/` without ever touching curated skills. */
+export async function pruneLowQualitySynthesizedSkills(): Promise<{
+	ok: true;
+	removed: number;
+	kept: number;
+	removedNames: string[];
+}> {
+	assertNodeWritesEnabled();
+	const skillsRoot = join(dataDir, "memories", "skills");
+	const entries = await readdir(skillsRoot, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return [];
+		throw error;
+	});
+
+	const candidates: Array<{
+		name: string;
+		dirPath: string;
+		content: string;
+		score: number;
+		createdAt: string;
+	}> = [];
+	const removedNames: string[] = [];
+
+	for (const entry of entries) {
+		if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+		const dirPath = join(skillsRoot, entry.name);
+		const skillPath = join(dirPath, "SKILL.md");
+		const content = await readFile(skillPath, "utf8").catch(() => "");
+		if (!content) continue;
+		// CRITICAL: NEVER touch hand-crafted / non-synthesized skills!
+		if (!/^synthesized:\s*true\b/m.test(content)) continue;
+
+		const headingMatch = /^#\s+(.+?)(?:\s*[-—].*)?$/m.exec(content);
+		const title = (headingMatch?.[1] ?? entry.name).trim();
+		const createdMatch = /^created_at:\s*(\S+)/m.exec(content);
+		const createdAt = createdMatch?.[1] ?? "1970-01-01";
+		const verdict = evaluateSynthesizedSkillQuality({ slug: entry.name, title, body: content });
+
+		if (!verdict.ok) {
+			await rm(dirPath, { recursive: true, force: true }).catch(() => undefined);
+			removedNames.push(entry.name);
+		} else {
+			candidates.push({ name: entry.name, dirPath, content, score: verdict.score, createdAt });
+		}
+	}
+
+	// Deduplicate remaining synthesized skills and enforce MAX_SYNTHESIZED_SKILLS cap
+	candidates.sort((a, b) => b.score - a.score || b.createdAt.localeCompare(a.createdAt));
+	const kept: typeof candidates = [];
+	for (const cand of candidates) {
+		const isDup = kept.some((existing) => textSimilarity(existing.name, cand.name) >= 0.55 || textSimilarity(existing.content, cand.content) >= 0.65);
+		if (isDup || kept.length >= MAX_SYNTHESIZED_SKILLS) {
+			await rm(cand.dirPath, { recursive: true, force: true }).catch(() => undefined);
+			removedNames.push(cand.name);
+		} else {
+			kept.push(cand);
+		}
+	}
+
+	if (removedNames.length > 0) {
+		await rm(join(skillsRoot, ".state"), { recursive: true, force: true }).catch(() => undefined);
+	}
+
+	return {
+		ok: true,
+		removed: removedNames.length,
+		kept: kept.length,
+		removedNames,
+	};
+}
+
+/** Delete a single skill directory from `~/.aether/memories/skills/` (never deletes bundled/curated `agent/skills`). */
+export async function deleteMemorySkill(name: string): Promise<{ ok: true; deleted: boolean }> {
+	assertNodeWritesEnabled();
+	const trimmed = name.trim();
+	if (!trimmed || trimmed.startsWith(".") || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
+		throw new Error("Invalid skill name");
+	}
+	const targetDir = join(dataDir, "memories", "skills", trimmed);
+	if (!existsSync(targetDir)) return { ok: true, deleted: false };
+	await rm(targetDir, { recursive: true, force: true });
+	return { ok: true, deleted: true };
+}
+
+async function synthesizeSummarySkill(summaryName: string, summary: string, focus: string, decisions: string): Promise<boolean> {
+	if (!decisions.trim() || /(?:sk-[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{16,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)/i.test(summary)) return false;
 	const title = focus.replace(/^[【#\s]+|[】#\s]+$/g, "").trim();
-	const slug = title.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 80);
-	if (!slug) return;
-	const skillPath = join(dataDir, "memories", "skills", slug, "SKILL.md");
+	const slug = title.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+	if (!slug) return false;
+	const quality = evaluateSynthesizedSkillQuality({ slug, title, body: decisions });
+	if (!quality.ok) return false;
+
+	const skillsRoot = join(dataDir, "memories", "skills");
+	const skillPath = join(skillsRoot, slug, "SKILL.md");
 	const curatedPath = join(dataDir, "agent", "skills", slug, "SKILL.md");
-	if (existsSync(curatedPath)) return;
+	if (existsSync(curatedPath)) return false;
+
+	// Cap synthesized skills count unless updating an existing one
+	if (!existsSync(skillPath)) {
+		const existingDirs = await readdir(skillsRoot, { withFileTypes: true }).catch(() => []);
+		let synthCount = 0;
+		for (const d of existingDirs) {
+			if (!d.isDirectory() || d.name.startsWith(".")) continue;
+			const content = await readFile(join(skillsRoot, d.name, "SKILL.md"), "utf8").catch(() => "");
+			if (/^synthesized:\s*true\b/m.test(content)) synthCount += 1;
+		}
+		if (synthCount >= MAX_SYNTHESIZED_SKILLS) return false;
+	}
+
 	const fingerprint = createHash("sha256").update(summary).digest("hex");
-	const stateDir = join(dataDir, "memories", "skills", ".state");
+	const stateDir = join(skillsRoot, ".state");
 	const marker = join(stateDir, `${createHash("sha256").update(summaryName).digest("hex")}.hash`);
-	if (await readFile(marker, "utf8").catch(() => "") === fingerprint) return;
+	if (await readFile(marker, "utf8").catch(() => "") === fingerprint) return false;
 	const previous = await readFile(skillPath, "utf8").catch((error: NodeJS.ErrnoException) => {
 		if (error.code === "ENOENT") return "";
 		throw error;
 	});
-	if (previous && !previous.includes("synthesized: true")) return;
-	const description = `针对「${title}」场景的标准排错与自动化解决规约`;
-	const skill = `---\nname: ${slug}\ndescription: "${description.replace(/"/g, "\\\"")}"\nsynthesized: true\ncreated_at: ${new Date().toISOString().slice(0, 10)}\n---\n\n# ${title} — 标准排障操作规约\n\n## 触发场景\n${title}\n\n## 已验证的处理步骤\n${decisions}\n\n## 验收\n按摘要中记录的验证步骤确认结果；涉及破坏性操作时先取得用户确认。\n`;
+	if (previous && !previous.includes("synthesized: true")) return false;
+	const description = `针对「${title}」重复排障经验提炼的标准可执行规约`;
+	const skill = `---\nname: ${slug}\ndescription: "${description.replace(/"/g, "\\\"")}"\nsynthesized: true\ncreated_at: ${new Date().toISOString().slice(0, 10)}\n---\n\n# ${title} — 标准排障操作规约\n\n## 触发场景\n${title}\n\n## 已验证的处理步骤\n${decisions}\n\n## 验收\n按上述命令与验证步骤确认结果；涉及破坏性操作前先取得用户确认。\n`;
 	await writeAtomic(skillPath, skill);
 	await writeAtomic(marker, fingerprint);
+	return true;
 }
 
 /**
@@ -582,6 +909,11 @@ export function writeMemoryEntry(input: {
 		db.exec("COMMIT");
 		const entries = db.prepare(`SELECT id, cwd, scope, entry_type AS type, key, value, body, created_at AS createdAt, updated_at AS updatedAt
 			FROM memory_entries WHERE cwd = ? AND scope = ? ORDER BY updated_at DESC`).all(cwd, scope) as MemoryEntry[];
+		const saved = entries.find((e) => e.type === type && e.key === key);
+		if (saved) {
+			const fullContent = `${saved.key}\n${saved.value}${saved.body ? `\n${saved.body}` : ""}`;
+			void indexMemoryVector(saved.id, fullContent, { allowDownload: false }).catch(() => false);
+		}
 		return { ok: true, entries };
 	} finally { db.close(); }
 }
@@ -606,12 +938,60 @@ export function deleteMemoryEntry(input: {
 			}
 			const result = db.prepare("DELETE FROM memory_entries WHERE cwd = ? AND scope = ? AND entry_type = ? AND key = ?")
 				.run(input.cwd, scope, input.type, input.key);
+			if (existing) {
+				db.prepare("DELETE FROM memory_vectors WHERE memory_id = ?").run(existing.id);
+				try {
+					const nowIso = new Date().toISOString();
+					db.prepare("UPDATE memory_edges SET valid_to = ?, updated_at = ? WHERE memory_id = ? AND valid_to IS NULL").run(nowIso, nowIso, existing.id);
+				} catch { /* graph table may not exist in minimal DBs */ }
+			}
 			const entries = db.prepare(`SELECT id, cwd, scope, entry_type AS type, key, value, body, created_at AS createdAt, updated_at AS updatedAt
 				FROM memory_entries WHERE cwd = ? AND scope = ? ORDER BY updated_at DESC`).all(input.cwd, scope) as MemoryEntry[];
 			db.exec("COMMIT");
 			return { ok: true, deleted: Number(result.changes) > 0, entries };
 		} catch (error) { db.exec("ROLLBACK"); throw error; }
 	} finally { db.close(); }
+}
+
+/** Bound ~/.aether/memories/rollout_summaries/ sprawl by keeping the newest `maxKeep` files plus recent ones. */
+export async function pruneStaleRolloutSummaries(
+	targetDir = join(dataDir, "memories", "rollout_summaries"),
+	options: { maxKeep?: number; minAgeDays?: number } = {},
+): Promise<{ removed: number; kept: number }> {
+	assertNodeWritesEnabled();
+	const maxKeep = Math.max(20, options.maxKeep ?? 80);
+	const minAgeMs = Math.max(1, options.minAgeDays ?? 14) * 86_400_000;
+	const names = await readdir(targetDir).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return [] as string[];
+		throw error;
+	});
+	const mdFiles = names.filter((n) => n.endsWith(".md") && !n.startsWith(".")).sort().reverse();
+	if (mdFiles.length <= maxKeep) {
+		return { removed: 0, kept: mdFiles.length };
+	}
+	const cutoff = Date.now() - minAgeMs;
+	let removed = 0;
+	let kept = 0;
+	for (let i = 0; i < mdFiles.length; i += 1) {
+		const file = mdFiles[i]!;
+		if (i < maxKeep) {
+			kept += 1;
+			continue;
+		}
+		const datePart = file.slice(0, 10);
+		const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(datePart) ? Date.parse(`${datePart}T00:00:00Z`) : NaN;
+		if (Number.isFinite(parsedDate) && parsedDate > cutoff) {
+			kept += 1;
+			continue;
+		}
+		try {
+			await rm(join(targetDir, file), { force: true });
+			removed += 1;
+		} catch {
+			kept += 1;
+		}
+	}
+	return { removed, kept };
 }
 
 export function restoreArchivedMemory(input: { cwd: string; scope?: string; entry: Partial<ArchivedMemoryEntry> }): { ok: true } {

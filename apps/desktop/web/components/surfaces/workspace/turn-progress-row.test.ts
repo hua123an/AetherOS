@@ -21,7 +21,7 @@ describe("TurnProgressRow", () => {
 		const html = renderToStaticMarkup(createElement(TurnProgressRow, { progress, isWorking: true }));
 		expect(html).toContain("Executing...");
 		expect(html).toContain("第 8 次工具调用");
-		expect(html).toMatch(/\d+s 无响应/);
+		expect(html).toMatch(/\d+s 无新进展/);
 	});
 
 	it("renders the engine guard notice when the budget is burning down", () => {

@@ -13,6 +13,7 @@ runtime/
 apps/desktop/runtime/
 apps/desktop/dist/
 apps/desktop/dist-electron/
+apps/desktop/.node-daemon-runtime/
 apps/desktop/release/
 .DS_Store
 spike/agent-dir/
@@ -23,7 +24,6 @@ spike/agent-dir/models-store.json
 target/
 swift/
 release_notes.md
-.cargo/
 *.tar.gz
 *.zip
 .commandcode/
@@ -32,3 +32,7 @@ release_notes.md
 apps/desktop/web/assets/hero-bg-raw.png
 apps/desktop/web/assets/sunset-mountains.jpg
 apps/desktop/web/public/assets/sunset-mountains.jpg
+
+# Python bytecode from the bench worker runs.
+__pycache__/
+*.pyc

@@ -11,7 +11,7 @@ export interface MarketplaceRegistryInfo {
 
 export const MARKETPLACE_REGISTRIES: MarketplaceRegistryInfo[] = [
 	{ id: "all", name: "全部分类", description: "浏览所有已收录的生产级扩展、MCP 服务与技能", badge: "All" },
-	{ id: "official", name: "🌟 官方推荐", description: "OpenPI 官方认证核心套件、子代理与协议网关", badge: "Official" },
+	{ id: "official", name: "🌟 官方推荐", description: "AetherOS 官方认证核心套件、子代理与协议网关", badge: "Official" },
 	{ id: "mcp", name: "🔌 MCP 服务库", description: "Model Context Protocol 标准服务与数据连接器", badge: "MCP Hub" },
 	{ id: "skills", name: "📚 研发技能库", description: "研发规范、TDD、架构规划、代码自愈与审阅技能", badge: "Skills" },
 	{ id: "security", name: "🛡️ 安全与逆向", description: "渗透测试、漏洞自查、静态分析与逆向套件", badge: "Security" },
@@ -61,16 +61,16 @@ export const MARKETPLACE_REPOSITORIES: MarketplaceRepo[] = [
 	},
 	{
 		id: "repo-anthropic-skills",
-		name: "Anthropic 官方 Skills & 智能体示范",
-		fullName: "anthropics/anthropic-quickstarts",
-		url: "https://github.com/anthropics/anthropic-quickstarts",
-		description: "Anthropic 官方开源的 Claude 原生能力与生产级技能库，包含 Computer Use 屏幕操控、深度文档解析、复杂图表生成与自动化工程规划。",
+		name: "Anthropic 官方 Skills 技能仓库",
+		fullName: "anthropics/skills",
+		url: "https://github.com/anthropics/skills",
+		description: "Anthropic 官方开源的标准 Agent Skills (SKILL.md) 技能仓库，支持在线扫描并一键导入文档处理、前端设计、工程协作与 MCP 构建等官方技能。",
 		type: "skills",
 		typeName: "官方 Skills 库",
-		stars: "28.5k ★",
+		stars: "官方技能仓",
 		featured: true,
-		itemsCount: "官方技能范例",
-		tags: ["Anthropic 官方", "Claude Skills", "智能体工具", "Computer Use"],
+		itemsCount: "官方 SKILL.md 集合",
+		tags: ["Anthropic 官方", "SKILL.md 标准", "在线导入", "智能体工具"],
 	},
 	{
 		id: "repo-superpowers",
@@ -112,17 +112,17 @@ export const MARKETPLACE_REPOSITORIES: MarketplaceRepo[] = [
 		tags: ["云端目录", "一键生成配置", "分类榜单", "生态标准"],
 	},
 	{
-		id: "repo-openpi-official",
-		name: "OpenPI 官方主仓与生态套件",
-		fullName: "janehuaan/OpenPI",
-		url: "https://github.com/janehuaan/OpenPI",
-		description: "OpenPI 官方核心代码主仓，包含 Pi Subagents 并行子代理调度、Pi MCP Adapter 协议适配层、Rust 高性能原生守护引擎与系统安全权限套件。",
+		id: "repo-aether-official",
+		name: "AetherOS 官方主仓与生态套件",
+		fullName: "janehuaan/AetherOS",
+		url: "https://github.com/janehuaan/AetherOS",
+		description: "AetherOS 官方核心代码主仓，包含 Electron 桌面端、TypeScript Node daemon 与官方 Pi SDK 运行时。",
 		type: "all",
-		typeName: "OpenPI 官方主仓",
+		typeName: "AetherOS 官方主仓",
 		stars: "官方主仓",
 		featured: true,
 		itemsCount: "核心生态",
-		tags: ["官方核心", "多子代理", "MCP 适配", "Rust Daemon"],
+		tags: ["官方核心", "Pi Subagents", "MCP 适配", "Electron + Node"],
 	},
 	{
 		id: "repo-wong2-mcp",
@@ -178,6 +178,28 @@ export const MARKETPLACE_REPOSITORIES: MarketplaceRepo[] = [
 	},
 ];
 
+export interface McpTemplateField {
+	key: string;
+	label: string;
+	placeholder?: string;
+	required?: boolean;
+	secret?: boolean;
+	defaultValue?: string;
+	description?: string;
+}
+
+export interface McpInstallTemplate {
+	serverName: string;
+	transport: "stdio" | "http" | "streamable-http" | "sse";
+	command?: string;
+	args?: string[];
+	url?: string;
+	exposure?: "direct" | "deferred";
+	envFields?: McpTemplateField[];
+	argFields?: McpTemplateField[];
+	headerFields?: McpTemplateField[];
+}
+
 export interface MarketplacePackage {
 	id: string;
 	kind: MarketplaceKind;
@@ -192,6 +214,7 @@ export interface MarketplacePackage {
 	repoName?: string;
 	repoUrl?: string;
 	skillContent?: string;
+	mcpTemplate?: McpInstallTemplate;
 }
 
 export const MCP_ADAPTER_MARKETPLACE_PACKAGE: MarketplacePackage = {
@@ -203,28 +226,27 @@ export const MCP_ADAPTER_MARKETPLACE_PACKAGE: MarketplacePackage = {
 	version: "2.21.0",
 	source: "npm:pi-mcp-adapter@2.21.0",
 	publisher: "Nico Bailon",
-	description: "官方 MCP 协议网关：通过轻量动态代理挂载外部 MCP Server，按需发现工具，杜绝无谓的上下文 Token 消耗。",
-	tags: ["官方网关", "MCP 核心", "按需加载"],
-	repoName: "janehuaan/OpenPI",
-	repoUrl: "https://github.com/janehuaan/OpenPI",
+	description: "外部 Pi CLI 使用的 MCP 适配器（AetherOS 桌面端已原生内置连接池与 tool_search 按需发现，无需单独安装）。",
+	tags: ["原生已内置", "MCP 核心"],
+	repoName: "janehuaan/AetherOS",
+	repoUrl: "https://github.com/janehuaan/AetherOS",
 };
 
 export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
-	// ── 🌟 OpenPI 官方推荐源 ──────────────────────────────────────────
-	MCP_ADAPTER_MARKETPLACE_PACKAGE,
+	// ── 🌟 AetherOS 官方推荐源 ──────────────────────────────────────────
 	{
 		id: "pi-subagents",
 		kind: "plugins",
 		registry: "official",
 		name: "Pi Subagents",
 		packageName: "@ferris1225/pi-subagents",
-		version: "4.3.10",
+		version: "latest",
 		source: "npm:@ferris1225/pi-subagents",
 		publisher: "ferris1225",
 		description: "官方多子代理并行调度引擎：支持独立上下文子任务分治、Git Worktree 物理隔离、后台一键状态追踪与结果汇聚。",
 		tags: ["官方核心", "子代理", "Worktree 隔离"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 	{
 		id: "superpowers-zh",
@@ -232,11 +254,11 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "official",
 		name: "Superpowers ZH",
 		packageName: "superpowers-zh",
-		version: "1.7.1",
-		source: "npm:superpowers-zh@1.7.1",
+		version: "latest",
+		source: "npm:superpowers-zh",
 		publisher: "jnMetaCode",
-		description: "中文研发自愈与工程全流程技能集：包含 TDD 驱动、多重验证门禁、系统化缺陷定位与代码评审规范。",
-		tags: ["官方推荐", "中文技能", "TDD 研发规范"],
+		description: "中文研发自愈与工程全流程技能包（npm 安装后自动挂载包内全部 SKILL.md 技能到 Pi 运行时）。",
+		tags: ["官方推荐", "中文技能包", "TDD 研发规范"],
 		repoName: "obra/superpowers",
 		repoUrl: "https://github.com/obra/superpowers",
 	},
@@ -248,13 +270,29 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "mcp",
 		name: "MCP Filesystem",
 		packageName: "@modelcontextprotocol/server-filesystem",
-		version: "2026.7.10",
-		source: "npm:@modelcontextprotocol/server-filesystem@2026.7.10",
+		version: "latest",
+		source: "npm:@modelcontextprotocol/server-filesystem",
 		publisher: "modelcontextprotocol",
 		description: "官方受控本地文件系统服务：提供跨目录精确读写、全局检索与安全沙箱目录列表。",
 		tags: ["文件操作", "标准服务", "官方源"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "filesystem",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@modelcontextprotocol/server-filesystem", "{{ALLOWED_DIR}}"],
+			exposure: "direct",
+			argFields: [
+				{
+					key: "ALLOWED_DIR",
+					label: "允许访问的根目录",
+					placeholder: "/Users/yourname/workspace",
+					required: true,
+					description: "该 MCP 服务仅允许读写此目录及其子目录",
+				},
+			],
+		},
 	},
 	{
 		id: "mcp-github",
@@ -262,13 +300,29 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "mcp",
 		name: "MCP GitHub",
 		packageName: "@modelcontextprotocol/server-github",
-		version: "2026.5.0",
-		source: "npm:@modelcontextprotocol/server-github@2026.5.0",
+		version: "latest",
+		source: "npm:@modelcontextprotocol/server-github",
 		publisher: "modelcontextprotocol",
 		description: "官方 GitHub 全功能联动服务：支持检索仓库代码、Issue/PR 追踪与自动化分支操作。",
 		tags: ["GitHub", "Git 协作", "官方服务"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "github",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@modelcontextprotocol/server-github"],
+			exposure: "deferred",
+			envFields: [
+				{
+					key: "GITHUB_PERSONAL_ACCESS_TOKEN",
+					label: "GitHub Personal Access Token",
+					placeholder: "ghp_...",
+					required: true,
+					secret: true,
+				},
+			],
+		},
 	},
 	{
 		id: "mcp-postgres",
@@ -276,13 +330,29 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "mcp",
 		name: "MCP PostgreSQL",
 		packageName: "@modelcontextprotocol/server-postgres",
-		version: "2026.4.1",
-		source: "npm:@modelcontextprotocol/server-postgres@2026.4.1",
+		version: "latest",
+		source: "npm:@modelcontextprotocol/server-postgres",
 		publisher: "modelcontextprotocol",
 		description: "PostgreSQL 数据库智能连接器：自动读取 Schema 表结构、安全只读查询与数据分析。",
 		tags: ["PostgreSQL", "SQL 探测", "数据库"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "postgres",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@modelcontextprotocol/server-postgres", "{{POSTGRES_URL}}"],
+			exposure: "deferred",
+			argFields: [
+				{
+					key: "POSTGRES_URL",
+					label: "PostgreSQL 连接串",
+					placeholder: "postgresql://user:password@localhost:5432/dbname",
+					required: true,
+					secret: true,
+				},
+			],
+		},
 	},
 	{
 		id: "mcp-sqlite",
@@ -290,13 +360,28 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "mcp",
 		name: "MCP SQLite",
 		packageName: "mcp-server-sqlite",
-		version: "0.6.2",
-		source: "npm:mcp-server-sqlite@0.6.2",
+		version: "latest",
+		source: "npm:mcp-server-sqlite",
 		publisher: "modelcontextprotocol",
 		description: "SQLite 数据库本地直连服务：无需额外守护进程，直接对 .db / .sqlite 文件执行 SQL 诊断与分析。",
 		tags: ["SQLite", "本地嵌入", "轻量数据库"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "sqlite",
+			transport: "stdio",
+			command: "uvx",
+			args: ["mcp-server-sqlite", "--db-path", "{{DB_PATH}}"],
+			exposure: "deferred",
+			argFields: [
+				{
+					key: "DB_PATH",
+					label: "SQLite 数据库文件路径",
+					placeholder: "/path/to/app.db",
+					required: true,
+				},
+			],
+		},
 	},
 	{
 		id: "mcp-puppeteer",
@@ -304,13 +389,20 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "mcp",
 		name: "MCP Puppeteer",
 		packageName: "@modelcontextprotocol/server-puppeteer",
-		version: "2026.6.1",
-		source: "npm:@modelcontextprotocol/server-puppeteer@2026.6.1",
+		version: "latest",
+		source: "npm:@modelcontextprotocol/server-puppeteer",
 		publisher: "modelcontextprotocol",
 		description: "无头浏览器端到端自动化：网页截屏渲染、DOM 树提取与交互式端到端测试验证。",
 		tags: ["浏览器", "Puppeteer", "自动化渲染"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "puppeteer",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@modelcontextprotocol/server-puppeteer"],
+			exposure: "deferred",
+		},
 	},
 	{
 		id: "mcp-brave-search",
@@ -318,13 +410,29 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "mcp",
 		name: "MCP Brave Search",
 		packageName: "@modelcontextprotocol/server-brave-search",
-		version: "2026.4.1",
-		source: "npm:@modelcontextprotocol/server-brave-search@2026.4.1",
+		version: "latest",
+		source: "npm:@modelcontextprotocol/server-brave-search",
 		publisher: "modelcontextprotocol",
 		description: "Brave 隐私搜索服务：实时获取互联网新闻、技术文档与开源库最新发布动态。",
 		tags: ["网络搜索", "实时信息", "文档检索"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "brave-search",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@modelcontextprotocol/server-brave-search"],
+			exposure: "deferred",
+			envFields: [
+				{
+					key: "BRAVE_API_KEY",
+					label: "Brave Search API Key",
+					placeholder: "BSA...",
+					required: true,
+					secret: true,
+				},
+			],
+		},
 	},
 	{
 		id: "mcp-sequential-thinking",
@@ -332,13 +440,20 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "mcp",
 		name: "MCP Sequential Thinking",
 		packageName: "@modelcontextprotocol/server-sequential-thinking",
-		version: "2026.7.4",
-		source: "npm:@modelcontextprotocol/server-sequential-thinking@2026.7.4",
+		version: "latest",
+		source: "npm:@modelcontextprotocol/server-sequential-thinking",
 		publisher: "modelcontextprotocol",
 		description: "结构化链式深入推理服务：拆解多维度难题，逐步推演假设并在过程中自我反思纠偏。",
 		tags: ["深度推理", "反思链", "高维思维"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "sequential-thinking",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+			exposure: "direct",
+		},
 	},
 	{
 		id: "mcp-docker",
@@ -346,27 +461,50 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "mcp",
 		name: "MCP Docker",
 		packageName: "mcp-server-docker",
-		version: "1.2.0",
-		source: "npm:mcp-server-docker@1.2.0",
+		version: "latest",
+		source: "npm:mcp-server-docker",
 		publisher: "docker-ecosystem",
 		description: "Docker 容器与镜像诊断管理：查看容器列表、日志流输出、资源占用与构建状态。",
 		tags: ["Docker", "容器运维", "DevOps"],
 		repoName: "punkpeye/awesome-mcp-servers",
 		repoUrl: "https://github.com/punkpeye/awesome-mcp-servers",
+		mcpTemplate: {
+			serverName: "docker",
+			transport: "stdio",
+			command: "uvx",
+			args: ["mcp-server-docker"],
+			exposure: "deferred",
+		},
 	},
 	{
 		id: "mcp-redis",
 		kind: "mcp",
 		registry: "mcp",
 		name: "MCP Redis",
-		packageName: "mcp-server-redis",
-		version: "0.5.1",
-		source: "npm:mcp-server-redis@0.5.1",
+		packageName: "@modelcontextprotocol/server-redis",
+		version: "latest",
+		source: "npm:mcp-server-redis",
 		publisher: "community",
 		description: "Redis 键值缓存与状态服务：检查内存指标、TTL 键值探测与缓存击穿排查。",
 		tags: ["Redis", "缓存服务", "内存诊断"],
 		repoName: "punkpeye/awesome-mcp-servers",
 		repoUrl: "https://github.com/punkpeye/awesome-mcp-servers",
+		mcpTemplate: {
+			serverName: "redis",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@modelcontextprotocol/server-redis", "{{REDIS_URL}}"],
+			exposure: "deferred",
+			argFields: [
+				{
+					key: "REDIS_URL",
+					label: "Redis 连接地址",
+					placeholder: "redis://localhost:6379",
+					defaultValue: "redis://localhost:6379",
+					required: true,
+				},
+			],
+		},
 	},
 	{
 		id: "mcp-memory",
@@ -374,27 +512,49 @@ export const MARKETPLACE_PACKAGES: MarketplacePackage[] = [
 		registry: "mcp",
 		name: "MCP Memory",
 		packageName: "@modelcontextprotocol/server-memory",
-		version: "2026.7.4",
-		source: "npm:@modelcontextprotocol/server-memory@2026.7.4",
+		version: "latest",
+		source: "npm:@modelcontextprotocol/server-memory",
 		publisher: "modelcontextprotocol",
 		description: "官方知识图谱实体关联记忆：记录实体、关系与观察结论，形成结构化上下文。",
 		tags: ["知识图谱", "实体记忆", "长期知识"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "memory",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@modelcontextprotocol/server-memory"],
+			exposure: "deferred",
+		},
 	},
 	{
 		id: "mcp-git",
 		kind: "mcp",
 		registry: "mcp",
 		name: "MCP Git",
-		packageName: "modelcontextprotocol/servers",
-		version: "main",
+		packageName: "mcp-server-git",
+		version: "latest",
 		source: "git:github.com/modelcontextprotocol/servers",
 		publisher: "modelcontextprotocol",
 		description: "官方 Git 仓库操作服务：分支切换、提交快照、代码变更 Diff 计算与合并冲突排查。",
 		tags: ["Git", "版本管理", "代码审查"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "git",
+			transport: "stdio",
+			command: "uvx",
+			args: ["mcp-server-git", "--repository", "{{REPO_DIR}}"],
+			exposure: "deferred",
+			argFields: [
+				{
+					key: "REPO_DIR",
+					label: "Git 仓库根目录",
+					placeholder: "/Users/yourname/project",
+					required: true,
+				},
+			],
+		},
 	},
 
 	// ── 📚 obra/superpowers 官方工程技能源 ─────────────────────────────────────
@@ -473,7 +633,7 @@ description: 任务交付前的强制验证门禁，包含类型检查、Lint �
 # 多重验证门禁技能 (Verification Gate)
 
 ## 交付前检查清单
-- [ ] **类型检查**：运行 \`tsc --noEmit\`、\`cargo check\` 等类型校验，确保 0 错误。
+- [ ] **类型检查**：运行 \`tsc --noEmit\` 等类型校验，确保 0 错误。
 - [ ] **静态分析与 Lint**：运行代码风格与规范扫描工具，修复所有 warning 与 error。
 - [ ] **自动化测试套件**：运行所有受影响模块的单元测试与集成测试，确保全部 pass。
 - [ ] **运行时功能自测**：实际启动进程或调用接口，验证预期行为与边缘异常返回。
@@ -851,26 +1011,26 @@ description: 轻量多阶段构建 Dockerfile、非 root 安全运行与 K8s 健
 `,
 	},
 
-	// ── 📚 janehuaan/OpenPI 官方核心技能源 ──────────────────────────────────
+	// ── 📚 janehuaan/AetherOS 官方核心技能源 ──────────────────────────────────
 	{
 		id: "skill-pi-subagent-orchestrator",
 		kind: "skills",
 		registry: "official",
-		name: "OpenPI 子代理编排调度技能",
+		name: "AetherOS 子代理编排调度技能",
 		packageName: "skill:pi-subagent-orchestrator",
 		version: "2.1.0",
 		source: "skill:pi-subagent-orchestrator",
-		publisher: "OpenPI 官方",
-		description: "OpenPI 原生多子代理编排规范：任务有向无环图（DAG）构建、Git 分支隔离与消息总线自动流转。",
-		tags: ["OpenPI 官方", "子代理编排", "DAG 调度", "Worktree 隔离"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		publisher: "AetherOS 官方",
+		description: "AetherOS 原生多子代理编排规范：任务有向无环图（DAG）构建、Git 分支隔离与消息总线自动流转。",
+		tags: ["AetherOS 官方", "子代理编排", "DAG 调度", "Worktree 隔离"],
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 		skillContent: `---
 name: pi-subagent-orchestrator
-description: OpenPI 原生多子代理并行调度规范，任务 DAG 构建与分支物理隔离。
+description: AetherOS 原生多子代理并行调度规范，任务 DAG 构建与分支物理隔离。
 ---
 
-# OpenPI 子代理编排调度技能
+# AetherOS 子代理编排调度技能
 
 ## 编排机制
 1. **子代理生命周期**：通过 \`invoke_subagent\` 初始化专注代理，指定工作区隔离模式（share/branch）。
@@ -886,11 +1046,11 @@ description: OpenPI 原生多子代理并行调度规范，任务 DAG 构建与�
 		packageName: "skill:git-atomic-commits",
 		version: "1.5.0",
 		source: "skill:git-atomic-commits",
-		publisher: "OpenPI 官方",
+		publisher: "AetherOS 官方",
 		description: "遵循 Conventional Commits 规范，保证每个 commit 单一职责、独立可回滚，提交日志语义精准。",
-		tags: ["OpenPI 官方", "Git 规范", "原子化提交", "版本演进"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		tags: ["AetherOS 官方", "Git 规范", "原子化提交", "版本演进"],
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 		skillContent: `---
 name: git-atomic-commits
 description: 遵循 Conventional Commits 规范，保证每个 commit 单一职责与清晰可溯源。
@@ -917,11 +1077,11 @@ description: 遵循 Conventional Commits 规范，保证每个 commit 单一职�
 		packageName: "skill:api-contract-design",
 		version: "1.4.0",
 		source: "skill:api-contract-design",
-		publisher: "OpenPI 官方",
+		publisher: "AetherOS 官方",
 		description: "编写清晰、向下兼容、具备幂等性与统一错误码结构的 API 契约设计指南与测试生成。",
-		tags: ["OpenPI 官方", "API 契约", "RESTful", "JSON-RPC"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		tags: ["AetherOS 官方", "API 契约", "RESTful", "JSON-RPC"],
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 		skillContent: `---
 name: api-contract-design
 description: 编写向下兼容、具备幂等性与统一错误码结构的 API 接口契约。
@@ -943,11 +1103,11 @@ description: 编写向下兼容、具备幂等性与统一错误码结构的 API
 		packageName: "skill:security-vulnerability-audit",
 		version: "1.6.0",
 		source: "skill:security-vulnerability-audit",
-		publisher: "OpenPI 官方",
+		publisher: "AetherOS 官方",
 		description: "全面扫描硬编码密钥、SQL/命令注入漏洞、水平/垂直越权风险与高危第三方依赖。",
-		tags: ["OpenPI 官方", "安全自查", "漏洞防护", "OWASP"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		tags: ["AetherOS 官方", "安全自查", "漏洞防护", "OWASP"],
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 		skillContent: `---
 name: security-vulnerability-audit
 description: 全面排查硬编码密钥、注入漏洞、越权漏洞与高风险依赖。
@@ -1051,14 +1211,21 @@ description: 嘉立创 EDA 专业版电路原理图与 PCB 自动化设计技能
 		kind: "mcp",
 		registry: "mcp",
 		name: "嘉立创 EDA MCP 网关服务",
-		packageName: "jlcmcp-server",
-		version: "1.1.0",
-		source: "npm:jlcmcp@1.1.0",
+		packageName: "jlcmcp",
+		version: "latest",
+		source: "npm:jlcmcp",
 		publisher: "easyeda / hyl64",
 		description: "嘉立创 EDA 专业版官方协议 MCP Server：提供 59+ 项电路设计与元件检索工具，直连 EasyEDA Run API Gateway 网关。",
 		tags: ["嘉立创MCP", "59+工具", "Run API Gateway", "硬件自动化"],
 		repoName: "easyeda/eext-easyeda-api-agent",
 		repoUrl: "https://github.com/easyeda/eext-easyeda-api-agent",
+		mcpTemplate: {
+			serverName: "easyeda",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "jlcmcp"],
+			exposure: "deferred",
+		},
 	},
 	{
 		id: "skill-easyeda-library-builder",
@@ -1103,14 +1270,25 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		kind: "mcp",
 		registry: "mcp",
 		name: "MCP 飞书 / Lark 开放接口",
-		packageName: "@larksuite/mcp-server-feishu",
-		version: "1.2.0",
-		source: "npm:@larksuite/mcp-server-feishu@1.2.0",
-		publisher: "wong2",
+		packageName: "@larksuiteoapi/lark-mcp",
+		version: "latest",
+		source: "npm:@larksuiteoapi/lark-mcp",
+		publisher: "Lark Open Platform",
 		description: "飞书团队协作服务：自动同步多维表格（Bitable）、文档知识库与机器人群消息互动。",
 		tags: ["飞书", "Lark", "中文协同", "多维表格"],
 		repoName: "wong2/awesome-mcp-servers",
 		repoUrl: "https://github.com/wong2/awesome-mcp-servers",
+		mcpTemplate: {
+			serverName: "feishu",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@larksuiteoapi/lark-mcp", "mcp", "-a", "{{APP_ID}}", "-s", "{{APP_SECRET}}"],
+			exposure: "deferred",
+			argFields: [
+				{ key: "APP_ID", label: "飞书 App ID", placeholder: "cli_...", required: true },
+				{ key: "APP_SECRET", label: "飞书 App Secret", placeholder: "...", required: true, secret: true },
+			],
+		},
 	},
 	{
 		id: "mcp-dingtalk",
@@ -1118,13 +1296,24 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		registry: "mcp",
 		name: "MCP 钉钉协同工作台",
 		packageName: "mcp-server-dingtalk",
-		version: "1.1.0",
-		source: "npm:mcp-server-dingtalk@1.1.0",
+		version: "latest",
+		source: "npm:mcp-server-dingtalk",
 		publisher: "wong2",
 		description: "钉钉机器人与工作流推送：待办任务创建、工作通知触达与组织通讯录查询。",
 		tags: ["钉钉", "办公协同", "待办推送", "中文生态"],
 		repoName: "wong2/awesome-mcp-servers",
 		repoUrl: "https://github.com/wong2/awesome-mcp-servers",
+		mcpTemplate: {
+			serverName: "dingtalk",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "mcp-server-dingtalk"],
+			exposure: "deferred",
+			envFields: [
+				{ key: "DINGTALK_APP_KEY", label: "钉钉 AppKey", required: true },
+				{ key: "DINGTALK_APP_SECRET", label: "钉钉 AppSecret", required: true, secret: true },
+			],
+		},
 	},
 	{
 		id: "mcp-wechat-reading",
@@ -1132,13 +1321,23 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		registry: "mcp",
 		name: "MCP 微信读书书架同步",
 		packageName: "mcp-server-weread",
-		version: "0.8.0",
-		source: "npm:mcp-server-weread@0.8.0",
+		version: "latest",
+		source: "npm:mcp-server-weread",
 		publisher: "wong2",
 		description: "微信读书笔记与书架直连：同步划线高亮、读书想法与书单结构化知识库。",
 		tags: ["微信读书", "读书笔记", "知识库", "中文生态"],
 		repoName: "wong2/awesome-mcp-servers",
 		repoUrl: "https://github.com/wong2/awesome-mcp-servers",
+		mcpTemplate: {
+			serverName: "weread",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "mcp-server-weread"],
+			exposure: "deferred",
+			envFields: [
+				{ key: "WEREAD_COOKIE", label: "微信读书 Cookie", required: true, secret: true },
+			],
+		},
 	},
 	{
 		id: "mcp-elasticsearch",
@@ -1146,27 +1345,48 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		registry: "mcp",
 		name: "MCP ElasticSearch 检索服务",
 		packageName: "@elastic/mcp-server-elasticsearch",
-		version: "8.14.0",
-		source: "npm:@elastic/mcp-server-elasticsearch@8.14.0",
+		version: "latest",
+		source: "npm:@elastic/mcp-server-elasticsearch",
 		publisher: "punkpeye",
 		description: "ElasticSearch 搜索与日志检索：多条件倒排索引检索、聚合指标分析与混合向量搜索。",
 		tags: ["ElasticSearch", "全文检索", "日志分析", "向量检索"],
 		repoName: "punkpeye/awesome-mcp-servers",
 		repoUrl: "https://github.com/punkpeye/awesome-mcp-servers",
+		mcpTemplate: {
+			serverName: "elasticsearch",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@elastic/mcp-server-elasticsearch"],
+			exposure: "deferred",
+			envFields: [
+				{ key: "ES_URL", label: "Elasticsearch 地址", placeholder: "http://localhost:9200", required: true },
+				{ key: "ES_API_KEY", label: "API Key（可选）", secret: true },
+			],
+		},
 	},
 	{
 		id: "mcp-chroma",
 		kind: "mcp",
 		registry: "mcp",
 		name: "MCP Chroma 向量数据库",
-		packageName: "mcp-server-chroma",
-		version: "0.4.2",
-		source: "npm:mcp-server-chroma@0.4.2",
+		packageName: "chroma-mcp",
+		version: "latest",
+		source: "npm:mcp-server-chroma",
 		publisher: "punkpeye",
 		description: "Chroma 本地向量数据库服务：构建嵌入向量知识库、相似度近邻查询与混合 RAG 召回。",
 		tags: ["Chroma", "向量库", "Embedding", "RAG 增强"],
 		repoName: "punkpeye/awesome-mcp-servers",
 		repoUrl: "https://github.com/punkpeye/awesome-mcp-servers",
+		mcpTemplate: {
+			serverName: "chroma",
+			transport: "stdio",
+			command: "uvx",
+			args: ["chroma-mcp", "--client-type", "persistent", "--data-dir", "{{DATA_DIR}}"],
+			exposure: "deferred",
+			argFields: [
+				{ key: "DATA_DIR", label: "Chroma 持久化目录", placeholder: "/path/to/chroma-data", required: true },
+			],
+		},
 	},
 	{
 		id: "mcp-s3",
@@ -1174,13 +1394,25 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		registry: "mcp",
 		name: "MCP AWS S3 对象存储",
 		packageName: "mcp-server-s3",
-		version: "1.0.5",
-		source: "npm:mcp-server-s3@1.0.5",
+		version: "latest",
+		source: "npm:mcp-server-s3",
 		publisher: "punkpeye",
 		description: "S3 兼容对象存储操作：桶对象检索、临时预签名 URL 生成与文件安全上传下载。",
 		tags: ["AWS S3", "对象存储", "云存储", "DevOps"],
 		repoName: "punkpeye/awesome-mcp-servers",
 		repoUrl: "https://github.com/punkpeye/awesome-mcp-servers",
+		mcpTemplate: {
+			serverName: "s3",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "mcp-server-s3"],
+			exposure: "deferred",
+			envFields: [
+				{ key: "AWS_ACCESS_KEY_ID", label: "Access Key ID", required: true },
+				{ key: "AWS_SECRET_ACCESS_KEY", label: "Secret Access Key", required: true, secret: true },
+				{ key: "AWS_REGION", label: "Region", defaultValue: "us-east-1" },
+			],
+		},
 	},
 	{
 		id: "mcp-slack",
@@ -1188,13 +1420,24 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		registry: "mcp",
 		name: "MCP Slack 协同机器人",
 		packageName: "@modelcontextprotocol/server-slack",
-		version: "2026.4.0",
-		source: "npm:@modelcontextprotocol/server-slack@2026.4.0",
+		version: "latest",
+		source: "npm:@modelcontextprotocol/server-slack",
 		publisher: "modelcontextprotocol",
 		description: "官方 Slack 团队沟通服务：通道消息监听、富文本卡片发送与线程对话追踪。",
 		tags: ["Slack", "团队沟通", "机器人", "官方服务"],
 		repoName: "modelcontextprotocol/servers",
 		repoUrl: "https://github.com/modelcontextprotocol/servers",
+		mcpTemplate: {
+			serverName: "slack",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@modelcontextprotocol/server-slack"],
+			exposure: "deferred",
+			envFields: [
+				{ key: "SLACK_BOT_TOKEN", label: "Slack Bot Token", placeholder: "xoxb-...", required: true, secret: true },
+				{ key: "SLACK_TEAM_ID", label: "Slack Team ID", placeholder: "T...", required: true },
+			],
+		},
 	},
 	{
 		id: "mcp-smithery-cli",
@@ -1202,13 +1445,23 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		registry: "mcp",
 		name: "Smithery 在线目录网关",
 		packageName: "@smithery/cli",
-		version: "3.2.0",
-		source: "npm:@smithery/cli@3.2.0",
+		version: "latest",
+		source: "npm:@smithery/cli",
 		publisher: "smithery-ai",
 		description: "Smithery 开放平台服务网关：动态发现并挂载云端上千款即插即用的 MCP 插件服务。",
 		tags: ["Smithery", "云端注册中心", "动态挂载"],
 		repoName: "smithery-ai/registry",
 		repoUrl: "https://smithery.ai",
+		mcpTemplate: {
+			serverName: "smithery",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@smithery/cli", "run", "{{PACKAGE_SLUG}}"],
+			exposure: "deferred",
+			argFields: [
+				{ key: "PACKAGE_SLUG", label: "Smithery 包标识", placeholder: "@smithery-ai/github", required: true },
+			],
+		},
 	},
 	{
 		id: "mcp-glama-inspector",
@@ -1216,13 +1469,20 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		registry: "mcp",
 		name: "Glama MCP 协议调试探针",
 		packageName: "@glama/mcp-inspector",
-		version: "1.0.8",
-		source: "npm:@glama/mcp-inspector@1.0.8",
+		version: "latest",
+		source: "npm:@glama/mcp-inspector",
 		publisher: "glama-ai",
 		description: "Glama 协议诊断与在线测试器：实时捕获 MCP JSON-RPC 消息、接口延迟分析与容错自测。",
 		tags: ["Glama", "协议调试", "在线测试", "稳定性检测"],
 		repoName: "glama-ai/mcp-servers",
 		repoUrl: "https://glama.ai/mcp/servers",
+		mcpTemplate: {
+			serverName: "glama-inspector",
+			transport: "stdio",
+			command: "npx",
+			args: ["-y", "@glama/mcp-inspector"],
+			exposure: "deferred",
+		},
 	},
 	{
 		id: "mcp-scaffold-ts",
@@ -1251,8 +1511,8 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		publisher: "security-lab",
 		description: "红蓝对抗与应用安全防御套件：系统攻击面分析、敏感信息泄漏排查、越权防护与漏洞规避策略。",
 		tags: ["红蓝对抗", "安全扫描", "权限防护"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 	{
 		id: "pi-reverse-basics",
@@ -1265,8 +1525,8 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		publisher: "binary-research",
 		description: "二进制反编译与静态分析套件：反汇编分析辅助、ELF/Mach-O 格式结构探测与依赖符号表解析。",
 		tags: ["逆向工程", "二进制分析", "系统内核"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 	{
 		id: "pi-sandbox",
@@ -1279,8 +1539,8 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		publisher: "carderne/pi-sandbox",
 		description: "操作系统级命令沙箱拦截：网络与关键目录写操作权限交互式审核，防止不可逆破坏。",
 		tags: ["命令沙箱", "物理防护", "权限门禁"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 	{
 		id: "pi-permission-system",
@@ -1293,8 +1553,8 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		publisher: "MasuRii",
 		description: "分层权限控制策略：针对高危命令行、敏感路径读写与外部连接实施细粒度放行控制。",
 		tags: ["访问控制", "细粒度权限", "合规保护"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 
 	// ── ⚙️ 工作流协作源 ──────────────────────────────────────────
@@ -1309,8 +1569,8 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		publisher: "QuintinShaw",
 		description: "动态模型路由与可恢复工作流：根据任务复杂度智能分流大模型，支持长时间断点续跑与深度调研。",
 		tags: ["动态路由", "断点续跑", "高阶流程"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 	{
 		id: "pi-tasks",
@@ -1323,8 +1583,8 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		publisher: "tintinweb",
 		description: "持久化任务追踪与依赖图谱：支持多任务并行、状态小部件可视化与子代理分派执行。",
 		tags: ["任务图谱", "进度看板", "依赖调度"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 	{
 		id: "pi-agent-teams",
@@ -1337,8 +1597,8 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		publisher: "tmustier",
 		description: "智能体团队协作网络：主副 Agent 共享任务通道、消息总线，在各自隔离的工作树中协同完成大型项目。",
 		tags: ["团队协作", "多智能体", "消息总线"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 	{
 		id: "pi-until-done",
@@ -1351,8 +1611,8 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		publisher: "srinitude",
 		description: "闭环自愈保障：持续迭代执行直到目标满足清晰的完成判定标准或遇到物理阻塞，绝不中途放弃。",
 		tags: ["闭环完成", "持续自愈", "坚定执行"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 	{
 		id: "pi-atlas",
@@ -1365,7 +1625,7 @@ description: 嘉立创 AI 智能器件建库技能。自动化解析芯片 Datas
 		publisher: "MohnDoe",
 		description: "可视化分析大屏：实时审计 Token 消耗速率、模型调用延迟分布与各轮次开销成本。",
 		tags: ["消耗看板", "Token 审计", "成本分析"],
-		repoName: "janehuaan/OpenPI",
-		repoUrl: "https://github.com/janehuaan/OpenPI",
+		repoName: "janehuaan/AetherOS",
+		repoUrl: "https://github.com/janehuaan/AetherOS",
 	},
 ];

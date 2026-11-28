@@ -19,3 +19,23 @@ test("Pi worker protocol authenticates and validates JSON IPC messages", async (
 		{ id: "6", type: "mandate", mandateId: "mandate-1" },
 	]) assert.deepEqual(verifyPiWorkerMessage(secret, signPiWorkerMessage(secret, message)), message);
 });
+
+test("Standby Pi worker pool pre-boots an idle worker and disposes it cleanly", async () => {
+	const { enablePiWorkerPool, disposePiWorkerPool, getPiWorkerPoolStats } = await import("../dist/agent/pi-worker-host.js");
+	try {
+		enablePiWorkerPool();
+		const deadline = Date.now() + 10_000;
+		while (getPiWorkerPoolStats().ready < 1 && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 40));
+		}
+		const warmed = getPiWorkerPoolStats();
+		assert.equal(warmed.enabled, true);
+		assert.equal(warmed.ready, 1, "standby pool must pre-boot one warm worker");
+	} finally {
+		disposePiWorkerPool();
+	}
+	const after = getPiWorkerPoolStats();
+	assert.equal(after.enabled, false);
+	assert.equal(after.ready, 0);
+	assert.equal(after.booting, 0);
+}, 15_000);

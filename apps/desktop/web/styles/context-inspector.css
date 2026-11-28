@@ -6,9 +6,9 @@
 	justify-content: space-between;
 	gap: 8px;
 	flex: 0 0 auto;
-	min-height: 54px;
-	padding: 10px 12px;
-	border-bottom: 1px solid var(--border);
+	min-height: 52px;
+	padding: 8px 12px;
+	border-bottom: 1px solid var(--border-subtle, var(--border));
 	box-sizing: border-box;
 }
 
@@ -25,14 +25,23 @@
 	font: inherit;
 	color: inherit;
 	cursor: pointer;
+	transition:
+		background-color var(--anim-fast, 140ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+		border-color var(--anim-fast, 140ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+		color var(--anim-fast, 140ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+		transform 100ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.pa-inspector-sidebar button:active:not(:disabled) {
+	transform: scale(0.985);
 }
 
 .pa-inspector-sidebar .pa-inspector-tab {
 	border: 0;
-	border-radius: 7px;
+	border-radius: var(--radius-sm, 8px);
 	background: transparent;
-	padding: 7px 9px;
-	min-height: 32px;
+	padding: 6px 10px;
+	min-height: 30px;
 	font-size: 12px;
 	font-weight: 500;
 	white-space: nowrap;
@@ -42,6 +51,7 @@
 .pa-inspector-sidebar .pa-inspector-tab.active {
 	background: var(--accent-soft);
 	color: var(--accent);
+	font-weight: 600;
 }
 
 .pa-inspector-sidebar .pa-inspector-icon-btn {
@@ -50,17 +60,22 @@
 	justify-content: center;
 	flex: 0 0 28px;
 	width: 28px;
-	height: 32px;
+	height: 28px;
 	padding: 0;
 	border: 0;
-	border-radius: 7px;
+	border-radius: var(--radius-xs, 6px);
 	background: transparent;
 	color: var(--text-secondary);
 }
 
 .pa-inspector-sidebar button:hover {
-	background: var(--bg-muted);
+	background: var(--bg-hover, var(--bg-muted));
 	color: var(--text);
+}
+
+.pa-inspector-sidebar .pa-inspector-tab.active:hover {
+	background: var(--accent-soft);
+	color: var(--accent);
 }
 
 .pa-inspector-sidebar button:focus-visible {
@@ -116,10 +131,16 @@
 .pa-inspector-sidebar .pa-activity-link-card {
 	min-width: 0;
 	border: 1px solid var(--border);
-	border-radius: 10px;
-	background: var(--bg);
-	padding: 11px;
+	border-radius: var(--radius, 10px);
+	background: var(--bg-elevated, var(--bg));
+	padding: 11px 12px;
 	box-sizing: border-box;
+}
+
+.pa-inspector-sidebar .pa-project-card:hover,
+.pa-inspector-sidebar .pa-activity-link-card:hover {
+	background: var(--bg-hover, var(--bg-muted));
+	border-color: var(--border-strong, var(--border));
 }
 
 .pa-inspector-sidebar .pa-goal-title,

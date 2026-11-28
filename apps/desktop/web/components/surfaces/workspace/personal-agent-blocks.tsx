@@ -19,25 +19,17 @@ import {
 	Zap,
 } from "../../icons.tsx";
 import { MarkdownText } from "../../../lib/markdown";
+import { Badge } from "@/components/ui/notchset/badge";
 
 /**
  * 5.1 Context Reconstruction Card
  * 用户无需重新解释昨天发生的事情，智能体自动恢复长程目标与上下文上下文。
  */
 export function ContextReconstructionCard({
-	goalTitle = "OpenPI Personal Agent OS",
-	progress = 72,
-	completedSteps = [
-		"User Model (用户画像)",
-		"Memory (记忆系统)",
-		"Goal (目标管理)",
-		"Decision (决策引擎)",
-	],
-	nextSteps = [
-		"Reliability (可靠性层)",
-		"Resource Budget (资源配额)",
-		"Learning Attribution (学习归因)",
-	],
+	goalTitle = "",
+	progress = 0,
+	completedSteps = [],
+	nextSteps = [],
 	onNextClick,
 }: {
 	goalTitle?: string;
@@ -287,7 +279,7 @@ export function AgentOutcomeCard({
 							width: "22px",
 							height: "22px",
 							borderRadius: "6px",
-							background: "linear-gradient(135deg, #f97316 0%, #ea580c 100%)",
+							background: "var(--accent)",
 							display: "flex",
 							alignItems: "center",
 							justifyContent: "center",
@@ -467,8 +459,8 @@ export function AgentOutcomeCard({
 					}}
 				>
 					<div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-						<Sparkles size={13} color="#f97316" />
-						<span style={{ fontSize: "11px", fontWeight: 700, color: "#f97316", textTransform: "uppercase" }}>
+						<Sparkles size={13} color="var(--accent)" />
+						<span style={{ fontSize: "11px", fontWeight: 700, color: "var(--accent)", textTransform: "uppercase" }}>
 							PROPOSAL & DECISION · 智能体提议待裁决
 						</span>
 					</div>
@@ -488,12 +480,12 @@ export function AgentOutcomeCard({
 										fontSize: "12px",
 										fontWeight: opt.primary ? 600 : 400,
 										background: opt.primary
-											? "linear-gradient(135deg, #f97316 0%, #ea580c 100%)"
+											? "var(--accent)"
 											: "rgba(255, 255, 255, 0.05)",
 										color: opt.primary ? "#fff" : "#cbd5e1",
 										border: opt.primary ? "none" : "1px solid rgba(255, 255, 255, 0.1)",
 										cursor: "pointer",
-										boxShadow: opt.primary ? "0 2px 8px rgba(249, 115, 22, 0.35)" : "none",
+										boxShadow: opt.primary ? "0 2px 8px var(--accent-soft)" : "none",
 										transition: "all 0.15s ease",
 									}}
 									onMouseEnter={(e) => {
@@ -611,11 +603,11 @@ export function parseAnswerBrief(rawText: string): AnswerBrief | null {
 }
 
 
-const BRIEF_STATUS_META: Record<AnswerBrief["status"], { label: string; color: string }> = {
-	done: { label: "已完成", color: "var(--ok, #10b981)" },
-	working: { label: "进行中", color: "var(--accent, #2563eb)" },
-	confirm: { label: "待确认", color: "var(--warn, #f59e0b)" },
-	blocked: { label: "受阻", color: "var(--danger, #ef4444)" },
+const BRIEF_STATUS_META: Record<AnswerBrief["status"], { label: string; tone: "ready" | "running" | "attention" | "review" }> = {
+	done: { label: "已完成", tone: "ready" },
+	working: { label: "进行中", tone: "running" },
+	confirm: { label: "待确认", tone: "attention" },
+	blocked: { label: "受阻", tone: "attention" },
 };
 
 /**
@@ -634,67 +626,26 @@ export function AnswerBriefCard({
 
 	return (
 		<div
-			className="pa-answer-brief"
-			style={{
-				display: "flex",
-				flexDirection: "column",
-				gap: 12,
-				margin: "4px 0 12px",
-				padding: "14px 16px",
-				background: "var(--bg-elevated)",
-				border: "1px solid var(--border)",
-				borderRadius: 12,
-				boxShadow: "var(--shadow-soft)",
-			}}
+			data-notchset
+			className="mb-3 flex flex-col gap-3 border border-solid border-[var(--notchset-rule)] bg-[var(--notchset-tool)] p-4 text-foreground"
 		>
-			<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-				<Sparkles size={13} style={{ color: "var(--accent)" }} />
-				<span
-					style={{
-						fontSize: 11.5,
-						fontWeight: 700,
-						color: "var(--text-secondary)",
-						letterSpacing: "0.04em",
-					}}
-				>
-					结论
-				</span>
-				<span
-					style={{
-						marginLeft: "auto",
-						fontSize: 11,
-						fontWeight: 600,
-						padding: "1px 8px",
-						borderRadius: 999,
-						color: meta.color,
-						border: `1px solid ${meta.color}`,
-						background: "var(--bg-muted)",
-					}}
-				>
-					● {meta.label}
+			<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+				<Badge variant="outline">ANSWER</Badge>
+				<span className="font-mono text-[10px] tracking-[0.14em] text-muted-foreground">结论简报</span>
+				<span className="ms-auto">
+					<Badge tone={meta.tone}>{meta.label}</Badge>
 				</span>
 			</div>
 
-			{brief.tldr && (
-				<div style={{ fontSize: 14, fontWeight: 600, color: "var(--text)", lineHeight: 1.55 }}>
-					{brief.tldr}
-				</div>
-			)}
+			{brief.tldr && <div className="text-[14px] leading-relaxed font-semibold">{brief.tldr}</div>}
 
 			{brief.points.length > 0 && (
-				<div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+				<div className="flex flex-col gap-1.5">
 					{brief.points.map((p, i) => (
-						<div
-							key={i}
-							style={{
-								display: "flex",
-								gap: 8,
-								fontSize: 12.5,
-								color: "var(--text-secondary)",
-								lineHeight: 1.5,
-							}}
-						>
-							<span style={{ color: "var(--accent)", flexShrink: 0 }}>•</span>
+						<div key={i} className="flex gap-2 text-[12.5px] leading-relaxed text-muted-foreground">
+							<span className="flex-none font-mono text-[10px] text-[var(--nb-signal-text)]">
+								{String(i + 1).padStart(2, "0")}
+							</span>
 							<span>{p}</span>
 						</div>
 					))}
@@ -702,22 +653,14 @@ export function AnswerBriefCard({
 			)}
 
 			{brief.suggestions.length > 0 && (
-				<div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-					<span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>建议：</span>
+				<div className="flex flex-wrap items-center gap-2">
+					<span className="font-mono text-[10px] tracking-[0.1em] text-muted-foreground">NEXT</span>
 					{brief.suggestions.map((s, i) => (
 						<button
 							key={i}
 							type="button"
 							onClick={() => onSuggestion?.(s)}
-							style={{
-								fontSize: 11.5,
-								padding: "3px 10px",
-								borderRadius: 999,
-								border: "1px solid var(--border)",
-								background: "var(--accent-soft)",
-								color: "var(--accent)",
-								cursor: "pointer",
-							}}
+							className="cursor-pointer border border-solid border-border px-2.5 py-1 font-mono text-[10px] tracking-[0.08em] text-foreground uppercase transition-colors hover:border-foreground hover:bg-accent"
 						>
 							{s}
 						</button>
@@ -726,38 +669,32 @@ export function AnswerBriefCard({
 			)}
 
 			{brief.body && (
-				<div>
+				<div className="border-t border-solid border-border pt-2.5">
 					<button
 						type="button"
 						onClick={() => setExpanded((v) => !v)}
-						style={{
-							display: "inline-flex",
-							alignItems: "center",
-							gap: 6,
-							fontSize: 11.5,
-							color: "var(--text-muted)",
-							background: "transparent",
-							border: "none",
-							cursor: "pointer",
-							padding: 0,
-						}}
+						className="flex cursor-pointer items-center gap-1.5 bg-transparent p-0 font-mono text-[10px] tracking-[0.1em] text-muted-foreground uppercase transition-colors hover:text-foreground"
 					>
 						<ChevronDown
 							size={12}
-							style={{
-								transform: expanded ? "rotate(180deg)" : "none",
-								transition: "transform 0.15s ease",
-							}}
+							className="transition-transform duration-200"
+							style={{ transform: expanded ? "rotate(180deg)" : "none" }}
 						/>
 						{expanded ? "收起完整回答" : "展开完整回答"}
 					</button>
 					{expanded && (
+						// The card is a [data-notchset] scope, which remaps --accent to
+						// the Notchset palette. The legacy Markdown pipeline colours
+						// inline code with var(--accent), so restore the app's own value
+						// for the body only.
 						<div
-							style={{
-								marginTop: 10,
-								paddingTop: 10,
-								borderTop: "1px solid var(--border-subtle)",
-							}}
+							className="mt-2.5"
+							style={
+								{
+									"--accent": "var(--app-accent)",
+									"--accent-soft": "var(--app-accent-soft)",
+								} as React.CSSProperties
+							}
 						>
 							<MarkdownText text={brief.body} />
 						</div>
@@ -804,14 +741,14 @@ export function AgentPresenceCard({
 	weather?: string;
 	dateText?: string;
 	activity: AgentActivityItem[];
-	bubble?: { text: string; detail?: string; tone?: "info" | "warn" };
+	bubble?: { text: string; detail?: string; tone: "info" | "warn" };
 }) {
 	const [open, setOpen] = useState(true);
 	const meta = PRESENCE_META[status];
 
 	return (
 		<div className={`pa-presence${open ? " open" : ""}`}>
-			<div className="pa-presence-head" data-tauri-drag-region>
+			<div className="pa-presence-head">
 				<div className={`pa-orb pa-orb-${status}`}>
 					<span className="pa-orb-core" />
 					<span className="pa-orb-ring" />
@@ -855,7 +792,7 @@ export function AgentPresenceCard({
 			</div>
 
 			{bubble && (
-				<div className={`pa-bubble pa-bubble-${bubble.tone ?? "info"}`}>
+				<div className={`pa-bubble pa-bubble-${bubble.tone}`}>
 					<span className="pa-bubble-icon">
 						<Zap size={13} />
 					</span>

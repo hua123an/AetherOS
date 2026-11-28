@@ -9,6 +9,8 @@ export type SessionInfo = {
 	model?: string;
 	thinkingLevel?: string;
 	inMemory?: boolean;
+	/** Internal ephemeral subagent session (e.g. swarm worker); hidden from user project/chat lists. */
+	ephemeral?: boolean;
 	running: boolean;
 	dispatching: boolean;
 	createdAt: string;
@@ -23,6 +25,7 @@ export type ClientRequest =
 	| { type: "stop_session"; id: string; sessionId: string }
 	| { type: "delete_session"; id: string; sessionId: string }
 	| { type: "rename_session"; id: string; sessionId: string; name: string }
+	| { type: "fork_session"; id: string; sourceSessionId: string; upToEntryId?: string; excludeTarget?: boolean; name?: string }
 	| { type: "update_session_workspace"; id: string; sessionId: string; cwd: string }
 	| { type: "subscribe"; id: string; sessionId: string }
 	| { type: "unsubscribe"; id: string; sessionId: string }
@@ -67,6 +70,9 @@ export function parseClientRequest(value: unknown): ClientRequest {
 		case "rename_session":
 			requireString("sessionId");
 			requireString("name");
+			return request as ClientRequest;
+		case "fork_session":
+			requireString("sourceSessionId");
 			return request as ClientRequest;
 		case "update_session_workspace":
 			requireString("sessionId");

@@ -2,9 +2,17 @@ import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { Type, type TSchema } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { runPiTurnInProcess, respondToPiUi, type PiTurnOptions } from "./pi.js";
-import { signPiWorkerMessage, verifyPiWorkerMessage, type PiWorkerMessage } from "./pi-worker-protocol.js";
+import {
+	createWarmInteractivePiSession,
+	runPiTurnInProcess,
+	respondToPiUi,
+	type PiTurnOptions,
+	type WarmInteractivePiSessionHandle,
+} from "./pi.js";
+import { signPiWorkerMessage, verifyPiWorkerMessage, type PiWorkerMessage, type PiWorkerToolDescriptor } from "./pi-worker-protocol.js";
 import { installProviderStreamTrace } from "../provider-stream-trace.js";
+import { disposeSemanticEncoder, wasSemanticEncoderLoaded } from "../semantic-memory.js";
+import "./browser-tools.js";
 
 // Model fetches happen in the isolated worker process, not in the daemon host.
 // Install the opt-in recorder here so real Pi provider calls produce the same
@@ -16,10 +24,41 @@ let secret = "";
 let sessionId = "";
 let nextId = 0;
 let currentSession: import("@earendil-works/pi-coding-agent").AgentSession | undefined;
+let warmSession: WarmInteractivePiSessionHandle | undefined;
 let controller: AbortController | undefined;
 const pending = new Map<string, { resolve: (message: PiWorkerMessage) => void; reject: (error: Error) => void; onUpdate?: (update: unknown) => void }>();
 const uiRequests = new Map<string, string>();
-lines.on("close", () => controller?.abort(new Error("Pi worker parent process exited")));
+
+async function cleanupWarmAndExit(code = 0): Promise<void> {
+	const handle = warmSession;
+	warmSession = undefined;
+	currentSession = undefined;
+	if (handle) {
+		await handle.dispose().catch(() => undefined);
+	}
+	if (process.platform === "darwin" && wasSemanticEncoderLoaded()) {
+		await disposeSemanticEncoder().catch(() => undefined);
+		process.removeAllListeners("SIGTERM");
+		process.kill(process.pid, "SIGTERM");
+		return;
+	}
+	process.exit(code);
+}
+
+lines.on("close", () => {
+	controller?.abort(new Error("Pi worker parent process exited"));
+	const handle = warmSession;
+	warmSession = undefined;
+	if (handle) {
+		void handle.dispose().catch(() => undefined);
+	}
+	if (process.platform === "darwin" && wasSemanticEncoderLoaded()) {
+		void disposeSemanticEncoder().finally(() => {
+			process.removeAllListeners("SIGTERM");
+			process.kill(process.pid, "SIGTERM");
+		});
+	}
+});
 
 function send(message: PiWorkerMessage): void {
 	if (!secret || !process.stdout.writable) return;
@@ -33,59 +72,154 @@ function request(make: (id: string) => PiWorkerMessage, onUpdate?: (update: unkn
 }
 
 function settleRequest(requestId: string, message: PiWorkerMessage): void {
-	const request = pending.get(requestId);
-	if (!request) return;
-	if (message.type === "tool_update") { request.onUpdate?.(message.update); return; }
+	const req = pending.get(requestId);
+	if (!req) return;
+	if (message.type === "tool_update") { req.onUpdate?.(message.update); return; }
 	pending.delete(requestId);
-	if ((message.type === "tool_result" || message.type === "checkpoint_result" || message.type === "session_control_result") && message.error) request.reject(new Error(message.error));
-	else if (message.type === "tool_result" && message.error) request.reject(new Error(message.error));
-	else request.resolve(message);
+	if ((message.type === "tool_result" || message.type === "checkpoint_result" || message.type === "session_control_result") && message.error) req.reject(new Error(message.error));
+	else if (message.type === "tool_result" && message.error) req.reject(new Error(message.error));
+	else req.resolve(message);
 }
 
-async function start(message: Extract<PiWorkerMessage, { type: "start" }>): Promise<void> {
-	secret = message.secret;
-	const options = message.options as unknown as PiTurnOptions;
-	sessionId = options.uiSessionId ?? randomUUID();
-	controller = new AbortController();
-	const tools: ToolDefinition[] = message.tools.map((descriptor) => ({
+function buildProxyTools(descriptors: PiWorkerToolDescriptor[]): ToolDefinition[] {
+	return descriptors.map((descriptor) => ({
 		...descriptor,
+		...(descriptor.exposure ? { exposure: descriptor.exposure } : {}),
+		...(descriptor.namespace ? { namespace: descriptor.namespace } : {}),
 		parameters: Type.Unsafe(descriptor.parameters as TSchema),
-		execute: async (toolCallId: string, params: unknown, signal?: AbortSignal, onUpdate?: (update: unknown) => void) => {
+		execute: async (toolCallId: string, params: unknown, _signal?: AbortSignal, onUpdate?: (update: unknown) => void) => {
 			const response = await request((requestId) => ({ id: requestId, type: "tool_call", requestId, toolName: descriptor.name, toolCallId, params }), onUpdate);
 			if (response.type !== "tool_result") throw new Error("Invalid Pi worker tool result");
 			return response.result as Awaited<ReturnType<ToolDefinition["execute"]>>;
 		},
 	} as ToolDefinition));
+}
+
+function buildTurnCallbacks(activeSignal: AbortSignal) {
+	return {
+		signal: activeSignal,
+		onMandateReady: (mandateId: string) => send({ id: String(++nextId), type: "mandate", mandateId }),
+		requestToolApproval: async (approval: Parameters<NonNullable<PiTurnOptions["requestToolApproval"]>>[0]) => {
+			const response = await request((requestId) => ({ id: requestId, type: "approval_request", requestId, request: approval as unknown as Record<string, unknown> }));
+			return response.type === "approval_result" && response.approved;
+		},
+		onSession: (session: import("@earendil-works/pi-coding-agent").AgentSession) => {
+			currentSession = session;
+			send({ id: String(++nextId), type: "ready", pid: process.pid });
+		},
+		onEvent: (event: unknown) => send({ id: String(++nextId), type: "event", event }),
+		onUsage: (usage: unknown) => send({ id: String(++nextId), type: "usage", usage }),
+		onMcpServerState: (state: { scope: string; digest: string; connectionId: string; state: { name: string; status: string; toolCount: number; toolNames: string[]; error?: string } }) =>
+			send({ id: String(++nextId), type: "mcp_state", ...state }),
+		onUiRequest: (event: unknown) => {
+			const eventId = event && typeof event === "object" && typeof (event as Record<string, unknown>).id === "string"
+				? String((event as Record<string, unknown>).id)
+				: randomUUID();
+			const requestId = `ui-${eventId}`;
+			uiRequests.set(requestId, eventId);
+			send({ id: requestId, type: "ui_request", requestId, event });
+		},
+		onCheckpointMessage: async (msg: unknown) => {
+			const response = await request((id) => ({ id, type: "checkpoint", message: msg }));
+			if (response.type !== "checkpoint_result") throw new Error("Invalid Pi worker checkpoint acknowledgement");
+		},
+	};
+}
+
+function clearTurnPendingRequests(): void {
+	for (const [, req] of pending) req.reject(new Error("Pi worker turn ended"));
+	pending.clear();
+	uiRequests.clear();
+}
+
+async function start(message: Extract<PiWorkerMessage, { type: "start" }>): Promise<void> {
+	secret = message.secret;
+	const options = message.options as unknown as PiTurnOptions;
+	if (typeof options.cwd === "string" && options.cwd) {
+		try { process.chdir(options.cwd); } catch { /* standby worker keeps default cwd if target does not exist */ }
+	}
+	sessionId = options.uiSessionId ?? randomUUID();
+	controller = new AbortController();
+	const tools = buildProxyTools(message.tools);
+	const callbacks = buildTurnCallbacks(controller.signal);
+
+	if (message.keepWarm) {
+		try {
+			const handle = await createWarmInteractivePiSession({
+				...options,
+				tools,
+				workerChild: true,
+				...callbacks,
+				onIdleEvent: (event) => send({ id: String(++nextId), type: "idle_event", event }),
+			});
+			warmSession = handle;
+			currentSession = handle.session;
+			const result = await handle.runTurn({
+				...options,
+				tools,
+				workerChild: true,
+				...callbacks,
+			});
+			if (handle.hasIsolatedExtensions) {
+				// Do not keep isolated third-party extension child processes idling between turns.
+				warmSession = undefined;
+				currentSession = undefined;
+				await handle.dispose().catch(() => undefined);
+				send({ id: String(++nextId), type: "completed", result });
+			} else {
+				send({ id: String(++nextId), type: "turn_completed", result, historyLength: result.historyLength });
+			}
+		} catch (error) {
+			const handle = warmSession;
+			warmSession = undefined;
+			currentSession = undefined;
+			await handle?.dispose().catch(() => undefined);
+			send({ id: String(++nextId), type: "failed", error: error instanceof Error ? error.message : String(error) });
+		} finally {
+			clearTurnPendingRequests();
+		}
+		return;
+	}
+
 	try {
-		const result = await runPiTurnInProcess({ ...options, tools, workerChild: true, signal: controller.signal,
-			onMandateReady: (mandateId) => send({ id: String(++nextId), type: "mandate", mandateId }),
-			requestToolApproval: async (approval) => {
-				const response = await request((requestId) => ({ id: requestId, type: "approval_request", requestId, request: approval as unknown as Record<string, unknown> }));
-				return response.type === "approval_result" && response.approved;
-			},
-			onSession: (session) => {
-				currentSession = session;
-				send({ id: String(++nextId), type: "ready", pid: process.pid });
-			},
-			onEvent: (event) => send({ id: String(++nextId), type: "event", event }),
-			onUsage: (usage) => send({ id: String(++nextId), type: "usage", usage }),
-			onMcpServerState: (state) => send({ id: String(++nextId), type: "mcp_state", ...state }),
-			onUiRequest: (event) => {
-				const eventId = event && typeof event === "object" && typeof (event as Record<string, unknown>).id === "string" ? String((event as Record<string, unknown>).id) : randomUUID();
-				const requestId = `ui-${eventId}`; uiRequests.set(requestId, eventId);
-				send({ id: requestId, type: "ui_request", requestId, event });
-			},
-			onCheckpointMessage: async (message) => {
-				const response = await request((id) => ({ id, type: "checkpoint", message }));
-				if (response.type !== "checkpoint_result") throw new Error("Invalid Pi worker checkpoint acknowledgement");
-			},
+		const result = await runPiTurnInProcess({
+			...options,
+			tools,
+			workerChild: true,
+			...callbacks,
 		});
 		send({ id: String(++nextId), type: "completed", result });
 	} catch (error) {
 		send({ id: String(++nextId), type: "failed", error: error instanceof Error ? error.message : String(error) });
 	} finally {
-		for (const [id, request] of pending) request.reject(new Error("Pi worker turn ended"));
-		pending.clear();
+		clearTurnPendingRequests();
+	}
+}
+
+async function runNextTurn(message: Extract<PiWorkerMessage, { type: "next_turn" }>): Promise<void> {
+	const handle = warmSession;
+	if (!handle) {
+		send({ id: String(++nextId), type: "failed", error: "Warm Pi session is no longer available" });
+		return;
+	}
+	const options = message.options as unknown as PiTurnOptions;
+	controller = new AbortController();
+	const callbacks = buildTurnCallbacks(controller.signal);
+	try {
+		const result = await handle.runTurn({
+			...options,
+			tools: [],
+			workerChild: true,
+			...callbacks,
+		});
+		send({ id: String(++nextId), type: "turn_completed", result, historyLength: result.historyLength });
+	} catch (error) {
+		warmSession = undefined;
+		currentSession = undefined;
+		await handle.dispose().catch(() => undefined);
+		send({ id: String(++nextId), type: "failed", error: error instanceof Error ? error.message : String(error) });
+	} finally {
+		clearTurnPendingRequests();
 	}
 }
 
@@ -100,6 +234,8 @@ lines.on("line", async (line) => {
 	const message = verifyPiWorkerMessage(secret, raw);
 	if (!message) return;
 	if (message.type === "start") { void start(message); return; }
+	if (message.type === "next_turn") { void runNextTurn(message); return; }
+	if (message.type === "dispose") { void cleanupWarmAndExit(0); return; }
 	if (message.type === "cancel") { controller?.abort(new Error("Pi worker cancelled by host")); return; }
 	if (message.type === "tool_result" || message.type === "tool_update" || message.type === "approval_result" || message.type === "checkpoint_result") { settleRequest(message.requestId, message); return; }
 	if (message.type === "ui_result") {
@@ -110,7 +246,9 @@ lines.on("line", async (line) => {
 	if (message.type === "session_control") {
 		try {
 			if (!currentSession) throw new Error("Pi session is not ready");
-			if (message.action === "set_model") {
+			if (message.action === "get_follow_up_count") {
+				send({ id: String(++nextId), type: "session_control_result", requestId: message.id, pendingFollowUps: currentSession.getFollowUpMessages().length });
+			} else if (message.action === "set_model") {
 				const [providerId, ...modelParts] = message.value.split("/"); const modelId = modelParts.join("/");
 				const model = providerId && modelId ? currentSession.modelRuntime.getModel(providerId, modelId) : undefined;
 				if (!model) throw new Error(`Pi model not found: ${message.value}`);
@@ -129,3 +267,8 @@ lines.on("line", async (line) => {
 		} catch (error) { send({ id: String(++nextId), type: "session_control_result", requestId: message.id, error: error instanceof Error ? error.message : String(error) }); }
 	}
 });
+
+// Signal the parent standby pool once all ESM imports are warm and ready for instant turn dispatch.
+if (process.env.AETHER_PI_WORKER_STANDBY === "1" && process.stdout.writable) {
+	process.stdout.write(`${JSON.stringify({ type: "standby_ready", pid: process.pid })}\n`);
+}

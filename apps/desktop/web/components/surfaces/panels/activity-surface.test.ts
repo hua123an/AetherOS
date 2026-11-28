@@ -4,12 +4,17 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { ActivitySurface } from "./activity-surface";
 import type { TaskRun } from "../../../types";
+import { setAgentOSRuntimeSnapshot } from "../../../lib/agent-os";
 
 const noop = () => {};
+function renderActivity(runs: TaskRun[] = []) {
+	setAgentOSRuntimeSnapshot({ daemonRunning: true, instances: [], tasks: [], runs, health: {} });
+	return renderToStaticMarkup(createElement(ActivitySurface, { onRefresh: noop }));
+}
 
 describe("ActivitySurface causal timeline", () => {
 	it("renders the real chain, never the old hardcoded demo events", () => {
-		const html = renderToStaticMarkup(createElement(ActivitySurface, { onRefresh: noop }));
+		const html = renderActivity();
 		expect(html).toContain("Agent Causal Chain");
 		// 旧演示数据（写死的三条因果事件）必须彻底消失
 		expect(html).not.toContain("溯源完整");
@@ -26,9 +31,7 @@ describe("ActivitySurface causal timeline", () => {
 			createdAt: "2026-10-11T13:00:00.000Z",
 			result: "构建通过",
 		};
-		const html = renderToStaticMarkup(
-			createElement(ActivitySurface, { onRefresh: noop, taskRuns: [run] }),
-		);
+		const html = renderActivity([run]);
 		expect(html).toContain("任务运行 · succeeded");
 		expect(html).toContain("构建通过");
 		expect(html).toContain("✓ 已记录");
@@ -45,11 +48,7 @@ describe("ActivitySurface causal timeline", () => {
 				id: "other-run", taskId: "other-task", status: "failed", trigger: "scheduled",
 				createdAt: "2026-10-11T14:00:00.000Z", error: "网络错误",
 			};
-			const html = renderToStaticMarkup(
-				createElement(ActivitySurface, {
-					onRefresh: noop, taskRuns: [selectedRun], allTaskRuns: [selectedRun, otherRun],
-				}),
-			);
+			const html = renderActivity([selectedRun, otherRun]);
 			expect(html).toContain("任务 selected-task");
 			expect(html).toContain("任务 other-task");
 		});
@@ -59,9 +58,7 @@ describe("ActivitySurface causal timeline", () => {
 				{ id: "run-a", taskId: "task-a", status: "succeeded", trigger: "scheduled", createdAt: "2026-10-11T13:00:00.000Z" },
 				{ id: "run-b", taskId: "task-b", status: "running", trigger: "manual", createdAt: "2026-10-11T14:00:00.000Z" },
 			];
-			const html = renderToStaticMarkup(
-				createElement(ActivitySurface, { onRefresh: noop, taskRuns: [], allTaskRuns: allRuns }),
-			);
+			const html = renderActivity(allRuns);
 			expect(html).toContain("任务 task-a");
 			expect(html).toContain("任务 task-b");
 		});
@@ -75,9 +72,10 @@ describe("ActivitySurface causal timeline", () => {
 
 
 describe("App activity/task data wiring", () => {
-it("passes all snapshot runs only to the activity overview and keeps task detail filtered", () => {
+it("publishes the daemon snapshot to the shared OS tree and keeps task detail filtered", () => {
 const app = readFileSync(new URL("../../../App.tsx", import.meta.url), "utf8");
-expect(app).toMatch(/<ActivitySurface[\s\S]*?allTaskRuns=\{snapshot\.runs\}/);
+expect(app).toMatch(/setAgentOSRuntimeSnapshot\(snapshot\)/);
+expect(app).not.toMatch(/<ActivitySurface[\s\S]*?allTaskRuns=/);
 expect(app).toMatch(/<TasksSurface[\s\S]*?taskRuns=\{taskRuns\}/);
 expect(app).toMatch(/const taskRuns = \(selectedTaskId[\s\S]*?snapshot\.runs\.filter/);
 });

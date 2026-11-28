@@ -150,12 +150,11 @@ export const FilePreviewDialog: FC<FilePreviewDialogProps> = ({ request, workspa
 	return (
 		<div
 			className="dialog-backdrop file-preview-backdrop"
-			style={{ zIndex: 9999 }}
-			onClick={(e) => {
+			onMouseDown={(e) => {
 				if (e.target === e.currentTarget) onClose();
 			}}
 		>
-			<div className="dialog file-preview-dialog">
+			<div className="dialog file-preview-dialog" role="dialog" aria-modal="true" aria-label={filename || "文件预览"}>
 				{/* Header */}
 				<div className="file-preview-header">
 					<div className="file-preview-title-wrap">

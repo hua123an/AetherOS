@@ -10,13 +10,13 @@ import { compactPiHistory } from "./pi.js";
  *
  * The switch has existed in Settings for a while but nothing read it, so histories only grew and
  * every turn shipped a bigger prompt — which is exactly what makes an upstream slow enough to look
- * dead. The trigger is prompt *characters* rather than tokens: the daemon never sees a trustworthy
- * token count before the request is sent, while characters are measurable and stable.
+ * dead. The budget combines model capacity with measured history characters and previous provider
+ * input usage. Previous cached input is included when estimating hidden prompt overhead.
  *
  * Compaction is best-effort: a failure logs and lets the turn proceed with the history it had.
  */
 
-/** ~50–60k tokens for mixed Chinese/English text; well inside the context of every model here. */
+/** Character fallback used when model context metadata is unavailable. */
 export const DEFAULT_AUTO_COMPACT_CHARS = 150_000;
 /** Pi refuses to compact at four turns or fewer, and a short chat does not need a summary. */
 const MIN_USER_TURNS = 5;
@@ -53,15 +53,51 @@ export function historyChars(history: readonly unknown[]): number {
 	return history.reduce<number>((total, message) => total + messageChars(message), 0);
 }
 
-export function autoCompactPlan(history: readonly unknown[], options: { thresholdChars?: number } = {}) {
+export type ContextBudgetOptions = {
+	thresholdChars?: number;
+	contextWindow?: number;
+	maxHistoryBytes?: number;
+	reserveTokens?: number;
+	prompt?: string;
+	modelId?: string;
+	providerId?: string;
+};
+
+/** Mixed-language estimate, including CJK text and tool JSON. */
+function estimatedTokens(chars: number): number { return Math.ceil(chars / 2); }
+
+export function autoCompactPlan(history: readonly unknown[], options: ContextBudgetOptions = {}) {
 	const chars = historyChars(history);
 	const userTurns = history.filter((message) => Boolean(message) && typeof message === "object" && (message as { role?: unknown }).role === "user").length;
-	const threshold = options.thresholdChars ?? DEFAULT_AUTO_COMPACT_CHARS;
+	const toolResults = history.filter((message) => Boolean(message) && typeof message === "object" && (message as { role?: unknown }).role === "toolResult").length;
+	let overheadTokens = 0;
+	let prefixChars = 0;
+	for (const message of history) {
+		const assistant = message as { role?: string; model?: string; provider?: string; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } } | null;
+		if (assistant?.role === "assistant" && assistant.usage
+			&& (!options.modelId || assistant.model === options.modelId)
+			&& (!options.providerId || assistant.provider === options.providerId)) {
+			const usage = assistant.usage;
+			const input = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+			if (Number.isFinite(input) && input > 0) overheadTokens = Math.max(overheadTokens, input - estimatedTokens(prefixChars));
+		}
+		prefixChars += messageChars(message);
+	}
+	const window = options.contextWindow;
+	const contextThreshold = window && Number.isFinite(window) && window > 0
+		? Math.max(0, Math.floor((window * 0.8 - Math.max(overheadTokens, window * 0.1)
+			- (options.reserveTokens ?? 8192) - estimatedTokens(options.prompt?.length ?? 0)) * 2))
+		: DEFAULT_AUTO_COMPACT_CHARS;
+	const threshold = Math.min(options.thresholdChars ?? contextThreshold, contextThreshold);
+	const bytes = Buffer.byteLength(JSON.stringify(history, (_key, value) =>
+		value && typeof value === "object" && value.type === "image" ? { type: "image" } : value), "utf8");
+	const byteLimit = options.maxHistoryBytes;
+	const bytePressure = byteLimit !== undefined && byteLimit > 0 && bytes + Buffer.byteLength(options.prompt ?? "", "utf8") > byteLimit;
+	const overBudget = chars > threshold || bytePressure;
 	return {
-		chars,
-		userTurns,
-		threshold,
-		needed: chars > threshold && userTurns > MIN_USER_TURNS,
+		chars, bytes, byteLimit, userTurns, toolResults, threshold, overheadTokens,
+		needed: overBudget && userTurns > MIN_USER_TURNS,
+		trimNeeded: overBudget && userTurns <= MIN_USER_TURNS && toolResults > 0,
 	};
 }
 
@@ -73,7 +109,7 @@ export async function autoCompactIfNeeded(
 	sessionId: string,
 	session: AutoCompactSession,
 	history: AgentMessage[],
-	options: { thresholdChars?: number; onEvent?: (event: Record<string, unknown>) => void } = {},
+	options: ContextBudgetOptions & { onEvent?: (event: Record<string, unknown>) => void } = {},
 ): Promise<AgentMessage[]> {
 	let enabled = true;
 	let configuredThreshold = options.thresholdChars;
@@ -88,10 +124,40 @@ export async function autoCompactIfNeeded(
 	}
 	if (!enabled) return history;
 
-	const plan = autoCompactPlan(history, configuredThreshold !== undefined ? { thresholdChars: configuredThreshold } : {});
-	if (!plan.needed) return history;
+	const config = await loadAetherPiModelConfig();
+	const candidates = config.providers.flatMap((provider) => provider.models
+		.filter((model) => model.id === session.model)
+		.map((model) => ({ providerId: provider.providerId, modelId: model.id })));
+	const reference = session.model
+		? parseModelReference(session.model, config.providers) ?? (candidates.length === 1 ? candidates[0] : undefined)
+		: config.defaultModel;
+	const provider = config.providers.find((entry) => entry.providerId === reference?.providerId);
+	const model = provider?.models.find((entry) => entry.id === reference?.modelId);
+	const plan = autoCompactPlan(history, {
+		...options,
+		contextWindow: model?.contextWindow,
+		maxHistoryBytes: model?.maxHistoryBytes,
+		reserveTokens: model?.maxTokens,
+		modelId: model?.id,
+		providerId: provider?.providerId,
+		...(configuredThreshold !== undefined ? { thresholdChars: configuredThreshold } : {}),
+	});
+	if (!plan.needed && !plan.trimNeeded) return history;
 
-	options.onEvent?.({ type: "compaction_started", chars: plan.chars, threshold: plan.threshold, auto: true });
+	// Few user turns (<= 5) bloated by dozens of bulky tool outputs: Pi's branch summarizer
+	// refuses to compact <= 4 user turns, so elide older tool payloads while preserving recent tail.
+	if (plan.trimNeeded) {
+		const targetChars = Math.max(1_000, Math.round(Math.min(plan.threshold * 0.75, plan.byteLimit ? plan.byteLimit / 4 : Infinity)));
+		const diet = trimLaneHistory(history, { maxChars: targetChars });
+		if (diet.elided > 0 && diet.after < diet.before) {
+			options.onEvent?.({ type: "compaction_finished", mode: "tool_trim", chars: diet.before, summaryChars: diet.after, elided: diet.elided, auto: true });
+			console.warn(`[auto-compact] ${sessionId}: tool-heavy session trimmed ${diet.before} → ${diet.after} chars (${diet.elided} elided, ${plan.userTurns} user turns, ${plan.toolResults} tool results)`);
+			return diet.history;
+		}
+		return history;
+	}
+
+	options.onEvent?.({ type: "compaction_started", chars: plan.chars, bytes: plan.bytes, byteLimit: plan.byteLimit, threshold: plan.threshold, auto: true });
 	try {
 		const config = await loadAetherPiModelConfig();
 		const model = session.model ? parseModelReference(session.model, config.providers) ?? session.model : undefined;

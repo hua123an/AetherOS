@@ -15,7 +15,7 @@ export const PersonaTab: FC = () => {
 	const [codeStyle, setCodeStyle] = useState("");
 
 	// Assistant persona fields
-	const [assistantName, setAssistantName] = useState("OpenPI 架构助手");
+	const [assistantName, setAssistantName] = useState("AetherOS 架构助手");
 	const [assistantRole, setAssistantRole] = useState("硬核结对工程师 / 交付参谋");
 	const [tone, setTone] = useState<"concise" | "professional" | "friendly" | "custom">("concise");
 	const [customTonePrompt, setCustomTonePrompt] = useState("");
@@ -66,7 +66,7 @@ export const PersonaTab: FC = () => {
 			setProfile(payload);
 			setSaveToast("人设与偏好已保存，即刻注入后续所有对话！");
 			setTimeout(() => setSaveToast(null), 3000);
-			window.dispatchEvent(new Event("openpi:profile-changed"));
+			window.dispatchEvent(new Event("aether:profile-changed"));
 		} catch (err) {
 			setSaveToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
 		} finally {
@@ -108,7 +108,7 @@ export const PersonaTab: FC = () => {
 						borderRadius: "12px",
 						background: saveToast.includes("失败") ? "rgba(239, 68, 68, 0.12)" : "rgba(34, 197, 94, 0.12)",
 						border: saveToast.includes("失败") ? "1px solid rgba(239, 68, 68, 0.3)" : "1px solid rgba(34, 197, 94, 0.3)",
-						color: saveToast.includes("失败") ? "var(--color-danger, #ef4444)" : "var(--color-success, #22c55e)",
+						color: saveToast.includes("失败") ? "var(--danger)" : "var(--ok)",
 						fontSize: "13px",
 						fontWeight: 500,
 					}}
@@ -242,7 +242,7 @@ export const PersonaTab: FC = () => {
 								id="assistant-name"
 								type="text"
 								className="persona-input"
-								placeholder="例如：OpenPI 架构助手"
+								placeholder="例如：AetherOS 架构助手"
 								value={assistantName}
 								onChange={(e) => setAssistantName(e.target.value)}
 							/>

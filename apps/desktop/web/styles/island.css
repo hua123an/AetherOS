@@ -1,11 +1,15 @@
-/* OpenPI Ambient Agent HUD — Adaptive Glass Floating Island */
+/* AetherOS Ambient Agent HUD — Adaptive Glass Floating Island */
 
 /* The HUD palette is derived from the active theme instead of being hardcoded,
    so the island follows every flavor (dark-warm, dark-oled, light-warm, …) and
-   any flavor added later, with no second palette to keep in sync. */
+   any flavor added later, with no second palette to keep in sync. Keep its
+   surfaces opaque: this clear NSWindow cannot reliably blur the desktop behind it. */
 :root {
-	--hud-canvas-bg: color-mix(in srgb, var(--glass-bg-elevated, var(--bg-elevated)) 93%, transparent);
-	--hud-pill-bg: color-mix(in srgb, var(--glass-bg, var(--bg-elevated)) 95%, transparent);
+	/* `island-mode` makes the page/glass tokens transparent so the NSWindow can
+	   float; the HUD itself must stay opaque. `--nb-card` is the theme's solid
+	   paper/card colour and is intentionally not overridden in island mode. */
+	--hud-canvas-bg: var(--nb-card, #f6f5f2);
+	--hud-pill-bg: var(--nb-card, #f6f5f2);
 	--hud-border: var(--border);
 	--hud-border-light: var(--border-subtle);
 	--hud-fg: var(--text);
@@ -29,8 +33,7 @@
 :root.dark,
 :root[data-theme="dark"],
 body.dark,
-.dark .island-root,
-:root[data-theme-flavor^="dark"] {
+.dark .island-root {
 	--hud-shadow-color: rgba(0, 0, 0, 0.5);
 }
 

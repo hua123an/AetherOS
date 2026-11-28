@@ -1,5 +1,6 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -10,6 +11,7 @@ import {
 	createFileSwarmStore,
 	createSwarmService,
 	createSwarmTools,
+	decideWake,
 	parseSwarmCommand,
 	renderSwarmBrief,
 	type SwarmMember,
@@ -27,9 +29,9 @@ import { isPiWorkerCapacityError } from "./safety-ops.js";
 import { adoptSwarmWorktree, allocateSwarmWorktree, discardSwarmWorktree, listSwarmAdoptions, listSwarmWorktrees } from "./swarm-worktree.js";
 import { loadAetherPiModelConfig, parseModelReference } from "./agent/model-config.js";
 import { runPiTurn } from "./agent/pi.js";
-import { appendAgentMessage, readAgentHistory } from "./journal.js";
+import { appendAgentMessage, deleteAgentHistory, readAgentHistory } from "./journal.js";
 import { dataDir } from "./paths.js";
-import { createSession, listSessions } from "./sessions.js";
+import { createSession, deleteSession, listSessions, touchSession } from "./sessions.js";
 
 /**
  * Swarm wiring for the node daemon.
@@ -46,9 +48,61 @@ type MemberIndex = { coordinator: string; name: string };
 
 const services = new Map<string, Promise<SwarmService>>();
 
+type SwarmSessionEventEmitter = (sessionId: string, event: unknown) => void;
+let sessionEventEmitter: SwarmSessionEventEmitter | undefined;
+
+/** Wire daemon session event broadcast so asynchronous coordinator summaries stream live into the chat UI. */
+export function setSwarmSessionEventEmitter(emitter: SwarmSessionEventEmitter | undefined): void {
+	sessionEventEmitter = emitter;
+}
+
+function forwardCoordinatorEvent(
+	sessionId: string,
+	event: AgentSessionEvent,
+	explicitOnEvent?: (event: AgentSessionEvent) => void,
+): void {
+	// Never expose the internal `[swarm]` summary prompt as a fake user bubble in the chat transcript.
+	if (
+		(event.type === "message_start" || event.type === "message_end")
+		&& event.message
+		&& typeof event.message === "object"
+		&& (event.message as { role?: unknown }).role === "user"
+	) {
+		return;
+	}
+	if (explicitOnEvent) explicitOnEvent(event);
+	else sessionEventEmitter?.(sessionId, event);
+}
+
 async function writeMemberIndex(conversationId: string, entry: MemberIndex): Promise<void> {
 	await mkdir(memberIndexDir(), { recursive: true });
 	await writeFile(join(memberIndexDir(), `${conversationId}.json`), `${JSON.stringify(entry)}\n`, "utf8");
+}
+
+/**
+ * Destroy an ephemeral swarm worker's persisted session, history, and clean worktree.
+ * Workers are temporary subagents ("用完即销毁"), never permanent projects or conversations.
+ */
+async function cleanupEphemeralWorker(
+	coordinator: string,
+	name: string,
+	conversationId: string,
+	options: { keepDirtyWorktree?: boolean } = {},
+): Promise<void> {
+	await deleteSession(conversationId).catch(() => undefined);
+	await deleteAgentHistory(conversationId).catch(() => undefined);
+	await rm(join(memberIndexDir(), `${conversationId}.json`), { force: true }).catch(() => undefined);
+	try {
+		const worktrees = await listSwarmWorktrees(coordinator);
+		const info = worktrees[name];
+		if (!info) return;
+		const hasChanges = info.dirty > 0 || info.ahead > 0;
+		if (!options.keepDirtyWorktree || !hasChanges) {
+			await discardSwarmWorktree(coordinator, name);
+		}
+	} catch {
+		// Best-effort cleanup; never fail coordinator delivery over worktree removal.
+	}
 }
 
 async function readMemberIndex(conversationId: string): Promise<MemberIndex | null> {
@@ -77,12 +131,43 @@ async function sessionById(sessionId: string) {
  * replaying a whole turn forever.
  */
 const SWARM_MEMBER_BUDGET = { maxDurationMs: 15 * 60_000, maxToolCalls: 80 };
+/** First retry after budget exhaustion: tight verification headroom + forced convergence. */
+const SWARM_WRAPUP_SOFT_BUDGET = { maxDurationMs: 5 * 60_000, maxToolCalls: 15 };
+/** Final retry after repeated budget exhaustion: board tools only, synthesize existing history and post. */
+const SWARM_WRAPUP_HARD_BUDGET = { maxDurationMs: 3 * 60_000, maxToolCalls: 6 };
 /** A summary turn only reads what the workers have already posted. */
-const SWARM_SUMMARY_BUDGET = { maxDurationMs: 60_000, maxToolCalls: 1 };
+const SWARM_SUMMARY_BUDGET = { maxDurationMs: 60_000, maxToolCalls: 1, maxTotalTokens: 64_000 };
+
+export type SwarmWrapUpMode = "none" | "soft" | "hard";
+
+/** Detect run-governance budget exhaustion errors so retries converge instead of restarting broad scans. */
+export function isSwarmBudgetError(lastError?: string | null): boolean {
+	if (!lastError) return false;
+	return /exceeded the .*(tool-call|time|token) budget|tool-call budget|time budget|token budget/i.test(lastError);
+}
+
+/**
+ * Escalate budget-exhausted worker retries into convergence mode:
+ * - retry #1 (`soft`): keep tools with a tight 15-call cap and instruct immediate wrap-up
+ * - retry #2+ (`hard`): strip exploration tools (board tools only, 6-call cap) so accumulated
+ *   findings in history are guaranteed to be synthesized and posted instead of lost on failure #3.
+ */
+export function resolveSwarmWrapUpMode(failures: number, lastError?: string | null): SwarmWrapUpMode {
+	if (failures <= 0 || !isSwarmBudgetError(lastError)) return "none";
+	return failures >= 2 ? "hard" : "soft";
+}
 
 async function laneModel(model?: string) {
 	return model ? parseModelReference(model, (await loadAetherPiModelConfig()).providers) ?? model : undefined;
 }
+/** Resolve a coordinator model for this phase without changing the conversation model. */
+export async function swarmCoordinatorModel(phase: "dispatch" | "review") {
+	const settings = await getAppSettings();
+	const configured = phase === "dispatch" ? settings.swarmDispatchModel : settings.swarmReviewModel;
+	if (typeof configured !== "string" || !configured.trim()) return undefined;
+	return laneModel(configured.trim());
+}
+
 /** Trim restored history while keeping the most recent complete exchanges. */
 function prepareLaneHistory(conversationId: string, history: AgentMessage[]): AgentMessage[] {
 	const diet = trimLaneHistory(history);
@@ -92,15 +177,36 @@ function prepareLaneHistory(conversationId: string, history: AgentMessage[]): Ag
 	return diet.history;
 }
 
-function renderDigest(posts: readonly SwarmPost[]): string {
+export function renderSwarmMemberDigest(
+	name: string,
+	posts: readonly SwarmPost[],
+	options: { wrapUpMode?: SwarmWrapUpMode; failures?: number; lastError?: string | null } = {},
+): string {
+	const wrapUpMode = options.wrapUpMode ?? "none";
 	const lines = posts.map((post) => `#${post.seq} ${post.agent}${post.channel ? ` (#${post.channel})` : ""}: ${post.text}`);
-	return [
-		`[swarm] ${posts.length} new board post(s). This is a shared board: reply with post_message, not with a private answer.`,
-		"",
-		...lines,
-		"",
-		"If a post names you, do the work and post the result. Name only the peer who acts next; do not broadcast.",
-	].join("\n");
+	const header: string[] = [
+		`[swarm] Your member name is ${name}. A board post addressed to @${name} is your assignment. Reply to the shared board using post_message before ending your turn.`,
+	];
+	if (wrapUpMode === "hard") {
+		header.push(
+			"",
+			`[URGENT WRAP-UP MODE — FINAL ATTEMPT] Your previous turns hit the execution budget (${options.lastError ?? "budget exceeded"}). All evidence you already gathered is preserved in your conversation history, and exploration tools are intentionally disabled for this final wrap-up turn. Do NOT attempt further scanning. Immediately synthesize everything you have confirmed so far (explicitly listing any unverified gaps) and call post_message to deliver your report to the shared board now, then end your turn.`,
+		);
+	} else if (wrapUpMode === "soft") {
+		header.push(
+			"",
+			`[WRAP-UP MODE — RETRY #${Math.max(1, options.failures ?? 1)}] Your previous turn hit the execution budget (${options.lastError ?? "budget exceeded"}). All findings from your prior tool calls are already in conversation history. Do NOT restart broad scanning or repeat earlier commands. Make at most 1–3 targeted checks only if strictly necessary (preferably 0), then immediately summarize your verified findings and call post_message to deliver your report to the shared board before ending your turn.`,
+		);
+	}
+	const footer: string[] = [
+		"If a post names you, do the work and post the result. Report results without @mentions and then finish. Use an @mention only for a genuinely new handoff requested by the coordinator.",
+	];
+	if (wrapUpMode === "none") {
+		footer.push(
+			`Execution budget: ${SWARM_MEMBER_BUDGET.maxToolCalls} tool calls max per wake. Combine related shell/file checks into concise batched commands rather than many tiny calls, and reserve headroom to call post_message with your structured findings well before hitting the limit.`,
+		);
+	}
+	return [...header, "", ...lines, "", ...footer].join("\n");
 }
 
 /**
@@ -131,32 +237,67 @@ async function runMemberTurn(input: { coordinator: string; name: string; convers
 	const service = await swarmService(input.coordinator);
 	const session = await sessionById(input.conversationId);
 	if (!session) throw new Error(`swarm member session is missing: ${input.conversationId}`);
-	beginActivity(input.conversationId, `被唤醒：${input.posts.length} 条新板报`);
+	const memberState = service.status().members.find((entry) => entry.name === input.name);
+	const failures = memberState?.failures ?? 0;
+	const lastError = memberState?.lastError ?? null;
+	const wrapUpMode = resolveSwarmWrapUpMode(failures, lastError);
+	beginActivity(
+		input.conversationId,
+		wrapUpMode === "hard"
+			? "预算耗尽：进入强制收尾交付"
+			: wrapUpMode === "soft"
+				? "预算触顶重试：收敛并交付报告"
+				: `被唤醒：${input.posts.length} 条新板报`,
+	);
 	const history = prepareLaneHistory(input.conversationId, await readAgentHistory(input.conversationId));
 	// Every wake is a new instruction, not a continuation: `continue()` resumes an unfinished turn
 	// and demands the transcript end on a user message, which is never true when a worker just
 	// finished one. The session history still carries over, so context survives between wakes.
-	const tools = [...(await createFilesystemCapabilityTools(session.cwd)), ...(await memberTools(input.conversationId))];
+	const boardTools = await memberTools(input.conversationId);
+	const tools = wrapUpMode === "hard"
+		? boardTools
+		: [...(await createFilesystemCapabilityTools(session.cwd)), ...boardTools];
+	const budget = wrapUpMode === "hard"
+		? SWARM_WRAPUP_HARD_BUDGET
+		: wrapUpMode === "soft"
+			? SWARM_WRAPUP_SOFT_BUDGET
+			: SWARM_MEMBER_BUDGET;
+	const headBefore = service.snapshot().head;
 	let outcome: "done" | "failed" | "capacity" = "done";
+	let failureError: unknown;
 	try {
-		await runPiTurn({
+		const result = await runPiTurn({
 			cwd: session.cwd,
-			prompt: renderDigest(input.posts),
+			prompt: renderSwarmMemberDigest(input.name, input.posts, { wrapUpMode, failures, lastError }),
 			model: await laneModel(session.model),
 			// Aether's current swarm topology is flat: every roster member is a child of its
 			// coordinator, and workers can only add siblings to that same roster.
 			agentDepth: 1,
 			history,
 			tools,
-			budget: SWARM_MEMBER_BUDGET,
+			budget,
 			continueFromCheckpoint: false,
-			codingMode: true,
+			codingMode: wrapUpMode !== "hard",
+			...(wrapUpMode === "hard" ? { providedToolsOnly: true, extensionsEnabled: false } : {}),
 			executionSource: "swarm_worker",
 			uiSessionId: input.conversationId,
 			onCheckpointMessage: async (message) => {
 				if (message.role !== "system") await appendAgentMessage(input.conversationId, message);
 			},
 		});
+		// Guard against silent work loss: if the worker completed a turn with text output but
+		// forgot to call `post_message`, publish its final text to the board before parking.
+		const postedByMember = service.snapshot().posts.some(
+			(post) => post.seq > headBefore && post.agent === input.name,
+		);
+		const fallbackText = result.text.trim();
+		if (!postedByMember && fallbackText) {
+			await service.post({
+				agent: input.name,
+				text: fallbackText.slice(0, 28_000),
+				notify: false,
+			});
+		}
 	} catch (error) {
 		if (isPiWorkerCapacityError(error)) {
 			// The turn never started. Keep the work, keep the lane healthy, and queue a retry.
@@ -164,14 +305,14 @@ async function runMemberTurn(input: { coordinator: string; name: string; convers
 			return;
 		}
 		outcome = "failed";
+		failureError = error;
 		throw error;
 	} finally {
 		// Success reads the board up to what was delivered; failure keeps the cursor so the same
 		// posts wake it again instead of silently dropping the work.
 		if (outcome === "capacity") {
-			await service.release(input.name, { capacity: true });
 			scheduleLaneRetry(input.coordinator, input.name);
-		} else if (outcome === "failed") await service.release(input.name);
+		} else if (outcome === "failed") await service.release(input.name, { error: failureError });
 		else await service.acknowledge(input.name);
 	}
 }
@@ -182,14 +323,26 @@ async function runMemberTurn(input: { coordinator: string; name: string; convers
  * The dispatch turn deliberately ends without waiting, so the reports arrive later and land here:
  * one turn that turns N board posts into the single answer the user asked for.
  */
-function renderCoordinatorSummary(posts: readonly SwarmPost[]): string {
+function renderCoordinatorSummary(
+	posts: readonly SwarmPost[],
+	request: string,
+	failedWorkers: ReadonlyArray<{ name: string; failures: number; lastError: string }> = [],
+): string {
 	return [
-		`[swarm] ${posts.length} 条 worker 回报已经到板上，现在给用户一份统一汇总：`,
+		"[swarm] 根据本轮派单和已收到的回报，直接交付用户要求的结果。",
+		request ? `用户请求：${request}` : "",
 		"",
 		...posts.map((post) => `#${post.seq} ${post.agent}${post.channel ? ` (#${post.channel})` : ""}: ${post.text}`),
+		...(failedWorkers.length > 0
+			? [
+				"",
+				"未完成成员状态：",
+				...failedWorkers.map((worker) => `- ${worker.name}: 失败 ${worker.failures} 次（${worker.lastError}）`),
+			]
+			: []),
 		"",
-		"要求：结论先行，逐条说明哪个 worker 报了什么、彼此是否矛盾、还有哪些没做完。",
-		"已经完成的工作不要重做。还有待办时在汇总中列出。",
+		"遵循用户要求的输出格式。已有足够证据时直接给出结论，不必等待额外复核。",
+		"已经完成的工作不要重做。还有待办或未完成成员时在汇总中明确说明。",
 	].join("\n");
 }
 
@@ -208,15 +361,46 @@ async function runCoordinatorSummary(input: {
 	const service = await swarmService(input.coordinator);
 	const session = await sessionById(input.conversationId);
 	if (!session) throw new Error(`swarm coordinator session is missing: ${input.conversationId}`);
-	beginActivity(input.conversationId, `汇总 ${input.posts.length} 条 worker 回报`);
-	const lastSeq = input.posts.at(-1)?.seq;
-	let failed = false;
+	const asyncWake = !input.onEvent;
+	let lastSeq: number | undefined;
+	let outcome: "done" | "failed" | "capacity" = "done";
+	let failureError: unknown;
 	let text = "";
+	const startedAt = Date.now();
+	let modelStartedAt: number | undefined;
+	let firstOutputAt: number | undefined;
 	try {
+		// Coordinator wakes are gated until active workers settle; keep a brief merge window
+		// in case a sibling starts a follow-up right as we wake.
+		const mergeDeadline = startedAt + 3_000;
+		while (Date.now() < mergeDeadline && service.status().members.some(
+			(member) => member.role !== "coordinator" && member.phase === "working",
+		)) {
+			await delay(Math.min(200, Math.max(0, mergeDeadline - Date.now())));
+		}
+		const history = await readAgentHistory(input.conversationId);
+		const request = history.reverse().find((message) => message.role === "user");
+		const requestText = request?.role === "user"
+			? typeof request.content === "string" ? request.content : request.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
+			: "";
+		const { posts } = service.read("coordinator", { since: 0 });
+		const currentPosts = request
+			? posts.filter((post) => Date.parse(post.at) >= request.timestamp && post.kind !== "control")
+			: input.posts;
+		const batch = currentPosts.length > 0 ? currentPosts : input.posts;
+		const failedWorkers = service.status().members
+			.filter((member) => member.role !== "coordinator" && member.phase !== "working" && (member.failures ?? 0) > 0 && Boolean(member.lastError))
+			.map((member) => ({ name: member.name, failures: member.failures ?? 0, lastError: member.lastError! }));
+		beginActivity(input.conversationId, `汇总 ${batch.length} 条板报`);
+		if (asyncWake) {
+			sessionEventEmitter?.(input.conversationId, { type: "agent_start" });
+		}
+		lastSeq = batch.at(-1)?.seq;
+		const snapshotAt = Date.now();
 		const result = await runPiTurn({
 			cwd: session.cwd,
-			prompt: renderCoordinatorSummary(input.posts),
-			model: await laneModel(session.model),
+			prompt: renderCoordinatorSummary(batch, requestText, failedWorkers),
+			model: (await swarmCoordinatorModel("review")) ?? (await laneModel(session.model)),
 			agentDepth: 0,
 			textOnly: true,
 			extensionsEnabled: false,
@@ -226,17 +410,97 @@ async function runCoordinatorSummary(input: {
 			onCheckpointMessage: async (message) => {
 				if (message.role !== "system") await appendAgentMessage(input.conversationId, message);
 			},
-			...(input.onEvent ? { onEvent: input.onEvent } : {}),
+			onEvent: (event) => {
+				if (event.type === "turn_start") modelStartedAt ??= Date.now();
+				if (event.type === "message_update") firstOutputAt ??= Date.now();
+				forwardCoordinatorEvent(input.conversationId, event, input.onEvent);
+			},
 		});
+		console.info("[swarm-summary-timing]", JSON.stringify({
+			sessionId: input.conversationId,
+			collectionMs: snapshotAt - startedAt,
+			startupMs: modelStartedAt === undefined ? null : modelStartedAt - snapshotAt,
+			firstUpdateMs: modelStartedAt === undefined || firstOutputAt === undefined ? null : firstOutputAt - modelStartedAt,
+			totalMs: Date.now() - startedAt,
+		}));
 		text = result.text;
 	} catch (error) {
-		failed = true;
+		if (isPiWorkerCapacityError(error)) {
+			outcome = "capacity";
+			return "";
+		}
+		outcome = "failed";
+		failureError = error;
 		throw error;
 	} finally {
-		if (failed) await service.release("coordinator");
-		else await service.acknowledge("coordinator", lastSeq);
+		if (outcome === "capacity") {
+			scheduleLaneRetry(input.coordinator, "coordinator");
+		} else if (outcome === "failed") {
+			await service.release("coordinator", { error: failureError });
+			if (asyncWake) {
+				const reason = failureError instanceof Error ? failureError.message : String(failureError);
+				sessionEventEmitter?.(input.conversationId, { type: "pi_error", message: reason });
+				sessionEventEmitter?.(input.conversationId, { type: "agent_settled", status: "failed", reason });
+			}
+		} else {
+			await service.acknowledge("coordinator", lastSeq);
+			const swarmTitle = service.status().title?.trim() || undefined;
+			await touchSession(input.conversationId, {
+				...(swarmTitle ? { name: swarmTitle } : {}),
+				onlyIfUnnamed: true,
+			})
+				.then(({ session: touched, renamed }) => {
+					if (renamed && touched.name) {
+						sessionEventEmitter?.(input.conversationId, {
+							type: "session_renamed",
+							sessionId: input.conversationId,
+							name: touched.name,
+						});
+					}
+				})
+				.catch(() => undefined);
+			if (asyncWake) {
+				sessionEventEmitter?.(input.conversationId, { type: "pi_turn_complete", text });
+				sessionEventEmitter?.(input.conversationId, { type: "agent_settled", status: "succeeded" });
+			}
+			// Ephemeral subagent lifecycle: once the coordinator finishes summarizing and workers are
+			// truly settled (no pending wakeable work), tear down completed sessions & clean worktrees ("用完即销毁").
+			const boardSnapshot = service.snapshot();
+			const allNames = Object.keys(boardSnapshot.members);
+			const idleWorkers = service.status().members.filter((member) => {
+				if (member.role === "coordinator" || member.phase !== "waiting") return false;
+				const raw = boardSnapshot.members[member.name];
+				if (raw && decideWake({ member: raw, posts: boardSnapshot.posts, allNames }).wake) return false;
+				return true;
+			});
+			for (const worker of idleWorkers) {
+				await service.kill(worker.name).catch(() => undefined);
+				await cleanupEphemeralWorker(input.coordinator, worker.name, worker.conversationId, {
+					keepDirtyWorktree: true,
+				});
+			}
+		}
 	}
 	return text;
+}
+
+/**
+ * Mark an existing swarm's coordinator as `working` while an interactive chat turn is running,
+ * preventing an asynchronous summary wake from racing a follow-up dispatch turn.
+ */
+export async function beginCoordinatorTurn(sessionId: string): Promise<void> {
+	const { coordinator, self } = await identify(sessionId);
+	if (self !== "coordinator" || !swarmExists(coordinator)) return;
+	const service = await ready(coordinator);
+	await service.markWorking("coordinator");
+}
+
+/** Park an existing swarm's coordinator if its chat turn was aborted or failed before settling. */
+export async function parkCoordinatorIfSwarmExists(sessionId: string): Promise<void> {
+	const { coordinator, self } = await identify(sessionId);
+	if (self !== "coordinator" || !swarmExists(coordinator)) return;
+	const service = await ready(coordinator);
+	await service.park("coordinator");
 }
 
 /**
@@ -300,12 +564,17 @@ export function swarmService(coordinatorSessionId: string): Promise<SwarmService
 						cwd: isolation.path,
 						mode: "code",
 						name: `swarm · ${name}`,
+						ephemeral: true,
 						...(model ? { model } : {}),
 					});
 					await writeMemberIndex(session.sessionId, { coordinator: coordinatorSessionId, name });
 					return { conversationId: session.sessionId };
 				},
 				async resume({ name, conversationId, posts }) {
+					if (name === "coordinator") {
+						await runCoordinatorSummary({ coordinator: coordinatorSessionId, conversationId, posts });
+						return;
+					}
 					await runMemberTurn({ coordinator: coordinatorSessionId, name, conversationId, posts });
 				},
 			},
@@ -314,6 +583,73 @@ export function swarmService(coordinatorSessionId: string): Promise<SwarmService
 	services.set(coordinatorSessionId, created);
 	created.catch(() => services.delete(coordinatorSessionId));
 	return created;
+}
+
+/**
+ * Remove stale swarm board directories and legacy `members/*.json` markers whose coordinator
+ * session no longer exists on disk (neither in instances.json nor in sessions/*.jsonl).
+ * Leaves `worktrees/` untouched so un-adopted git diffs and adoption receipts are never lost.
+ */
+export async function pruneOrphanSwarmArtifacts(
+	options: { minAgeMs?: number } = {},
+): Promise<{ removedSwarms: number; removedMemberMarkers: number }> {
+	const root = swarmRoot();
+	if (!existsSync(root)) return { removedSwarms: 0, removedMemberMarkers: 0 };
+	const minAgeMs = Math.max(0, options.minAgeMs ?? 60 * 60 * 1000);
+	const cutoffMs = Date.now() - minAgeMs;
+
+	const liveSessionIds = new Set<string>();
+	for (const session of await listSessions().catch(() => [])) {
+		liveSessionIds.add(session.sessionId);
+	}
+	const sessionsDir = join(dataDir, "sessions");
+	for (const file of await readdir(sessionsDir).catch(() => [] as string[])) {
+		if (file.endsWith(".jsonl")) liveSessionIds.add(file.slice(0, -6));
+	}
+
+	let removedSwarms = 0;
+	const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+	for (const entry of entries) {
+		if (!entry.isDirectory()) continue;
+		if (entry.name === "members" || entry.name === "worktrees") continue;
+		if (liveSessionIds.has(entry.name) || services.has(entry.name)) continue;
+		const dirPath = join(root, entry.name);
+		try {
+			const dirStat = await stat(dirPath);
+			const boardStat = await stat(join(dirPath, "board.jsonl")).catch(() => null);
+			const latestMtime = Math.max(dirStat.mtimeMs, boardStat?.mtimeMs ?? 0);
+			if (minAgeMs > 0 && latestMtime > cutoffMs) continue;
+			await rm(dirPath, { recursive: true, force: true });
+			removedSwarms += 1;
+		} catch {
+			// Skip unreadable entries
+		}
+	}
+
+	let removedMemberMarkers = 0;
+	const mDir = memberIndexDir();
+	const memberFiles = await readdir(mDir).catch(() => [] as string[]);
+	for (const file of memberFiles) {
+		if (!file.endsWith(".json")) continue;
+		const workerId = file.slice(0, -5);
+		if (liveSessionIds.has(workerId)) continue;
+		const markerPath = join(mDir, file);
+		try {
+			const info = await stat(markerPath);
+			if (minAgeMs > 0 && info.mtimeMs > cutoffMs) continue;
+			const parsed = JSON.parse(await readFile(markerPath, "utf8")) as Partial<MemberIndex>;
+			const coordId = typeof parsed?.coordinator === "string" ? parsed.coordinator : "";
+			// Remove if coordinator session is also gone OR worker session itself no longer exists on disk.
+			if (!coordId || !liveSessionIds.has(coordId) || !existsSync(join(sessionsDir, `${workerId}.jsonl`))) {
+				await rm(markerPath, { force: true });
+				removedMemberMarkers += 1;
+			}
+		} catch {
+			// Skip malformed or transient markers
+		}
+	}
+
+	return { removedSwarms, removedMemberMarkers };
 }
 
 /** A service whose durable state is loaded; read-only RPCs need this too. */
@@ -413,7 +749,12 @@ export async function swarmAdd(sessionId: string, input: { name: string; brief: 
 export async function swarmKill(sessionId: string, name: string) {
 	const { coordinator } = await identify(sessionId);
 	const service = await ready(coordinator);
-	return await service.kill(name);
+	const target = service.status().members.find((member) => member.name === name);
+	const result = await service.kill(name);
+	if (target && target.role !== "coordinator") {
+		await cleanupEphemeralWorker(coordinator, name, target.conversationId, { keepDirtyWorktree: false });
+	}
+	return result;
 }
 
 export async function swarmPost(sessionId: string, text: string, channel?: string) {
@@ -473,6 +814,7 @@ export async function swarmActivity(sessionId: string): Promise<{
 	members: Record<string, {
 		phase: string;
 		unread: number;
+		wakePending: boolean;
 		conversationId?: string;
 		lastError?: string | null;
 		failures: number;
@@ -483,9 +825,12 @@ export async function swarmActivity(sessionId: string): Promise<{
 	if (!swarmExists(coordinator)) return { head: 0, members: {} };
 	const service = await ready(coordinator);
 	const status = service.status();
+	const snapshot = service.snapshot();
+	const allNames = Object.keys(snapshot.members);
 	const members: Record<string, {
 		phase: string;
 		unread: number;
+		wakePending: boolean;
 		conversationId?: string;
 		lastError?: string | null;
 		failures: number;
@@ -495,6 +840,7 @@ export async function swarmActivity(sessionId: string): Promise<{
 		members[member.name] = {
 			phase: member.phase,
 			unread: member.unread,
+			wakePending: decideWake({ member: snapshot.members[member.name]!, posts: snapshot.posts, allNames }).wake,
 			...(member.conversationId ? { conversationId: member.conversationId } : {}),
 			lastError: member.lastError ?? null,
 			failures: member.failures ?? 0,
@@ -577,6 +923,7 @@ export async function routeSwarmCommand(
 
 	if (command.kind === "requirement") {
 		const service = await ready(coordinator);
+		await service.markWorking("coordinator");
 		if (!service.status().title) {
 			await service.setTitle(command.body.split(/\r?\n/, 1)[0]!.slice(0, 80));
 		}

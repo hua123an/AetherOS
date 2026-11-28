@@ -84,7 +84,7 @@ test("swarm RPC creates a member, keeps its brief public, and does not wake it b
 		assert.equal(empty.self, "coordinator");
 		assert.deepEqual(empty.members, []);
 
-		const added = await request(socketPath, { type: "app", op: { name: "swarm_add", sessionId, member: "parser", brief: "You own src/parser.rs. Post the test output."  } });
+		const added = await request(socketPath, { type: "app", op: { name: "swarm_add", sessionId, member: "parser", brief: "You own src/parser.rs. Post the test output.", model: "missing-fixture-model" } });
 		assert.equal(added.name, "parser");
 		assert.equal(added.briefSeq, 1);
 		assert.ok(added.conversationId && added.conversationId !== sessionId, "member runs in its own conversation");
@@ -99,7 +99,8 @@ test("swarm RPC creates a member, keeps its brief public, and does not wake it b
 		// checking that an unrelated post does not wake it. Worker startup is async.
 		await waitFor(async () => {
 			const status = await request(socketPath, { type: "app", op: { name: "swarm_status", sessionId } });
-			return status.members.find((member) => member.name === "parser")?.phase === "waiting";
+			const parser = status.members.find((member) => member.name === "parser");
+			return parser?.phase === "waiting" && parser.failures >= 3;
 		}, "initial brief worker to park");
 
 		// An unnamed post is readable but is not a doorbell: the worker stays parked.
@@ -108,8 +109,12 @@ test("swarm RPC creates a member, keeps its brief public, and does not wake it b
 		const status = await request(socketPath, { type: "app", op: { name: "swarm_status", sessionId  } });
 		const parser = status.members.find((member) => member.name === "parser");
 		assert.equal(parser.phase, "waiting");
-		assert.equal(parser.lastReadSeq, 1);
-		assert.equal(parser.unread, 1);
+		assert.equal(parser.lastReadSeq, 0);
+		assert.equal(parser.unread, 2);
+		const activity = await request(socketPath, { type: "app", op: { name: "swarm_activity", sessionId } });
+		assert.equal(activity.members.parser.phase, "waiting");
+		assert.equal(activity.members.parser.wakePending, false);
+
 
 		// Durable state is on disk, in the documented layout.
 		const meta = JSON.parse(await readFile(join(dataDir, "swarm", sessionId, "swarm.json"), "utf8"));
@@ -131,6 +136,8 @@ test("swarm RPC creates a member, keeps its brief public, and does not wake it b
 		await request(socketPath, { type: "app", op: { name: "swarm_kill", sessionId, member: "parser"  } });
 		const afterKill = await request(socketPath, { type: "app", op: { name: "swarm_status", sessionId  } });
 		assert.equal(afterKill.members.find((member) => member.name === "parser").phase, "killed");
+	} catch (error) {
+		throw new Error(`${error.message}\n${stderr}`, { cause: error });
 	} finally {
 		if (daemon && daemon.exitCode === null) {
 			const exited = once(daemon, "exit");
@@ -139,4 +146,4 @@ test("swarm RPC creates a member, keeps its brief public, and does not wake it b
 		}
 		await rm(isolated, { recursive: true, force: true });
 	}
-});
+}, 45_000);

@@ -228,6 +228,12 @@ export async function adoptSwarmWorktree(coordinator: string, name: string): Pro
 		// Losing the receipt must not turn a successful merge into a failure.
 		console.warn(`[swarm] unable to record adoption of ${record.branch}: ${error instanceof Error ? error.message : String(error)}`);
 	}
+	// Clean up the merged temporary worktree & branch so swarm lanes do not linger on disk.
+	try {
+		await discardSwarmWorktree(coordinator, name);
+	} catch (error) {
+		console.warn(`[swarm] merged ${record.branch} but worktree cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+	}
 	return { ok: true, message: `已合并 ${record.branch} → ${commit.slice(0, 7)} · ${stat.files} 文件 +${stat.insertions} −${stat.deletions}` };
 }
 

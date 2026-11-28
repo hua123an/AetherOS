@@ -610,3 +610,143 @@ export function pruneExpiredWorldObservations(now = new Date(), onlyEntityId?: s
 		throw error;
 	} finally { db.close(); }
 }
+
+function entityAttributesMap(entity: Record<string, unknown> | null): Record<string, unknown> {
+	if (!entity || !Array.isArray(entity.attributes)) return {};
+	const result: Record<string, unknown> = {};
+	for (const item of entity.attributes as Array<{ attribute?: unknown; value?: unknown }>) {
+		if (typeof item?.attribute === "string") result[item.attribute] = item.value;
+	}
+	return result;
+}
+
+export type WorldLiveSnapshot = {
+	memory: {
+		totalBytes: number;
+		freePercent: number;
+		sampleSource: string;
+		topProcesses: Array<{ name: string; pid: number; rssMb: number; processCount: number }>;
+		observedAt: string;
+	} | null;
+	disk: {
+		totalGb: number;
+		availableGb: number;
+		usedPercent: number;
+		mountPoint: string;
+		observedAt: string;
+	} | null;
+	battery: {
+		hasBattery: boolean;
+		percent: number | null;
+		charging: boolean;
+		powerSource: "ac" | "battery" | "unknown";
+		observedAt: string;
+	} | null;
+	frontmostApp: {
+		appName: string;
+		observedAt: string;
+	} | null;
+	recentDownloads: {
+		count: number;
+		files: Array<{ name: string; path: string; sizeBytes: number; modifiedAt: string }>;
+		observedAt: string;
+	} | null;
+	workspaces: WorkspaceWorldSummary[];
+	recentObservations: Array<{
+		id: string;
+		source: string;
+		entityId: string;
+		entityType: string;
+		displayName: string;
+		authorizationScope: string;
+		observedAt: string;
+	}>;
+	entityCount: number;
+	updatedAt: string;
+};
+
+export function getWorldLiveSnapshot(observationLimit = 8): WorldLiveSnapshot {
+	const now = new Date();
+	const memoryEntity = getWorldEntity(worldEntityIdFor("system_resource", "system_memory"), now);
+	const memoryAttrs = entityAttributesMap(memoryEntity);
+	const diskEntity = getWorldEntity(worldEntityIdFor("system_resource", "system_disk"), now);
+	const diskAttrs = entityAttributesMap(diskEntity);
+	const batteryEntity = getWorldEntity(worldEntityIdFor("system_resource", "system_battery"), now);
+	const batteryAttrs = entityAttributesMap(batteryEntity);
+	const appEntity = getWorldEntity(worldEntityIdFor("macos_context", "frontmost_app"), now);
+	const appAttrs = entityAttributesMap(appEntity);
+	const downloadsEntity = getWorldEntity(worldEntityIdFor("local_files", "recent_downloads"), now);
+	const downloadsAttrs = entityAttributesMap(downloadsEntity);
+
+	const db = openDatabase();
+	let entityCount = 0;
+	let recentObservations: WorldLiveSnapshot["recentObservations"] = [];
+	try {
+		const countRow = db.prepare("SELECT COUNT(*) as count FROM world_entities").get() as { count?: number } | undefined;
+		entityCount = Number(countRow?.count ?? 0);
+		const safeLimit = Math.max(1, Math.min(30, Math.trunc(observationLimit)));
+		const obsRows = db.prepare(`SELECT o.id, o.source, o.entity_id, o.authorization_scope, o.observed_at,
+			COALESCE(e.entity_type, 'unknown') AS entity_type, COALESCE(e.display_name, o.entity_id) AS display_name
+			FROM world_observations o LEFT JOIN world_entities e ON e.id = o.entity_id
+			WHERE o.expires_at IS NULL OR o.expires_at > ?
+			ORDER BY o.observed_at DESC, o.recorded_at DESC LIMIT ?`).all(now.toISOString(), safeLimit) as Array<Record<string, unknown>>;
+		recentObservations = obsRows.map((row) => ({
+			id: String(row.id ?? ""),
+			source: String(row.source ?? ""),
+			entityId: String(row.entity_id ?? ""),
+			entityType: String(row.entity_type ?? "unknown"),
+			displayName: String(row.display_name ?? row.entity_id ?? ""),
+			authorizationScope: String(row.authorization_scope ?? ""),
+			observedAt: String(row.observed_at ?? ""),
+		}));
+	} finally {
+		db.close();
+	}
+
+	return {
+		memory: typeof memoryAttrs.totalBytes === "number" && typeof memoryAttrs.freePercent === "number"
+			? {
+				totalBytes: memoryAttrs.totalBytes,
+				freePercent: memoryAttrs.freePercent,
+				sampleSource: typeof memoryAttrs.sampleSource === "string" ? memoryAttrs.sampleSource : "os_memory",
+				topProcesses: Array.isArray(memoryAttrs.topProcesses) ? memoryAttrs.topProcesses as Array<{ name: string; pid: number; rssMb: number; processCount: number }> : [],
+				observedAt: String(memoryEntity?.lastObservedAt ?? now.toISOString()),
+			}
+			: null,
+		disk: typeof diskAttrs.totalGb === "number" && typeof diskAttrs.availableGb === "number"
+			? {
+				totalGb: diskAttrs.totalGb,
+				availableGb: diskAttrs.availableGb,
+				usedPercent: typeof diskAttrs.usedPercent === "number" ? diskAttrs.usedPercent : 0,
+				mountPoint: typeof diskAttrs.mountPoint === "string" ? diskAttrs.mountPoint : "/",
+				observedAt: String(diskEntity?.lastObservedAt ?? now.toISOString()),
+			}
+			: null,
+		battery: typeof batteryAttrs.hasBattery === "boolean"
+			? {
+				hasBattery: batteryAttrs.hasBattery,
+				percent: typeof batteryAttrs.percent === "number" ? batteryAttrs.percent : null,
+				charging: batteryAttrs.charging === true,
+				powerSource: batteryAttrs.powerSource === "ac" || batteryAttrs.powerSource === "battery" ? batteryAttrs.powerSource : "unknown",
+				observedAt: String(batteryEntity?.lastObservedAt ?? now.toISOString()),
+			}
+			: null,
+		frontmostApp: typeof appAttrs.appName === "string" && appAttrs.appName.trim()
+			? {
+				appName: appAttrs.appName,
+				observedAt: String(appEntity?.lastObservedAt ?? now.toISOString()),
+			}
+			: null,
+		recentDownloads: Array.isArray(downloadsAttrs.files)
+			? {
+				count: typeof downloadsAttrs.count === "number" ? downloadsAttrs.count : downloadsAttrs.files.length,
+				files: downloadsAttrs.files as Array<{ name: string; path: string; sizeBytes: number; modifiedAt: string }>,
+				observedAt: String(downloadsEntity?.lastObservedAt ?? now.toISOString()),
+			}
+			: null,
+		workspaces: listWorkspaceWorldSummaries(8),
+		recentObservations,
+		entityCount,
+		updatedAt: now.toISOString(),
+	};
+}

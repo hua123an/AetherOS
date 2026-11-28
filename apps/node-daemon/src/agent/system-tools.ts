@@ -14,14 +14,15 @@ export const SYSTEM_MEMORY_TOOL_INFO = {
 };
 
 /** Read-only host capabilities use the same durable authorization boundary as other Pi tools. */
-export function createSystemMemoryTools(cwd: string, mandateId: string): ToolDefinition[] {
+export function createSystemMemoryTools(cwd: string, mandateId: string | (() => string)): ToolDefinition[] {
+	const resolveMandateId = typeof mandateId === "function" ? mandateId : () => mandateId;
 	const parameters = Type.Object({});
 	const memoryStatus: ToolDefinition<typeof parameters> = {
 		...SYSTEM_MEMORY_TOOL_INFO,
 		parameters,
 		execute: async (_callId, _params, signal) => {
 			signal?.throwIfAborted();
-			const authorization = authorizeAction({ mandateId, capability: "system.memory.read", action: "tool:system_memory_status", resource: realpathSync.native(cwd), argumentsDigest: digestActionArguments("{}") });
+			const authorization = authorizeAction({ mandateId: resolveMandateId(), capability: "system.memory.read", action: "tool:system_memory_status", resource: realpathSync.native(cwd), argumentsDigest: digestActionArguments("{}") });
 			if (!authorization.allowed) return { content: [{ type: "text", text: `System memory read denied: ${authorization.reason}` }], details: undefined, isError: true };
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "System memory read grant accepted");

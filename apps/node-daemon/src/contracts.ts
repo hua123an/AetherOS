@@ -92,6 +92,7 @@ export const McpServerConfigSchema = z.object({
 	url: z.string().url().refine((value) => /^https?:\/\//.test(value), "MCP URL must use HTTP or HTTPS").optional(),
 	headers: z.record(z.string(), z.string()).default({}),
 	enabled: z.boolean().default(true), disabled: z.boolean().default(false),
+	exposure: z.enum(["direct", "deferred"]).optional(),
 	timeoutMs: z.number().int().positive().default(30_000),
 }).refine((value) => (value.transport ?? (value.command ? "stdio" : "http")) === "stdio" ? Boolean(value.command) : Boolean(value.url), "MCP transport requires its command or URL");
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;

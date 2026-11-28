@@ -1,7 +1,7 @@
-import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { assertNodeWritesEnabled, databasePath } from "./paths.js";
+import { assertNodeWritesEnabled, dataDir, databasePath } from "./paths.js";
 
 const MEMORY_SCHEMA = `
 CREATE TABLE IF NOT EXISTS memory_access (
@@ -513,6 +513,48 @@ const NODE_MIGRATIONS: NodeMigration[] = [{
 		CREATE INDEX IF NOT EXISTS idx_conversation_trace_created ON conversation_trace_events(created_at);
 		`);
 	},
+}, {
+	version: 23,
+	name: "mem-engine-graph-and-evolution",
+	apply(db) {
+		db.exec(`CREATE TABLE IF NOT EXISTS memory_entities (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			normalized_name TEXT NOT NULL UNIQUE,
+			entity_type TEXT NOT NULL DEFAULT 'concept',
+			summary TEXT,
+			mention_count INTEGER NOT NULL DEFAULT 1,
+			first_seen_at TEXT NOT NULL,
+			last_seen_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_memory_entities_type ON memory_entities(entity_type, last_seen_at DESC);
+		CREATE TABLE IF NOT EXISTS memory_edges (
+			id TEXT PRIMARY KEY,
+			source_entity_id TEXT NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+			relation TEXT NOT NULL,
+			target_entity_id TEXT NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+			memory_id TEXT,
+			confidence REAL NOT NULL DEFAULT 0.85,
+			valid_from TEXT NOT NULL,
+			valid_to TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_memory_edges_source ON memory_edges(source_entity_id, valid_to);
+		CREATE INDEX IF NOT EXISTS idx_memory_edges_target ON memory_edges(target_entity_id, valid_to);
+		CREATE INDEX IF NOT EXISTS idx_memory_edges_memory ON memory_edges(memory_id);
+		CREATE TABLE IF NOT EXISTS memory_evolution_log (
+			id TEXT PRIMARY KEY,
+			session_id TEXT,
+			action TEXT NOT NULL CHECK(action IN ('add','update','delete','merge','graph','decay')),
+			memory_id TEXT,
+			summary TEXT NOT NULL,
+			details_json TEXT NOT NULL DEFAULT '{}',
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_memory_evolution_created ON memory_evolution_log(created_at DESC);
+		`);
+	},
 }];
 
 /** Create the legacy-compatible SQLite schema before daemon workers touch storage. */
@@ -549,11 +591,226 @@ export async function initializeNodeDatabase(): Promise<void> {
 
 /** Read the process incarnation assigned during database startup. */
 export function getDaemonEpoch(): number {
-	const db = new DatabaseSync(databasePath, { readOnly: true });
+	const db = new DatabaseSync(databasePath, { readOnly: true, timeout: 5000 });
 	try {
 		const row = db.prepare("SELECT value FROM runtime_metadata WHERE key='daemon_epoch'").get() as { value?: string } | undefined;
 		const epoch = Number(row?.value);
 		if (!Number.isSafeInteger(epoch) || epoch < 1) throw new Error("Daemon epoch is missing or invalid; initialize the Node database first");
 		return epoch;
 	} finally { db.close(); }
+}
+
+export interface MaintenancePruneReport {
+	securityAudit: number;
+	deliveredOutbox: number;
+	conversationTraces: number;
+	approvalRequests: number;
+	actionAuthorizations: number;
+	memoryEvolutionLog: number;
+	totalDeleted: number;
+	vacuumed: boolean;
+}
+
+/**
+ * Bounded retention for append-heavy audit, trace, and already-delivered outbox tables.
+ * Never deletes undelivered outbox entries, pending approvals, or authorizations tied to active mandates.
+ */
+export function pruneMaintenanceTables(options: {
+	nowMs?: number;
+	auditRetentionDays?: number;
+	auditMaxRows?: number;
+	outboxDeliveredRetentionDays?: number;
+	outboxDeliveredMaxRows?: number;
+	traceRetentionDays?: number;
+	traceMaxRows?: number;
+	authorizationRetentionDays?: number;
+	authorizationMaxRows?: number;
+	evolutionMaxRows?: number;
+} = {}): MaintenancePruneReport {
+	assertNodeWritesEnabled();
+	const nowMs = options.nowMs ?? Date.now();
+	const isoAgo = (days: number) => new Date(nowMs - days * 86_400_000).toISOString();
+	const auditCutoff = isoAgo(options.auditRetentionDays ?? 14);
+	const auditMax = Math.max(100, options.auditMaxRows ?? 5_000);
+	const outboxCutoff = isoAgo(options.outboxDeliveredRetentionDays ?? 7);
+	const outboxMax = Math.max(100, options.outboxDeliveredMaxRows ?? 1_000);
+	const traceCutoff = isoAgo(options.traceRetentionDays ?? 14);
+	const traceMax = Math.max(100, options.traceMaxRows ?? 5_000);
+	const authCutoff = isoAgo(options.authorizationRetentionDays ?? 30);
+	const authMax = Math.max(100, options.authorizationMaxRows ?? 5_000);
+	const evolutionMax = Math.max(100, options.evolutionMaxRows ?? 1_000);
+
+	const db = new DatabaseSync(databasePath, { timeout: 5000 });
+	try {
+		db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+		db.exec("BEGIN IMMEDIATE");
+		let securityAudit = 0;
+		let deliveredOutbox = 0;
+		let conversationTraces = 0;
+		let approvalRequests = 0;
+		let actionAuthorizations = 0;
+		let memoryEvolutionLog = 0;
+		try {
+			securityAudit = Number(
+				db.prepare(`
+					DELETE FROM security_audit
+					WHERE created_at < ?
+					   OR id NOT IN (SELECT id FROM security_audit ORDER BY created_at DESC LIMIT ?)
+				`).run(auditCutoff, auditMax).changes ?? 0,
+			);
+
+			deliveredOutbox = Number(
+				db.prepare(`
+					DELETE FROM runtime_outbox
+					WHERE delivered_at IS NOT NULL
+					  AND (
+						delivered_at < ?
+						OR id NOT IN (
+							SELECT id FROM runtime_outbox
+							WHERE delivered_at IS NOT NULL
+							ORDER BY delivered_at DESC
+							LIMIT ?
+						)
+					  )
+				`).run(outboxCutoff, outboxMax).changes ?? 0,
+			);
+
+			conversationTraces = Number(
+				db.prepare(`
+					DELETE FROM conversation_trace_events
+					WHERE created_at < ?
+					   OR id NOT IN (SELECT id FROM conversation_trace_events ORDER BY created_at DESC LIMIT ?)
+				`).run(traceCutoff, traceMax).changes ?? 0,
+			);
+
+			// Delete expired/terminal approval requests before their parent action_authorizations (FK order).
+			approvalRequests = Number(
+				db.prepare(`
+					DELETE FROM security_approval_requests
+					WHERE state != 'pending'
+					  AND action_authorization_id IN (
+						SELECT a.id FROM action_authorizations a
+						LEFT JOIN execution_mandates m ON m.id = a.mandate_id
+						WHERE a.state != 'pending'
+						  AND (m.state IS NULL OR m.state != 'active')
+						  AND (
+							a.requested_at < ?
+							OR a.id NOT IN (SELECT id FROM action_authorizations ORDER BY requested_at DESC LIMIT ?)
+						  )
+					  )
+				`).run(authCutoff, authMax).changes ?? 0,
+			);
+
+			actionAuthorizations = Number(
+				db.prepare(`
+					DELETE FROM action_authorizations
+					WHERE state != 'pending'
+					  AND mandate_id IN (SELECT id FROM execution_mandates WHERE state != 'active')
+					  AND id NOT IN (SELECT action_authorization_id FROM security_approval_requests)
+					  AND (
+						requested_at < ?
+						OR id NOT IN (SELECT id FROM action_authorizations ORDER BY requested_at DESC LIMIT ?)
+					  )
+				`).run(authCutoff, authMax).changes ?? 0,
+			);
+
+			memoryEvolutionLog = Number(
+				db.prepare(`
+					DELETE FROM memory_evolution_log
+					WHERE id NOT IN (SELECT id FROM memory_evolution_log ORDER BY created_at DESC LIMIT ?)
+				`).run(evolutionMax).changes ?? 0,
+			);
+
+			db.exec("COMMIT");
+		} catch (error) {
+			db.exec("ROLLBACK");
+			throw error;
+		}
+		const totalDeleted =
+			securityAudit +
+			deliveredOutbox +
+			conversationTraces +
+			approvalRequests +
+			actionAuthorizations +
+			memoryEvolutionLog;
+		if (totalDeleted > 0) {
+			try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch { /* best-effort checkpoint */ }
+		}
+		let vacuumed = false;
+		try {
+			const pageCount = Number((db.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined)?.page_count ?? 0);
+			const freelistCount = Number((db.prepare("PRAGMA freelist_count").get() as { freelist_count?: number } | undefined)?.freelist_count ?? 0);
+			if (pageCount > 0 && freelistCount >= 512 && freelistCount / pageCount >= 0.25) {
+				db.exec("VACUUM;");
+				db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+				vacuumed = true;
+			}
+		} catch {
+			// Best-effort VACUUM; never break maintenance if DB is busy
+		}
+		return {
+			securityAudit,
+			deliveredOutbox,
+			conversationTraces,
+			approvalRequests,
+			actionAuthorizations,
+			memoryEvolutionLog,
+			totalDeleted,
+			vacuumed,
+		};
+	} finally {
+		db.close();
+	}
+}
+
+export interface RunArtifactsPruneReport {
+	removedEntries: number;
+	keptEntries: number;
+}
+
+/**
+ * Bound ~/.aether/runs/ artifact sprawl by retaining the newest `maxKeep` run folders
+ * (plus anything modified within the last `minAgeHours`) and deleting older stale entries.
+ */
+export async function pruneStaleRunArtifacts(
+	targetRunsDir = join(dataDir, "runs"),
+	options: { maxKeep?: number; minAgeHours?: number } = {},
+): Promise<RunArtifactsPruneReport> {
+	const maxKeep = Math.max(20, options.maxKeep ?? 150);
+	const minAgeMs = Math.max(1, options.minAgeHours ?? 24) * 3600_000;
+	let entries: Array<{ name: string; mtimeMs: number }> = [];
+	try {
+		const raw = await readdir(targetRunsDir, { withFileTypes: true });
+		for (const entry of raw) {
+			if (entry.name.startsWith(".")) continue;
+			try {
+				const info = await stat(join(targetRunsDir, entry.name));
+				entries.push({ name: entry.name, mtimeMs: info.mtimeMs });
+			} catch {
+				// skip vanished entry
+			}
+		}
+	} catch {
+		return { removedEntries: 0, keptEntries: 0 };
+	}
+
+	entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+	const cutoff = Date.now() - minAgeMs;
+	let removedEntries = 0;
+	let keptEntries = 0;
+
+	for (let i = 0; i < entries.length; i += 1) {
+		const item = entries[i]!;
+		if (i < maxKeep || item.mtimeMs > cutoff) {
+			keptEntries += 1;
+			continue;
+		}
+		try {
+			await rm(join(targetRunsDir, item.name), { recursive: true, force: true });
+			removedEntries += 1;
+		} catch {
+			keptEntries += 1;
+		}
+	}
+	return { removedEntries, keptEntries };
 }

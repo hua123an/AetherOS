@@ -30,7 +30,18 @@ export type CreateSessionOptions = {
 	model?: string;
 	name?: string;
 	inMemory?: boolean;
+	ephemeral?: boolean;
 };
+
+/** Detect ephemeral subagent sessions (including legacy swarm workers created before `ephemeral` existed). */
+export function isEphemeralSwarmSession(
+	session: Pick<SessionInfo, "ephemeral" | "name" | "cwd">,
+): boolean {
+	if (session.ephemeral) return true;
+	if (typeof session.name === "string" && session.name.startsWith("swarm · ")) return true;
+	const normalizedCwd = session.cwd.replaceAll("\\", "/");
+	return normalizedCwd.includes("/swarm/worktrees/");
+}
 
 export async function createSession(options: CreateSessionOptions): Promise<SessionInfo> {
 	assertNodeWritesEnabled();
@@ -45,6 +56,7 @@ export async function createSession(options: CreateSessionOptions): Promise<Sess
 		...(cleanOptional(options.name) ? { name: cleanOptional(options.name) } : {}),
 		...(cleanOptional(options.model) ? { model: cleanOptional(options.model) } : {}),
 		...(options.inMemory !== undefined ? { inMemory: options.inMemory } : {}),
+		...(options.ephemeral ? { ephemeral: true } : {}),
 		running: false,
 		dispatching: false,
 		createdAt: now,
@@ -65,6 +77,119 @@ export async function renameSession(sessionId: string, name: string): Promise<Se
 	const cleanName = cleanOptional(name);
 	if (!cleanName) throw new Error("session name cannot be empty");
 	return updateSession(sessionId, (session) => ({ ...session, name: cleanName }));
+}
+
+export function deriveSessionTitleFromPrompt(prompt: string): string | undefined {
+	// Extract referenced session title if present before stripping XML tags
+	const refTitleMatch = /<aether-session-refs>[\s\S]*?<session\b[^>]*\btitle="([^"]+)"/i.exec(prompt);
+	const stripped = prompt
+		.replace(/<ambient_desktop_context>[\s\S]*?<\/ambient_desktop_context>/gi, " ")
+		.replace(/<aether-vision-context[\s\S]*?<\/aether-vision-context>/gi, " ")
+		.replace(/<aether-attachments>[\s\S]*?<\/aether-attachments>/gi, " ")
+		.replace(/<aether-session-refs>[\s\S]*?<\/aether-session-refs>/gi, " ")
+		.replace(/@会话「([^」]{1,120})」\s*\(sessionId:[A-Za-z0-9._-]+\)/gi, "延续：$1")
+		.replace(/\[attached\s+[^\]]+\]/gi, " ")
+		.replace(/^\s*\/(?:swarm|协同|search|搜索|web|fetch|抓取|code|代码搜索|kb|知识库|browser|浏览器|github|仓库)\b[\s:：-]*/i, "")
+		.replace(/^[/@#*\s]+/, "")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (refTitleMatch?.[1]?.trim() && (!stripped || stripped.startsWith("请先读取我引用的历史会话"))) {
+		const decoded = refTitleMatch[1]
+			.replace(/&(amp|quot|lt|gt);/g, (_, e: string) => ({ amp: "&", quot: '"', lt: "<", gt: ">" })[e] ?? _)
+			.trim();
+		if (decoded) return `延续：${decoded}`.slice(0, 32);
+	}
+	if (!stripped) return undefined;
+	if (/ephemeral\s*subagent/i.test(stripped) || stripped.startsWith("【Ephemeral")) {
+		const objMatch = stripped.match(/(?:Objective|目标)[:：]\s*([^\n\r.]+)/i);
+		if (objMatch?.[1]?.trim()) return `审计: ${objMatch[1].trim().slice(0, 20)}`;
+		const roleMatch = stripped.match(/(?:Role|角色)[:：]\s*([^\n\r]+)/i);
+		if (roleMatch?.[1]?.trim()) return `子任务: ${roleMatch[1].trim().slice(0, 20)}`;
+		return "后台审计任务";
+	}
+	return stripped.slice(0, 32);
+}
+
+/** Update session activity timestamp and optionally set its initial title if still unnamed. */
+export async function touchSession(
+	sessionId: string,
+	options: { name?: string; onlyIfUnnamed?: boolean } = {},
+): Promise<{ session: SessionInfo; renamed: boolean }> {
+	assertNodeWritesEnabled();
+	validateSessionId(sessionId);
+	const candidateName = cleanOptional(options.name);
+	let renamed = false;
+	const session = await updateSession(sessionId, (current) => {
+		const currentName = cleanOptional(current.name);
+		const isUnnamed = !currentName || currentName === "新对话";
+		const shouldName = Boolean(candidateName && (!options.onlyIfUnnamed || isUnnamed));
+		if (shouldName && candidateName !== currentName) {
+			renamed = true;
+			return { ...current, name: candidateName };
+		}
+		return current;
+	});
+	return { session, renamed };
+}
+
+/** Remove stale ephemeral swarm sessions persisted in instances.json. */
+export async function pruneStaleEphemeralSessions(
+	activeSessionIds: ReadonlySet<string> = new Set(),
+): Promise<number> {
+	assertNodeWritesEnabled();
+	let pruned = 0;
+	await updateSessions((sessions) => {
+		const kept = sessions.filter((session) => {
+			if (!isEphemeralSwarmSession(session)) return true;
+			if (activeSessionIds.has(session.sessionId)) return true;
+			pruned += 1;
+			return false;
+		});
+		return pruned > 0 ? kept : sessions;
+	});
+	return pruned;
+}
+
+/** Hydrate missing titles and stale updatedAt timestamps for existing user sessions from journals. */
+export async function backfillUnnamedSessionTitles(
+	readSeed: (sessionId: string) => Promise<{ firstUserPrompt?: string; updatedAt?: string } | undefined>,
+): Promise<number> {
+	assertNodeWritesEnabled();
+	const currentSessions = await listSessions();
+	const updates = new Map<string, { name?: string; updatedAt?: string }>();
+	for (const session of currentSessions) {
+		if (isEphemeralSwarmSession(session)) continue;
+		const currentName = cleanOptional(session.name);
+		const needsTitle = !currentName || currentName === "新对话";
+		const maybeStaleTime = session.updatedAt === session.createdAt;
+		if (!needsTitle && !maybeStaleTime) continue;
+		const seed = await readSeed(session.sessionId).catch(() => undefined);
+		if (!seed) continue;
+		const derived = needsTitle && seed.firstUserPrompt ? deriveSessionTitleFromPrompt(seed.firstUserPrompt) : undefined;
+		const newerUpdatedAt = seed.updatedAt && seed.updatedAt > session.updatedAt ? seed.updatedAt : undefined;
+		if (derived || newerUpdatedAt) {
+			updates.set(session.sessionId, { ...(derived ? { name: derived } : {}), ...(newerUpdatedAt ? { updatedAt: newerUpdatedAt } : {}) });
+		}
+	}
+	if (updates.size === 0) return 0;
+	let hydrated = 0;
+	await updateSessions((sessions) =>
+		sessions.map((session) => {
+			const patch = updates.get(session.sessionId);
+			if (!patch) return session;
+			const currentName = cleanOptional(session.name);
+			const nextName = (!currentName || currentName === "新对话") && patch.name ? patch.name : session.name;
+			const nextUpdatedAt = patch.updatedAt && patch.updatedAt > session.updatedAt ? patch.updatedAt : session.updatedAt;
+			if (nextName === session.name && nextUpdatedAt === session.updatedAt) return session;
+			hydrated += 1;
+			return {
+				...session,
+				...(nextName ? { name: nextName } : {}),
+				updatedAt: nextUpdatedAt,
+			};
+		}),
+	);
+	return hydrated;
 }
 
 export async function updateSessionWorkspace(sessionId: string, cwd: string): Promise<SessionInfo> {
@@ -164,6 +289,7 @@ function parseSessionInfo(value: unknown, index: number): SessionInfo {
 		...(typeof row.model === "string" ? { model: row.model } : {}),
 		...(typeof row.thinkingLevel === "string" ? { thinkingLevel: row.thinkingLevel } : {}),
 		...(typeof row.inMemory === "boolean" ? { inMemory: row.inMemory } : {}),
+		...(row.ephemeral === true ? { ephemeral: true } : {}),
 		running: row.running === true,
 		dispatching: row.dispatching === true,
 		createdAt: row.createdAt,

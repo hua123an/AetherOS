@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { BrainCircuit, ChevronDown } from "../../icons.tsx";
+import { useMemo, useState } from "react";
+import { ChevronDown } from "../../icons.tsx";
 
 export function ReasoningBlock({
 	reasoning,
@@ -10,46 +10,45 @@ export function ReasoningBlock({
 	isWorking?: boolean;
 	defaultOpen?: boolean;
 }) {
-	const [isOpen, setIsOpen] = useState(isWorking && defaultOpen);
-	const [userToggled, setUserToggled] = useState(false);
-	const charCount = reasoning.length;
+	const [isOpen, setIsOpen] = useState(defaultOpen);
+	const charCount = reasoning.trim().length;
 
-	// When generation completes or text arrives, auto-collapse unless user explicitly toggled it open
-	useEffect(() => {
-		if (!userToggled) {
-			setIsOpen(isWorking && defaultOpen);
-		}
-	}, [isWorking, defaultOpen, userToggled]);
+	const liveExcerpt = useMemo(() => {
+		if (!isWorking || isOpen || !charCount) return "";
+		const lines = reasoning
+			.split("\n")
+			.map((l) => l.trim())
+			.filter(Boolean);
+		if (lines.length === 0) return "";
+		return lines.slice(-2).join(" · ").slice(-180);
+	}, [reasoning, isWorking, isOpen, charCount]);
 
 	return (
-		<details
-			className={`message-reasoning ${isWorking ? "is-thinking" : ""}`}
-			open={isOpen}
-			onToggle={(e) => {
-				setUserToggled(true);
-				setIsOpen((e.target as HTMLDetailsElement).open);
-			}}
-		>
-			<summary>
-				<BrainCircuit size={13} className="reasoning-brain-icon" />
-				<span className="reasoning-label">
-					{isWorking
-						? "正在深度思考…"
-						: isOpen
-							? `思考过程 (${charCount} 字)`
-							: `已深度思考 (${charCount} 字) · 点击查看`}
-				</span>
-				<ChevronDown
-					size={13}
-					className="reasoning-chevron"
-					style={{
-						marginLeft: "auto",
-						transform: isOpen ? "rotate(180deg)" : "rotate(0deg)",
-						transition: "transform 160ms ease",
-					}}
-				/>
-			</summary>
-			<pre>{reasoning}</pre>
-		</details>
+		<div className={`chat-reasoning-wrap ${isWorking ? "is-working" : ""}`}>
+			<details
+				className={`chat-reasoning ${isWorking ? "is-working" : ""}`}
+				open={isOpen}
+				onToggle={(event) => setIsOpen(event.currentTarget.open)}
+			>
+				<summary>
+					{isWorking && <span className="chat-reasoning-pulse" aria-hidden="true" />}
+					<span>{isWorking ? "正在深度思考…" : "思考过程"}</span>
+					{charCount > 0 && <span className="chat-reasoning-meta">{charCount} 字</span>}
+					<ChevronDown size={13} style={{ transform: isOpen ? "rotate(180deg)" : undefined, transition: "transform 160ms ease" }} />
+				</summary>
+				<pre>{reasoning}</pre>
+			</details>
+			{liveExcerpt && (
+				<button
+					type="button"
+					className="chat-reasoning-live-preview"
+					aria-live="polite"
+					title="点击展开完整思考过程"
+					onClick={() => setIsOpen(true)}
+				>
+					{liveExcerpt}
+				</button>
+			)}
+		</div>
 	);
 }

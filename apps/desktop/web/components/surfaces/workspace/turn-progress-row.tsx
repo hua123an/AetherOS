@@ -42,12 +42,18 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 
 	const elapsedStr = formatElapsed(seconds);
 	const tokenStr = formatTokens(tokens);
-	// 「最近活动」是分辨「在推进」与「卡住」的唯一硬信号：它只由真实事件推进。
 	const lastEventAt = progress?.lastEventAt;
 	const idleSeconds = lastEventAt ? Math.max(0, Math.floor((now - lastEventAt) / 1_000)) : undefined;
 	const idleStr =
-		idleSeconds === undefined ? "" : idleSeconds < 3 ? "刚刚有响应" : `${formatElapsed(idleSeconds)} 无响应`;
+		idleSeconds === undefined ? "" : idleSeconds < 3 ? "刚有新进展" : `${formatElapsed(idleSeconds)} 无新进展`;
+	const heartbeatAge = progress?.lastHeartbeatAt === undefined
+		? undefined
+		: Math.max(0, Math.floor((now - progress.lastHeartbeatAt) / 1_000));
+	const executorStatus = heartbeatAge === undefined ? "" : heartbeatAge <= 30 ? "执行器在线" : "执行器心跳中断";
 	const toolCount = progress?.toolCount ?? 0;
+	const activeToolSeconds = progress?.toolStartedAt === undefined
+		? undefined
+		: Math.max(0, Math.floor((now - progress.toolStartedAt) / 1_000));
 
 	return (
 		<div className="agent-runtime-hud" role="status" aria-live="polite">
@@ -69,15 +75,33 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 						</>
 					)}
 
+					{progress?.stage === "tool" && progress.toolName && activeToolSeconds !== undefined && (
+						<>
+							<span className="agent-runtime-bullet">•</span>
+							<span className="agent-runtime-tools" title="当前工具从开始执行到现在的耗时">
+								{progress.label} · {formatElapsed(activeToolSeconds)}
+							</span>
+						</>
+					)}
+
 					{idleStr && (
 						<>
 							<span className="agent-runtime-bullet">•</span>
 							<span
 								className="agent-runtime-idle"
 								style={idleSeconds !== undefined && idleSeconds >= 60 ? { color: "#d97706", fontWeight: 500 } : undefined}
-								title="距最近一次真实事件（模型输出或工具结果）的时间"
+								title="距最近一次模型或工具进展的时间；心跳不会刷新此计时"
 							>
 								{idleStr}
+							</span>
+						</>
+					)}
+
+					{executorStatus && (
+						<>
+							<span className="agent-runtime-bullet">•</span>
+							<span className="agent-runtime-idle" title="执行器心跳只表示进程存活，不代表模型或工具有新进展">
+								{executorStatus}
 							</span>
 						</>
 					)}
@@ -85,7 +109,7 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 					{progress?.stage === "reviewing" && progress.label && (
 						<>
 							<span className="agent-runtime-bullet">•</span>
-							<span style={{ color: "#a855f7", fontWeight: 500 }}>{progress.label}</span>
+							<span style={{ color: "var(--accent)", fontWeight: 500 }}>{progress.label}</span>
 						</>
 					)}
 

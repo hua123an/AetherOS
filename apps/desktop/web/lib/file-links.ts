@@ -66,7 +66,7 @@ export function parseFileLink(href: string): ParsedFileLink | null {
 		isFile = true;
 		try {
 			const parsed = new URL(cleanPath);
-			// In browser/Tauri, file://Users/... puts "Users" in host and "/username/..." in pathname
+			// On macOS, file://Users/... puts "Users" in host and "/username/..." in pathname
 			if (parsed.host && !/^[a-zA-Z]:/.test(parsed.host)) {
 				cleanPath = decodeURIComponent(`/${parsed.host}${parsed.pathname}`);
 			} else {

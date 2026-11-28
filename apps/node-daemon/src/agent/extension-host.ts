@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { Type, type TSchema } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { assertActionAuthorizationExecutable, authorizeAction, digestActionArguments, grantMandateCapability, updateActionAuthorization } from "../authorization-ops.js";
+import { getDisabledExtensionIds, resolveInstalledPackageExtensionEntries } from "../capability-ops.js";
+import { dataDir } from "../paths.js";
 import type { JevApprovalHandler } from "./capability-gateway.js";
 import { enforceProcessTreeRssLimit, signalProcessTree } from "./process-memory.js";
 
@@ -375,23 +377,50 @@ class PiExtensionProcess {
 	}
 }
 
-/** Load each installed direct Pi extension in its own permission-limited process. */
+/** Load each installed direct or package-provided Pi extension in its own permission-limited process. */
 export async function loadIsolatedPiExtensions(agentDir: string, mandateId: string | undefined, requestApproval?: JevApprovalHandler, sessionEntries: import("@earendil-works/pi-coding-agent").FileEntry[] = []): Promise<{ tools: ToolDefinition[]; commands: IsolatedPiCommand[]; interceptors: IsolatedPiInterceptors[]; dispatchEvent(event: Record<string, unknown>): Promise<void>; dispose(): void }> {
+	const disabledExtensions = await getDisabledExtensionIds().catch(() => new Set<string>());
+	const candidates: Array<{ path: string; scopeRoot: string; catalogRoot?: string }> = [];
+
 	const extensionRoot = join(agentDir, "extensions");
 	const rootInfo = await lstat(extensionRoot).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error));
-	if (!rootInfo) return { tools: [], commands: [], interceptors: [], dispatchEvent: async () => {}, dispose() {} };
-	if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) throw new Error("Refusing unsafe Pi extension root");
-	const realRoot = await realpath(extensionRoot);
-	const entries = await readdir(realRoot, { withFileTypes: true });
-	const extensionPaths = await Promise.all(entries.filter((entry) => entry.isFile() && /\.(?:[cm]?js|ts)$/.test(entry.name))
-		.map(async (entry) => await realpath(join(realRoot, entry.name))));
+	if (rootInfo) {
+		if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) throw new Error("Refusing unsafe Pi extension root");
+		const realRoot = await realpath(extensionRoot);
+		const entries = await readdir(realRoot, { withFileTypes: true });
+		for (const entry of entries) {
+			if (!entry.isFile() || !/\.(?:[cm]?js|ts)$/.test(entry.name)) continue;
+			const resolved = await realpath(join(realRoot, entry.name));
+			if (disabledExtensions.has(resolved) || disabledExtensions.has(entry.name)) continue;
+			candidates.push({ path: resolved, scopeRoot: realRoot, catalogRoot: realRoot });
+		}
+	}
+
+	// Also load enabled extensions declared by installed npm/git packages inside the primary agent dir.
+	if (resolve(agentDir) === resolve(join(dataDir, "agent"))) {
+		const pkgExtensions = await resolveInstalledPackageExtensionEntries().catch(() => []);
+		for (const item of pkgExtensions) {
+			const realExt = await realpath(item.path).catch(() => undefined);
+			const realPkgRoot = await realpath(item.rootDir).catch(() => undefined);
+			if (!realExt || !realPkgRoot) continue;
+			if (disabledExtensions.has(realExt) || disabledExtensions.has(realExt.split(/[\\/]/).at(-1)!)) continue;
+			candidates.push({ path: realExt, scopeRoot: realPkgRoot });
+		}
+	}
+
 	const hosts: PiExtensionProcess[] = [];
 	const tools: ToolDefinition[] = [];
 	const commands: IsolatedPiCommand[] = [];
 	const interceptors: IsolatedPiInterceptors[] = [];
-	if (!mandateId) return { tools, commands, interceptors, dispatchEvent: async () => {}, dispose() {} };
-	if (extensionPaths.length && mandateId) await grantMandateCapability({ mandateId, capability: "extension.invoke", scopePath: realRoot, constraints: { approvalRequired: true, isolatedProcess: true } });
-	for (const path of extensionPaths) {
+	if (!mandateId || candidates.length === 0) return { tools, commands, interceptors, dispatchEvent: async () => {}, dispose() {} };
+
+	const grantedRoots = new Set<string>();
+	for (const candidate of candidates) {
+		if (grantedRoots.has(candidate.scopeRoot)) continue;
+		grantedRoots.add(candidate.scopeRoot);
+		await grantMandateCapability({ mandateId, capability: "extension.invoke", scopePath: candidate.scopeRoot, constraints: { approvalRequired: true, isolatedProcess: true } });
+	}
+	for (const { path, catalogRoot } of candidates) {
 		const authorization = authorizeAction({ mandateId, capability: "extension.invoke", action: "load", resource: path, argumentsDigest: digestActionArguments(path) });
 		if (!authorization.allowed) continue;
 		updateActionAuthorization(authorization.authorizationId, "authorized", "Installed extension scope and active mandate accepted");
@@ -408,7 +437,7 @@ export async function loadIsolatedPiExtensions(agentDir: string, mandateId: stri
 			if (!approved) {
 				decision = "denied";
 				updateActionAuthorization(authorization.authorizationId, "denied", "Third-party extension loading was not approved");
-				await updateCommandCatalog(realRoot, path, []).catch((error) => console.error(`[pi-extension] could not update command catalog: ${String(error)}`));
+				if (catalogRoot) await updateCommandCatalog(catalogRoot, path, []).catch((error) => console.error(`[pi-extension] could not update command catalog: ${String(error)}`));
 				continue;
 			}
 			decision = "approved";
@@ -422,13 +451,17 @@ export async function loadIsolatedPiExtensions(agentDir: string, mandateId: stri
 				toolCall: async (event) => await loadedHost.interceptToolCall(mandateId, event),
 				toolResult: async (event) => await loadedHost.interceptToolResult(mandateId, event),
 			});
-			await updateCommandCatalog(realRoot, path, extensionCommands.map(({ name, description }) => ({ name, description })))
-				.catch((error) => console.error(`[pi-extension] could not update command catalog: ${String(error)}`));
+			if (catalogRoot) {
+				await updateCommandCatalog(catalogRoot, path, extensionCommands.map(({ name, description }) => ({ name, description })))
+					.catch((error) => console.error(`[pi-extension] could not update command catalog: ${String(error)}`));
+			}
 			commands.push(...extensionCommands);
 			updateActionAuthorization(authorization.authorizationId, "succeeded", "Isolated extension loaded and its tool definitions were registered");
 		} catch (error) {
 			host?.dispose();
-			await updateCommandCatalog(realRoot, path, []).catch((catalogError) => console.error(`[pi-extension] could not update command catalog: ${String(catalogError)}`));
+			if (catalogRoot) {
+				await updateCommandCatalog(catalogRoot, path, []).catch((catalogError) => console.error(`[pi-extension] could not update command catalog: ${String(catalogError)}`));
+			}
 			if (decision !== "denied") updateActionAuthorization(authorization.authorizationId, "failed", error instanceof Error ? error.message : String(error));
 			console.error(`[pi-extension] failed to isolate ${path}: ${error instanceof Error ? error.message : String(error)}`);
 		}

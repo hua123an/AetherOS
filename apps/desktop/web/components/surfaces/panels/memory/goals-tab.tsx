@@ -291,7 +291,7 @@ export function GoalsTab({
 						const isUpdating = updatingGoalId === goal.id;
 						const statusColor =
 							goal.status === "completed"
-								? "var(--success)"
+								? "var(--ok)"
 								: goal.status === "blocked"
 								? "var(--danger)"
 								: "var(--accent)";

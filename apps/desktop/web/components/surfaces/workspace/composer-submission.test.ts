@@ -109,7 +109,7 @@ describe("ReferenceWorkspacePreview composer submission callbacks", () => {
 		const tree = render({ selectedInstanceId: "session-1", sending, onSend: send, onSteer: send, onFollowUp: send });
 		await (buttonByTitle(tree, title).props?.onClick as () => Promise<void>)();
 		expect(send).toHaveBeenCalledWith("重试附件", [image], [document]);
-		expect(draftStore.getDraft("session-1")).toEqual({ text: "重试附件", attachments: [image], documents: [document] });
+		expect(draftStore.getDraft("session-1")).toEqual({ text: "重试附件", attachments: [image], documents: [document], referencedSessions: [] });
 	});
 
 	it("does not consume a slash command when documents are attached", async () => {

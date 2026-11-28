@@ -48,7 +48,7 @@ export function AppRail({
 				type="button"
 				className="brand-mark"
 				data-label="今日 OS"
-				title="OpenPI Personal Agent OS"
+				title="AetherOS Personal Agent OS"
 				onClick={() => onNavigate("today")}
 			>
 				π

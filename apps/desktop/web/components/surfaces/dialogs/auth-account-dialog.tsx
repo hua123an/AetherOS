@@ -3,6 +3,7 @@ import { X, Shield, LogIn, LogOut, Check, AlertCircle, Wrench, UserRound, Upload
 import { desktopApi, type CloudSyncStatus } from "../../../api";
 import { supabase, type SupabaseUser } from "../../../lib/supabase-client";
 import { formatShortcut } from "../../../lib/platform";
+import { useDialogEscape } from "./use-dialog-escape";
 
 interface AuthAccountDialogProps {
 	profile: { nickname?: string; avatarEmoji?: string; avatarUrl?: string };
@@ -80,6 +81,7 @@ export const AuthAccountDialog: FC<AuthAccountDialogProps> = ({
 	}, []);
 
 	const isBusy = busy || parentBusy;
+	useDialogEscape(true, onClose, isBusy);
 
 	// Cloud sync status — poll while the dialog is open
 	useEffect(() => {
@@ -320,6 +322,13 @@ export const AuthAccountDialog: FC<AuthAccountDialogProps> = ({
 		setSuccessMessage(null);
 		try {
 			const oauthUrl = supabase.getOAuthUrl(provider);
+			if (desktopApi.isNative && window.location.protocol === "file:") {
+				const state = new URL(oauthUrl).searchParams.get("state");
+				if (!state || !await desktopApi.listenOAuthCallback(state)) throw new Error("无法启动桌面登录回调");
+				await desktopApi.openExternal(oauthUrl);
+				setBusy(false);
+				return;
+			}
 			const width = 640;
 			const height = 750;
 			const left = Math.max(0, ((typeof window !== "undefined" ? window.screen?.width : 1200) || 1200) - width) / 2;
@@ -457,7 +466,13 @@ export const AuthAccountDialog: FC<AuthAccountDialogProps> = ({
 				if (event.target === event.currentTarget && !isBusy) onClose();
 			}}
 		>
-			<div className="dialog conversation-dialog" style={{ maxWidth: "480px", width: "92%" }}>
+			<div
+				className="dialog conversation-dialog"
+				role="dialog"
+				aria-modal="true"
+				aria-label="账户中心"
+				style={{ maxWidth: "480px", width: "92%" }}
+			>
 				<div className="dialog-header">
 					<div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
 						<div
@@ -586,7 +601,7 @@ export const AuthAccountDialog: FC<AuthAccountDialogProps> = ({
 							</div>
 							<div style={{ flex: 1, minWidth: 0 }}>
 								<div style={{ fontWeight: 650, fontSize: "14px", color: "var(--text)" }}>
-									{nickname || "OpenPI 用户"}
+									{nickname || "AetherOS 用户"}
 								</div>
 								<div style={{ fontSize: "12px", color: "var(--text-secondary)", marginTop: "2px" }}>
 									{user.email}
@@ -630,9 +645,11 @@ export const AuthAccountDialog: FC<AuthAccountDialogProps> = ({
 										? "登录凭证已过期，请重新登录"
 										: cloudSync?.lastError
 											? `上次同步出错：${cloudSync.lastError}`
+											: cloudSync?.partial
+											? `部分数据已同步：${cloudSync.partial}`
 											: cloudSync?.lastSyncAt
 												? `上次同步 ${new Date(cloudSync.lastSyncAt).toLocaleTimeString()} · 推送 ${cloudSync.pushed} / 拉取 ${cloudSync.pulled}`
-												: "同步档案 / 定时任务 / 记忆 / 技能 / 会话；设同步口令后 API Key 与会话原文端到端加密"}
+												: "等待首次同步"}
 								</span>
 							</div>
 							<button
@@ -648,7 +665,7 @@ export const AuthAccountDialog: FC<AuthAccountDialogProps> = ({
 
 						<div
 							style={{
-								background: "var(--bg-secondary)",
+								background: "var(--bg-subtle)",
 								borderRadius: "8px",
 								padding: "12px",
 								border: "1px solid var(--border)",

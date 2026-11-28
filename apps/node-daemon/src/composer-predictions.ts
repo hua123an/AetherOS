@@ -1,6 +1,5 @@
-import type { Model } from "@earendil-works/pi-ai";
-import { completeSimple } from "@earendil-works/pi-ai/compat";
 import { loadAetherPiModelConfig } from "./agent/model-config.js";
+import { completeWithAetherModel } from "./agent/pi-completion.js";
 
 const MAX_MESSAGES = 12;
 const MAX_MESSAGE_CHARS = 4_000;
@@ -67,28 +66,21 @@ export async function predictNextMessage(args: Record<string, unknown>): Promise
 			"Return null when intent is unclear, when no action is implied, or when a prediction would authorize or facilitate a high-risk action. Never invent authorization.",
 			"No markdown, explanation, tools, or extra keys.",
 		].join("\n\n");
-		const model: Model<typeof modelConfig.api> = {
-			type: "chat",
-			id: modelConfig.id,
-			name: modelConfig.name,
-			api: modelConfig.api,
-			provider,
-			baseUrl: modelConfig.baseUrl,
-			input: ["text"],
-			cost: modelConfig.cost,
-			contextWindow: modelConfig.contextWindow,
-			maxTokens: 256,
-			reasoning: false,
-		};
-		const result = await completeSimple(model, {
-			systemPrompt,
-			messages: [{ role: "user", content: `Conversation transcript:\n${transcript}`, timestamp: Date.now() }],
-		}, {
+		const result = await completeWithAetherModel({
+			providerId: provider,
+			modelId: modelConfig.id,
+			config,
 			...(providerConfig.apiKey ? { apiKey: providerConfig.apiKey } : {}),
-			maxTokens: 256,
-			signal: AbortSignal.timeout(15_000),
-			timeoutMs: 15_000,
-			maxRetries: 0,
+			context: {
+				systemPrompt,
+				messages: [{ role: "user", content: `Conversation transcript:\n${transcript}`, timestamp: Date.now() }],
+			},
+			options: {
+				maxTokens: 256,
+				signal: AbortSignal.timeout(15_000),
+				timeoutMs: 15_000,
+				maxRetries: 0,
+			},
 		});
 		const text = result.content.filter((part) => part.type === "text").map((part) => part.text).join("");
 		return { prediction: parsePrediction(text) };

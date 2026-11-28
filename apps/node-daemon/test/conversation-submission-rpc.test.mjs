@@ -61,7 +61,7 @@ test("desktop prompt RPC forwards submission IDs and retries do not execute a Pi
 	await writeFile(join(dataDir, "agent", "models.json"), JSON.stringify({ providers: {
 		mock: { name: "Mock", baseUrl: `http://127.0.0.1:${modelPort}/v1`, apiKey: "test-key", models: [{ id: "mock-model" }] },
 	} }));
-	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mock-model" }));
+	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mock-model", autoMemory: false }));
 	const daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 		cwd: process.cwd(),
 		env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
@@ -136,10 +136,24 @@ test("desktop prompt RPC forwards submission IDs and retries do not execute a Pi
 			} finally { db.close(); }
 		});
 		await waitFor(() => events.some((event) => event.event?.type === "pi_error" && event.event.message.includes("Fixture provider rejected")));
+		await waitFor(() => events.some((event) => event.event?.type === "agent_settled" && event.event.status === "failed"));
+		const status = await request(socketPath, { type: "rpc", id: "swarm-status", sessionId, command: { type: "prompt", message: "/swarm" } });
+		assert.equal(status.ok, true, status.error);
+		await waitFor(() => events.some((event) => event.event?.type === "pi_turn_complete" && event.event.text.includes("swarm")));
+		const refreshed = await request(socketPath, { type: "app", id: "after-swarm-status", op: { name: "get_conversation", instanceId: sessionId } });
+		assert.equal(refreshed.data.state.isStreaming, false, "a status-only Swarm command releases its turn");
+		const exit = new Promise((resolve) => daemon.once("exit", resolve));
+		const shutdown = await request(socketPath, { type: "shutdown", id: "shutdown" });
+		assert.equal(shutdown.ok, true, shutdown.error);
+		await exit;
+
 	} finally {
 		subscription?.destroy();
-		daemon.kill("SIGTERM");
-		await new Promise((resolve) => daemon.once("exit", resolve));
+		if (daemon.exitCode === null && daemon.signalCode === null) {
+			const exit = new Promise((resolve) => daemon.once("exit", resolve));
+			daemon.kill("SIGTERM");
+			await exit;
+		}
 		await new Promise((resolve) => modelServer.close(resolve));
 		await rm(isolated, { recursive: true, force: true });
 	}
@@ -180,7 +194,7 @@ test("an interrupted conversation resumes from its durable user checkpoint after
 	await writeFile(join(dataDir, "agent", "models.json"), JSON.stringify({ providers: {
 		mock: { name: "Mock", baseUrl: `http://127.0.0.1:${modelPort}/v1`, apiKey: "test-key", models: [{ id: "mock-model" }] },
 	} }));
-	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mock-model" }));
+	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mock-model", autoMemory: false }));
 	const startDaemon = () => {
 		const child = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 			cwd: process.cwd(),
@@ -302,7 +316,7 @@ test("retry RPC regenerates the assistant reply from existing history without ap
 	await writeFile(join(dataDir, "agent", "models.json"), JSON.stringify({ providers: {
 		mock: { name: "Mock", baseUrl: `http://127.0.0.1:${modelPort}/v1`, apiKey: "test-key", models: [{ id: "mock-model", input: ["text", "image"] }] },
 	} }));
-	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mock-model" }));
+	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mock-model", autoMemory: false }));
 	await writeFile(join(dataDir, "agent", "profile.json"), JSON.stringify({ nickname: "RetryTester", assistantName: "AetherBot" }));
 	const daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 		cwd: process.cwd(),

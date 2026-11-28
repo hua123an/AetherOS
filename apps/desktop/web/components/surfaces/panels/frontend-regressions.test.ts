@@ -22,7 +22,7 @@ describe("project and memory regression rendering", () => {
     const workspace = readFileSync(new URL("../workspace/workspace-preview.tsx", import.meta.url), "utf8");
     expect(workspace).toContain("activeGoals.slice(0, 3).map");
     expect(workspace).toContain("尚未设定目标");
-    for (const placeholder of ["OpenPI 架构改造 72%", "2 个任务已完成", "构建检查通过 · 测试全绿", "决策待裁决: 熔断降级策略"]) {
+    for (const placeholder of ["AetherOS 架构改造 72%", "2 个任务已完成", "构建检查通过 · 测试全绿", "决策待裁决: 熔断降级策略"]) {
       expect(workspace).not.toContain(placeholder);
     }
   });

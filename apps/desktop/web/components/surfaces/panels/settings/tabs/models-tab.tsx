@@ -175,6 +175,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 	const [appSettings, setAppSettings] = useState<AppSettings>({});
 	const [defaultProvider, setDefaultProvider] = useState<string>("");
 	const [defaultModel, setDefaultModel] = useState<string>("");
+	const [savingSwarmModels, setSavingSwarmModels] = useState(false);
 	const [thinkingLevel, setThinkingLevel] = useState<string>("off");
 	const [reviewerSettings, setReviewerSettings] = useState<ReviewerSettings>({
 		enabled: false,
@@ -302,9 +303,21 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			await desktopApi.updateAppSettings({ defaultModel: modelId, defaultProvider: providerId });
 			setDefaultModel(modelId);
 			setDefaultProvider(providerId);
-			window.dispatchEvent(new Event("openpi:app-settings-changed"));
+			window.dispatchEvent(new Event("aether:app-settings-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
+		}
+	};
+
+	const saveSwarmModel = async (key: "swarmDispatchModel" | "swarmReviewModel", value: string) => {
+		setSavingSwarmModels(true);
+		try {
+			const settings = await desktopApi.updateAppSettings({ [key]: value });
+			setAppSettings(settings);
+		} catch (err) {
+			setError(err instanceof Error ? err.message : String(err));
+		} finally {
+			setSavingSwarmModels(false);
 		}
 	};
 
@@ -313,7 +326,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 		try {
 			await desktopApi.updateAppSettings({ defaultThinkingLevel: level });
 			setThinkingLevel(level);
-			window.dispatchEvent(new Event("openpi:app-settings-changed"));
+			window.dispatchEvent(new Event("aether:app-settings-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -325,7 +338,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 		setReviewerSettings(next);
 		try {
 			await desktopApi.updateAppSettings({ reviewer: next });
-			window.dispatchEvent(new Event("openpi:app-settings-changed"));
+			window.dispatchEvent(new Event("aether:app-settings-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -374,7 +387,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 				ok: true,
 			});
 			setTimeout(() => setSyncNotice(null), 4000);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setSyncNotice({
 				providerId,
@@ -408,7 +421,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			await loadData();
 			setFormNotice({ text: `已成功从端点获取并同步 ${res.count} 个模型！`, ok: true });
 			setTimeout(() => setFormNotice(null), 4000);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setFormNotice({
 				text: `获取失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -449,7 +462,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 				ok: true,
 			});
 			setTimeout(() => setBatchNotice(null), 5000);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setBatchNotice({
 				text: `自动探测失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -476,7 +489,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 				ok: true,
 			});
 			setTimeout(() => setBatchNotice(null), 5000);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setBatchNotice({
 				text: `测定失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -506,7 +519,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			setBatchMenuOpenId(null);
 			setBatchNotice({ text: noticeText, ok: true });
 			setTimeout(() => setBatchNotice(null), 3500);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -537,7 +550,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			setIsNewProvider(false);
 			setEditFormModels([]);
 			await loadData();
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -549,7 +562,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 		try {
 			await desktopApi.deleteModelProvider(id);
 			await loadData();
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -604,7 +617,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			setNewModelId("");
 			setNewModelName("");
 			await loadData();
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -620,7 +633,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			const nextModels = currentModels.filter((m) => (typeof m === "string" ? m : m.id) !== modelId);
 			await desktopApi.saveModelProvider(providerId, { ...prov, models: nextModels as any });
 			await loadData();
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -654,7 +667,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 		setVisionSaving(true);
 		try {
 			const next = await desktopApi.configureVisionFallback({
-				enabled: visionConfig?.enabled !== false,
+				enabled: visionConfig?.enabled === true,
 				model: visionModel,
 				...(visionApiKey.trim() ? { apiKey: visionApiKey.trim() } : {}),
 			});
@@ -774,6 +787,42 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 							<Activity size={14} className={pingingId === defaultProvider ? "spin" : ""} />
 							<span>{pingingId === defaultProvider ? "测试中…" : "连通性测试"}</span>
 						</button>
+					</div>
+				</div>
+
+				<div className="thinking-budget-row">
+					<div className="thinking-budget-left">
+						<strong>Swarm 协调模型</strong>
+						<p>派发模型负责拆分任务。验收模型按原始要求汇总成员结果。</p>
+					</div>
+					<div className="hero-model-actions">
+						{([
+							["swarmDispatchModel", "派发模型"],
+							["swarmReviewModel", "验收模型"],
+						] as const).map(([key, label]) => (
+							<label key={key}>
+								<span>{label}</span>
+								<div className="hero-select-wrapper">
+									<select
+										className="hero-select"
+										value={appSettings[key] ?? ""}
+										disabled={savingSwarmModels}
+										onChange={(event) => void saveSwarmModel(key, event.target.value)}
+									>
+										<option value="">沿用会话模型</option>
+										{appSettings[key] && !allModels.some((m) => `${m.provider}/${m.id}` === appSettings[key]) && (
+											<option value={appSettings[key]} disabled>{appSettings[key]}（不可用）</option>
+										)}
+										{allModels.map((m) => (
+											<option key={`${m.provider}/${m.id}`} value={`${m.provider}/${m.id}`}>
+												{m.name} ({m.provider})
+											</option>
+										))}
+									</select>
+									<ChevronDown size={14} className="hero-select-icon" />
+								</div>
+							</label>
+						))}
 					</div>
 				</div>
 
@@ -1067,7 +1116,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 																		top: "calc(100% + 6px)",
 																		right: 0,
 																		width: "210px",
-																		background: "var(--bg-glass-strong, rgba(28, 28, 30, 0.96))",
+																		background: "var(--bg-elevated)",
 																		border: "1px solid var(--border-subtle, rgba(255, 255, 255, 0.18))",
 																		borderRadius: "12px",
 																		padding: "6px",
@@ -1403,7 +1452,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 							<Shield size={24} />
 						</div>
 						<div className="hero-model-details">
-							<span className="hero-model-tag" style={{ color: "#8b5cf6" }}>
+							<span className="hero-model-tag" style={{ color: "var(--text-secondary)" }}>
 								<Sparkles size={12} /> 独立模型评审
 							</span>
 							<span className="hero-model-name">
@@ -1422,8 +1471,8 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 							style={{
 								padding: "8px 14px",
 								fontSize: "12px",
-								background: reviewerSettings.enabled ? "#8b5cf6" : undefined,
-								borderColor: reviewerSettings.enabled ? "#8b5cf6" : undefined,
+								background: reviewerSettings.enabled ? "var(--accent)" : undefined,
+								borderColor: reviewerSettings.enabled ? "var(--accent)" : undefined,
 								color: reviewerSettings.enabled ? "#ffffff" : undefined,
 							}}
 							onClick={() => handleUpdateReviewer({ enabled: !reviewerSettings.enabled })}
@@ -1506,7 +1555,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 					</div>
 				</div>
 
-				<div className="thinking-budget-row" style={{ marginTop: "14px", paddingTop: "14px", borderTop: "1px dashed rgba(168, 85, 247, 0.15)" }}>
+				<div className="thinking-budget-row" style={{ marginTop: "14px", paddingTop: "14px", borderTop: "1px dashed var(--border-subtle)" }}>
 					<div className="thinking-budget-left">
 						<strong>
 							<Zap size={14} /> 执行方式
@@ -1543,7 +1592,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 						</div>
 						<div className="settings-section-card-title">
 							<h3>智谱视觉配置</h3>
-							<span>当主力对话模型不支持多模态图片输入时，自动调度 GLM-4.6V 进行图像理解与 OCR</span>
+							<span>启用后，当主力模型不支持图片时，附件会发送到所选智谱模型进行图像理解与 OCR。</span>
 						</div>
 					</div>
 
@@ -1585,7 +1634,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 										]
 								).map((m) => (
 									<option key={m.id} value={m.id}>
-										{m.name} · {m.priceLabel}
+										{m.name}{m.priceLabel ? ` · ${m.priceLabel}` : ""}
 									</option>
 								))}
 							</select>
@@ -1671,9 +1720,9 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 													padding: "4px 8px",
 													fontSize: "11px",
 													borderRadius: "6px",
-													border: editFormName === preset.name ? "1px solid var(--accent-primary)" : "1px solid rgba(255, 255, 255, 0.12)",
-													background: editFormName === preset.name ? "rgba(99, 102, 241, 0.18)" : "transparent",
-													color: editFormName === preset.name ? "var(--accent-primary)" : "var(--text-primary)",
+													border: editFormName === preset.name ? "1px solid var(--accent)" : "1px solid rgba(255, 255, 255, 0.12)",
+													background: editFormName === preset.name ? "var(--bg-active)" : "transparent",
+													color: editFormName === preset.name ? "var(--accent)" : "var(--text-primary)",
 												}}
 												onClick={() => {
 													setEditFormName(preset.name);
@@ -1778,7 +1827,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 							{editFormModels.length > 0 && (
 								<div style={{ padding: "8px 12px", borderRadius: "8px", background: "rgba(255, 255, 255, 0.04)", border: "1px solid rgba(255, 255, 255, 0.08)", display: "flex", flexDirection: "column", gap: "4px" }}>
 									<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "12px" }}>
-										<strong style={{ color: "var(--accent-primary)" }}>✓ 已就绪模型 ({editFormModels.length} 个)</strong>
+										<strong style={{ color: "var(--accent)" }}>✓ 已就绪模型 ({editFormModels.length} 个)</strong>
 										<span style={{ fontSize: "11px", color: "var(--text-tertiary)" }}>保存服务商时将自动写入模型池</span>
 									</div>
 									<div style={{ fontSize: "11px", color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>

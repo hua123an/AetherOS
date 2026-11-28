@@ -2,9 +2,9 @@ import { type FC, type ReactNode, useCallback, useEffect, useState } from "react
 import { desktopApi } from "../../../../../api";
 import { desktopCapabilities } from "../../../../../lib/platform";
 import { normalizeHttpProxy } from "../../../../../lib/frontend-fixes";
-import { Check, RefreshCw } from "../../../../icons";
+import { Check } from "../../../../icons";
 import type { AppSettings } from "../../../../../lib/app-types";
-import { useTheme, THEME_PRESETS, type ThemeMode } from "../../../../../lib/theme-manager";
+import { useTheme, type ThemeMode } from "../../../../../lib/theme-manager";
 
 interface GeneralTabProps {
 	instanceId?: string;
@@ -26,7 +26,7 @@ function Toggle({ label, checked, disabled, onChange }: { label: string; checked
 }
 
 export const GeneralTab: FC<GeneralTabProps> = () => {
-	const { mode: themeMode, flavor: themeFlavor, effectiveMode, setMode: setThemeMode, setTheme } = useTheme();
+	const { mode: themeMode, setMode: setThemeMode } = useTheme();
 	const [settings, setSettings] = useState<AppSettings>({});
 	const [loading, setLoading] = useState(false);
 	const [saving, setSaving] = useState(false);
@@ -37,12 +37,17 @@ export const GeneralTab: FC<GeneralTabProps> = () => {
 	const [desktopNotifications, setDesktopNotifications] = useState(true);
 	const [notificationThresholdSec, setNotificationThresholdSec] = useState(5);
 	const [httpProxy, setHttpProxy] = useState("");
+	const [petVisible, setPetVisible] = useState(true);
 
 	const loadSettings = useCallback(async () => {
 		setLoading(true);
 		try {
-			const s = await desktopApi.getAppSettings();
+			const [s, petState] = await Promise.all([
+				desktopApi.getAppSettings(),
+				desktopApi.getPetWindowState().catch(() => true),
+			]);
 			setSettings(s);
+			setPetVisible(Boolean(petState));
 			if (s.autoCompact !== undefined) setAutoCompact(Boolean(s.autoCompact));
 			if (s.reserveTokens) setReserveTokens(s.reserveTokens);
 			if (s.autoMemory !== undefined) setAutoMemory(Boolean(s.autoMemory));
@@ -67,7 +72,7 @@ export const GeneralTab: FC<GeneralTabProps> = () => {
 			setSettings(payload);
 			setSaveToast("设置已保存");
 			setTimeout(() => setSaveToast(null), 2500);
-			window.dispatchEvent(new Event("openpi:app-settings-changed"));
+			window.dispatchEvent(new Event("aether:app-settings-changed"));
 		} catch (err) {
 			setSaveToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
 		} finally {
@@ -75,7 +80,18 @@ export const GeneralTab: FC<GeneralTabProps> = () => {
 		}
 	};
 
-	if (loading) return <div className="product-empty"><RefreshCw size={24} className="spin" /><strong>加载设置中…</strong></div>;
+	if (loading) {
+		return (
+			<div className="settings-scroll-wrapper settings-general" aria-busy="true" aria-label="加载设置中">
+				<div className="settings-view-header"><h2>常规</h2></div>
+				<div className="surface-skeleton-stack">
+					<div className="surface-skeleton surface-skeleton-card" />
+					<div className="surface-skeleton surface-skeleton-card" style={{ height: 140 }} />
+					<div className="surface-skeleton surface-skeleton-card" />
+				</div>
+			</div>
+		);
+	}
 
 	return (
 		<div className="settings-scroll-wrapper settings-general">
@@ -92,33 +108,29 @@ export const GeneralTab: FC<GeneralTabProps> = () => {
 							)}
 						</div>
 					</SettingRow>
-					<details className="settings-disclosure settings-theme-picker">
-						<summary>主题配色<span className="settings-summary-value">{THEME_PRESETS.find((p) => p.id === themeFlavor)?.name.split(" (")[0]}</span></summary>
-						<div className="settings-disclosure-content">
-							{(["light", "dark"] as const).map((mode) => <div key={mode} className="settings-palette-group">
-								<span className="settings-field-label">{mode === "light" ? "浅色" : "深色"}</span>
-								<div className="settings-palette-grid">{THEME_PRESETS.filter((p) => p.mode === mode).map((preset) =>
-									<button key={preset.id} type="button" className="settings-palette-option" aria-pressed={effectiveMode === mode && themeFlavor === preset.id} onClick={() => setTheme({ mode: preset.mode, flavor: preset.id })}>
-										<span className="settings-palette-swatch" style={{ background: preset.swatches.bg, borderColor: preset.swatches.accent }}><span style={{ background: preset.swatches.accent }} /></span>
-										{preset.name.split(" (")[0]}
-									</button>
-								)}</div>
-							</div>)}
-						</div>
-					</details>
+					<SettingRow title="桌面灵动宠" description="在桌面悬浮显示极简灵动球，实时联动思考、执行与完成状态；支持拖拽与双击唤起主窗口。">
+						<Toggle
+							label="桌面灵动宠"
+							checked={petVisible}
+							onChange={(value) => {
+								setPetVisible(value);
+								void desktopApi.setPetWindowVisible(value).catch(() => undefined);
+							}}
+						/>
+					</SettingRow>
 				</div>
 			</section>
 
 			<section className="settings-section-card" aria-label="会话与通知">
 				<div className="settings-section-card-header"><div className="settings-section-card-title"><h3>会话与通知</h3></div></div>
 				<div className="settings-section-card-body">
-					<SettingRow title="自动压缩长会话" description="接近上下文上限时总结历史，保留后续对话空间。">
+					<SettingRow title="自动压缩长会话" description="每轮发送前估算上下文：超过 15 万字符就先总结历史再发请求，压缩失败会照原样发送。">
 						<Toggle label="自动压缩长会话" checked={autoCompact} disabled={saving} onChange={(value) => { setAutoCompact(value); void handleSave({ autoCompact: value }); }} />
 					</SettingRow>
 					<SettingRow title="自动记忆" description="提取偏好和重要背景，供后续会话使用。">
 						<Toggle label="自动记忆" checked={autoMemory} disabled={saving} onChange={(value) => { setAutoMemory(value); void handleSave({ autoMemory: value }); }} />
 					</SettingRow>
-					<SettingRow title="任务完成通知" description={desktopCapabilities.desktopNotifications ? "后台任务完成时发送桌面通知。" : "当前平台暂不支持桌面通知。"}>
+					<SettingRow title="任务完成通知" description={desktopCapabilities.desktopNotifications ? "接收任务结果、审批请求和到期提醒的桌面通知。" : "当前平台暂不支持桌面通知。"}>
 						<Toggle label="任务完成通知" checked={desktopCapabilities.desktopNotifications && desktopNotifications} disabled={saving || !desktopCapabilities.desktopNotifications} onChange={(value) => { setDesktopNotifications(value); void handleSave({ desktopNotifications: value }); }} />
 					</SettingRow>
 					{desktopCapabilities.desktopNotifications && desktopNotifications && <SettingRow title="仅通知超过此时长的任务">

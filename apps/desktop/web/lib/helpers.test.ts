@@ -195,15 +195,15 @@ describe("message reasoning", () => {
 
 describe("trajectory helpers", () => {
 	it("formats bash actions with verb Ran and command target", () => {
-		const res = formatActionItem("bash", { command: "npm test -w @openpi/desktop" }, "All passed", false);
+		const res = formatActionItem("bash", { command: "npm test -w @aether/desktop" }, "All passed", false);
 		expect(res.actionType).toBe("bash");
 		expect(res.verb).toBe("Ran");
-		expect(res.target).toBe("npm test -w @openpi/desktop");
+		expect(res.target).toBe("npm test -w @aether/desktop");
 		expect(res.badge).toBe("✓");
 	});
 
 	it("formats file read actions with verb Analyzed and line numbers", () => {
-		const res = formatActionItem("read_file", { path: "/Users/huaan/openpi-next/apps/desktop/web/App.tsx", startLine: 580, endLine: 610 }, "code", false);
+		const res = formatActionItem("read_file", { path: "/Users/huaan/aether-next/apps/desktop/web/App.tsx", startLine: 580, endLine: 610 }, "code", false);
 		expect(res.actionType).toBe("read");
 		expect(res.verb).toBe("Analyzed");
 		expect(res.target).toBe("apps/desktop/web/App.tsx #L580-610");
@@ -211,8 +211,20 @@ describe("trajectory helpers", () => {
 	});
 
 	it("cleans paths for any workspace cleanly", () => {
-		const res = formatActionItem("write", { path: "/Users/huaan/deepseek-harness-master/apps/desktop/src-tauri/src/health_check.rs" }, "ok", false);
-		expect(res.target).toBe("apps/desktop/src-tauri/src/health_check.rs");
+		const res = formatActionItem("write", { path: "/Users/huaan/deepseek-harness-master/apps/node-daemon/src/index.ts" }, "ok", false);
+		expect(res.target).toBe("apps/node-daemon/src/index.ts");
+		expect(res.rawPath).toBe("/Users/huaan/deepseek-harness-master/apps/node-daemon/src/index.ts");
+	});
+
+	it("preserves rawPath and avoids duplicating workspace/ prefix for ~/.aether/workspace files", () => {
+		const fullPath = "/Users/huaan/.aether/workspace/pelican-bike/index.html";
+		const withCwd = formatActionItem("write", { path: fullPath }, "ok", false, "/Users/huaan/.aether/workspace");
+		expect(withCwd.target).toBe("pelican-bike/index.html");
+		expect(withCwd.rawPath).toBe(fullPath);
+
+		const withoutCwd = formatActionItem("write", { path: fullPath }, "ok", false);
+		expect(withoutCwd.target).toBe("pelican-bike/index.html");
+		expect(withoutCwd.rawPath).toBe(fullPath);
 	});
 
 	it("formats search actions with verb Searched and line counts", () => {

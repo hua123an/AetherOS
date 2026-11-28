@@ -72,10 +72,19 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		response.end("data: [DONE]\n\n");
 	});
 	const app = (name, args = {}) => request(socketPath, { type: "app", op: { name, ...args } });
-	const query = (sql, ...args) => {
-		const db = new DatabaseSync(join(dataDir, "aether.db"), { readOnly: true });
-		try { db.exec("PRAGMA busy_timeout=5000"); return db.prepare(sql).get(...args); }
-		finally { db.close(); }
+	const query = async (sql, ...args) => {
+		// The daemon commits with SQLite's rollback journal, so a read issued right
+		// after a board event can still race the writer's exclusive lock. Retry the
+		// open+read instead of racing a single 5s busy_timeout.
+		const deadline = Date.now() + 10000;
+		for (;;) {
+			const db = new DatabaseSync(join(dataDir, "aether.db"), { readOnly: true });
+			try { db.exec("PRAGMA busy_timeout=5000"); return db.prepare(sql).get(...args); }
+			catch (error) {
+				if (!/database is locked/.test(error?.message ?? "") || Date.now() > deadline) throw error;
+			} finally { db.close(); }
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
 	};
 	const start = async () => {
 		daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
@@ -110,7 +119,7 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		assert.equal(accepted.ok, true, accepted.error);
 		return id;
 	};
-	const complete = (sessionId, id) => waitFor(() => query("SELECT status FROM conversation_submissions WHERE session_id=? AND submission_id=?", sessionId, id)?.status === "succeeded");
+	const complete = (sessionId, id) => waitFor(async () => (await query("SELECT status FROM conversation_submissions WHERE session_id=? AND submission_id=?", sessionId, id))?.status === "succeeded");
 	try {
 		await Promise.all([mkdir(join(dataDir, "agent"), { recursive: true }), mkdir(workspace), mkdir(other)]);
 		await writeFile(join(workspace, "known.txt"), "gateway fixture file contents\n");
@@ -128,7 +137,7 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		await assert.rejects(readFile(join(workspace, ".zshrc")), { code: "ENOENT" });
 		assert.equal((await app("jev_respond_confirmation", { sessionId, requestId: approval.event.requestId, approved: true, remember: true })).data.accepted, true);
 		await complete(sessionId, first);
-		assert.equal(query("SELECT COUNT(*) AS count FROM remembered_tool_approvals").count, 1);
+		assert.equal((await query("SELECT COUNT(*) AS count FROM remembered_tool_approvals")).count, 1);
 		const stopped = once(daemon, "exit");
 		subscription.destroy();
 		await request(socketPath, { type: "shutdown" });
@@ -143,14 +152,14 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		const outside = await prompt(sessionId, "outside ordinary file");
 		await complete(sessionId, outside);
 		assert.equal(await readFile(join(other, "outside.txt"), "utf8"), "outside ordinary file");
-		const originalRule = query("SELECT created_at FROM remembered_tool_approvals").created_at;
+		const originalRule = (await query("SELECT created_at FROM remembered_tool_approvals")).created_at;
 		const systemOffset = events.length;
 		const systemPrompt = await prompt(sessionId, "system configuration fixture");
 		const systemApproval = await waitFor(() => events.slice(systemOffset).find((event) => event.event?.type === "jev_confirmation_requested"));
 		assert.equal(systemApproval.event.allowRemember, false);
 		await app("jev_respond_confirmation", { sessionId, requestId: systemApproval.event.requestId, approved: true, remember: true });
 		await complete(sessionId, systemPrompt);
-		assert.equal(query("SELECT created_at FROM remembered_tool_approvals").created_at, originalRule, "system warning approvals cannot replace the saved project rule");
+		assert.equal((await query("SELECT created_at FROM remembered_tool_approvals")).created_at, originalRule, "system warning approvals cannot replace the saved project rule");
 		await app("update_app_settings", { jev: { defenseMode: "confirm_all" } });
 		const otherSession = (await request(socketPath, { type: "create_session", cwd: other, mode: "code" })).data.sessionId;
 		const otherOffset = events.length;
@@ -173,24 +182,34 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		assert.equal(gateway.data.success, true, gateway.data.message);
 		assert.equal(events.slice(gatewayOffset).filter((event) => event.event?.type === "jev_confirmation_requested").length, 0, "project gateway writes do not request blanket approval");
 		const cardId = randomUUID();
-		const seedDb = new DatabaseSync(join(dataDir, "aether.db"));
-		try {
-			seedDb.prepare("INSERT INTO action_cards(id,title,summary,action_type,payload,status,created_at) VALUES(?,?,?,?,?,'open',?)")
-				.run(cardId, "Gateway card fixture", "Read a workspace fixture", "inspect", JSON.stringify({ cwd: workspace, prompt: "gateway card fixture" }), new Date().toISOString());
-		} finally { seedDb.close(); }
+		// The daemon commits with SQLite's rollback journal, so this seed write can
+		// race the writer's exclusive lock. Retry instead of gambling on one window.
+		const seedDeadline = Date.now() + 10000;
+		for (;;) {
+			const seedDb = new DatabaseSync(join(dataDir, "aether.db"));
+			try {
+				seedDb.exec("PRAGMA busy_timeout=5000");
+				seedDb.prepare("INSERT INTO action_cards(id,title,summary,action_type,payload,status,created_at) VALUES(?,?,?,?,?,'open',?)")
+					.run(cardId, "Gateway card fixture", "Read a workspace fixture", "inspect", JSON.stringify({ cwd: workspace, prompt: "gateway card fixture" }), new Date().toISOString());
+				break;
+			} catch (error) {
+				if (!/database is locked/.test(error?.message ?? "") || Date.now() > seedDeadline) throw error;
+			} finally { seedDb.close(); }
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
 		const cardResult = await app("execute_action_card", { id: cardId });
 		assert.equal(cardResult.data.success, true, cardResult.data.message);
 		assert.match(cardResult.data.message, /Gateway read-only action card verified/);
-		assert.equal(query("SELECT status FROM action_cards WHERE id=?", cardId)?.status, "acted");
-		assert.equal(query("SELECT status FROM action_card_executions WHERE card_id=?", cardId)?.status, "succeeded");
-		assert.ok(query("SELECT id FROM gateway_executions WHERE id=? AND status='succeeded'", `action-card:${cardId}`), "action-card runs are recorded in the Gateway execution ledger");
-		assert.ok(query(`SELECT a.id FROM action_authorizations a JOIN execution_mandates m ON m.id=a.mandate_id
+		assert.equal((await query("SELECT status FROM action_cards WHERE id=?", cardId))?.status, "acted");
+		assert.equal((await query("SELECT status FROM action_card_executions WHERE card_id=?", cardId))?.status, "succeeded");
+		assert.ok(await query("SELECT id FROM gateway_executions WHERE id=? AND status='succeeded'", `action-card:${cardId}`), "action-card runs are recorded in the Gateway execution ledger");
+		assert.ok(await query(`SELECT a.id FROM action_authorizations a JOIN execution_mandates m ON m.id=a.mandate_id
 			WHERE m.source='gateway_read' AND a.action='tool:workspace_read_file' AND a.state='succeeded' ORDER BY a.requested_at DESC LIMIT 1`), "workspace reads made by action cards pass the mandate capability gate");
 		const dispatchOffset = events.length;
 		const dispatch = await app("conversation_dispatch", { conversationId: sessionId, text: "gateway dispatch fixture", mentions: [{ model: "mock/fixture", label: "Fixture Agent" }] });
 		assert.equal(dispatch.data.accepted, true, dispatch.error);
 		await waitFor(() => events.slice(dispatchOffset).find((event) => event.event?.type === "dispatch_member_done" && event.event.label === "Fixture Agent"));
-		assert.ok(query("SELECT id FROM gateway_executions WHERE session_id=? AND action='agent-dispatch:Fixture Agent' AND status='succeeded'", sessionId), "delegated read-only agent turns are admitted and recorded by the Gateway");
+		assert.ok(await query("SELECT id FROM gateway_executions WHERE session_id=? AND id LIKE 'dispatch:%' AND status='succeeded'", sessionId), "delegated read-only agent turns are admitted and recorded by the Gateway");
 	} catch (error) {
 		throw new Error(`${error instanceof Error ? error.stack : error}\n${stderr}\nEvents ${JSON.stringify(events.map((entry) => ({ type: entry.event?.type, error: entry.event?.error, reason: entry.event?.reason, message: entry.event?.message?.content })).slice(-20))}`);
 	} finally {

@@ -34,8 +34,8 @@ describe("ChatStatusBar", () => {
 		const html = renderStatus(status, { detail: "很长的执行详情" });
 
 		expect(html).toContain(`pa-chat-status-${status}`);
-		expect(html).toContain(`OpenPI · ${label}`);
-		expect(html).toContain(`aria-label="OpenPI ${label}，查看状态详情"`);
+		expect(html).toContain(`AetherOS · ${label}`);
+		expect(html).toContain(`aria-label="AetherOS ${label}，查看状态详情"`);
 		expect(html).not.toContain("目标长文本不应在默认状态行挂载");
 		expect(html).not.toContain("查看活动长文本");
 		expect(html).not.toContain("查看活动");

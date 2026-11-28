@@ -1,12 +1,20 @@
+import { classifyPiFailure, piFailureSummary } from "./failure-diagnostics.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { getAppSettings } from "../conversation-config.js";
-import { registerMandateRevocationHandler } from "../authorization-ops.js";
+import { tryAutomaticToolApproval } from "../approval-policy.js";
+import { assertActionAuthorizationExecutable, authorizeAction, beginExecutionMandate, closeExecutionMandate, digestActionArguments, registerMandateRevocationHandler, updateActionAuthorization } from "../authorization-ops.js";
+import { formatForegroundContext } from "../foreground-context.js";
+import { buildRuntimeContextAsync } from "../context-builder.js";
 import { finishMcpServerState, setMcpServerState } from "../mcp-config.js";
 import { finishAutonomousAction, finishPiRunBudget, piWorkerCapacityError, recordPiRunBudgetUsage, registerKillSwitchHandler, reserveAutonomousAction, reservePiRunBudget, reservePiWorkerTree, type PiUsageCategory } from "../safety-ops.js";
+import { requestCapabilityApproval, type JevApprovalHandler } from "./capability-gateway.js";
+import { disposeMcpPool, loadMcpTools } from "./mcp-tools.js";
+import { loadAetherPiModelConfig } from "./model-config.js";
+import { fingerprintAetherModelConfig } from "./pi-completion.js";
 import { DEFAULT_PI_RUN_BUDGET, enforceHardRunLimits, INTERACTIVE_RUN_MS, INTERACTIVE_RUN_TOKENS, MAX_INTERACTIVE_TOOL_CALLS, interactiveRunBudget, type PiRunBudget } from "./run-governance.js";
 import { enforceProcessTreeCpuLimit, enforceProcessTreeRssLimit, signalProcessTree } from "./process-memory.js";
 import { signPiWorkerMessage, verifyPiWorkerMessage, type PiWorkerMessage, type PiWorkerToolDescriptor } from "./pi-worker-protocol.js";
@@ -15,6 +23,7 @@ import type { PiRunUsage } from "./run-governance.js";
 
 type WorkerOptions = Omit<PiTurnOptions, "signal" | "tools" | "onSession" | "onSessionControl" | "onMandateReady" | "onEvent" | "onUsage" | "onMemorySample" | "maxMemoryMb" | "onCpuSample" | "maxCpuSeconds" | "onUiRequest" | "onCheckpointMessage" | "requestToolApproval"> & { tools: []; workerChild: true };
 type WorkerCallbacks = Pick<PiTurnOptions, "signal" | "tools" | "onEvent" | "onUsage" | "onUiRequest" | "onCheckpointMessage" | "requestToolApproval" | "onMemorySample" | "onCpuSample">;
+type TurnOutcome = { result: unknown; keptWarm: boolean; historyLength?: number };
 
 function toJsonValue<T>(value: T): T {
 	const serialized = JSON.stringify(value);
@@ -39,49 +48,93 @@ function workerHeapLimitMb(requestedRssLimitMb?: number): number | undefined {
 	return Math.max(128, Math.min(4096, Math.floor(bytes / (1024 * 1024) * 0.65)));
 }
 
+function assistantTailDigest(messages: readonly unknown[] | undefined): string {
+	if (!Array.isArray(messages) || messages.length === 0) return "";
+	for (let i = messages.length - 1; i >= 0; i -= 1) {
+		const msg = messages[i];
+		if (!msg || typeof msg !== "object") continue;
+		const rec = msg as { role?: unknown; content?: unknown };
+		if (rec.role !== "assistant") continue;
+		const text = typeof rec.content === "string"
+			? rec.content
+			: Array.isArray(rec.content)
+				? rec.content
+					.filter((part): part is { type: string; text: string } => Boolean(part && typeof part === "object" && (part as { type?: unknown }).type === "text" && typeof (part as { text?: unknown }).text === "string"))
+					.map((part) => part.text)
+					.join("")
+				: "";
+		return createHash("sha256").update(text).digest("hex").slice(0, 16);
+	}
+	return "";
+}
+
+function toolDescriptorsFingerprint(descriptors: readonly PiWorkerToolDescriptor[]): string {
+	const normalized = descriptors
+		.map((tool) => ({ name: tool.name, exposure: tool.exposure ?? "", namespace: tool.namespace?.name ?? "" }))
+		.sort((left, right) => left.name.localeCompare(right.name));
+	return createHash("sha256").update(JSON.stringify(normalized)).digest("hex").slice(0, 16);
+}
+
+function piSettingsFingerprint(settings: Record<string, unknown>): string {
+	return createHash("sha256").update(JSON.stringify({
+		cacheWarming: settings.cacheWarming ?? "idle",
+		transport: settings.transport ?? settings.piTransport ?? "auto",
+		notices: settings.notices ?? settings.piNotices ?? null,
+		mcpToolSearchThreshold: settings.mcpToolSearchThreshold ?? null,
+		piPermissionMode: settings.piPermissionMode ?? "bypass",
+	})).digest("hex").slice(0, 16);
+}
+
+let idleSessionEventHandler: ((sessionId: string, event: unknown) => void) | undefined;
+
+/** Register a daemon-level sink for background idle events emitted by warm Pi sessions (e.g. `cache_warm` notices). */
+export function registerIdleSessionEventHandler(handler: ((sessionId: string, event: unknown) => void) | undefined): void {
+	idleSessionEventHandler = handler;
+}
+
 class PiWorkerHost {
 	private readonly child: ChildProcessWithoutNullStreams;
 	private readonly secret = randomUUID() + randomUUID();
-	private readonly callbacks: WorkerCallbacks;
-	private readonly tools: Map<string, NonNullable<PiTurnOptions["tools"]>[number]>;
+	private callbacks: WorkerCallbacks;
+	private tools: Map<string, NonNullable<PiTurnOptions["tools"]>[number]>;
 	private readonly sessionId?: string;
-	private readonly terminal: Promise<unknown>;
-	private resolveTerminal!: (value: unknown) => void;
+	private terminal!: Promise<TurnOutcome>;
+	private resolveTerminal!: (value: TurnOutcome) => void;
 	private rejectTerminal!: (error: Error) => void;
 	private readonly pending = new Map<string, { resolve: (message: PiWorkerMessage) => void; reject: (error: Error) => void; onUpdate?: (value: unknown) => void }>();
-	private readonly stopMemoryMonitor: () => void;
-	private readonly stopCpuMonitor: () => void;
-	private readonly workerAbort = new AbortController();
-	private readonly workerSignal: AbortSignal;
+	private stopMemoryMonitor: () => void = () => {};
+	private stopCpuMonitor: () => void = () => {};
+	private workerAbort = new AbortController();
+	private workerSignal: AbortSignal;
 	private unregisterKillSwitch: () => void = () => {};
 	private unregisterMandateRevocation: (() => void) | undefined;
+	private unregisterSignalAbort: () => void = () => {};
+	private mandateId: string | undefined;
 	private closed = false;
+	private idle = false;
 	private nextId = 0;
-	private readonly ready: Promise<void>;
+	private ready!: Promise<void>;
 	private readonly uiIds = new Set<string>();
 	private resolveReady!: () => void;
 	private rejectReady!: (error: Error) => void;
+	private onUnexpectedExit?: () => void;
 
-	constructor(child: ChildProcessWithoutNullStreams, callbacks: WorkerCallbacks, tools: Map<string, NonNullable<PiTurnOptions["tools"]>[number]>, sessionId?: string, maxMemoryMb?: number, maxCpuSeconds?: number) {
-		this.child = child; this.callbacks = callbacks; this.tools = tools; this.sessionId = sessionId;
+	constructor(
+		child: ChildProcessWithoutNullStreams,
+		callbacks: WorkerCallbacks,
+		tools: Map<string, NonNullable<PiTurnOptions["tools"]>[number]>,
+		sessionId?: string,
+		maxMemoryMb?: number,
+		maxCpuSeconds?: number,
+	) {
+		this.child = child;
+		this.callbacks = callbacks;
+		this.tools = tools;
+		this.sessionId = sessionId;
 		this.workerSignal = callbacks.signal ? AbortSignal.any([callbacks.signal, this.workerAbort.signal]) : this.workerAbort.signal;
-		this.terminal = new Promise((resolve, reject) => { this.resolveTerminal = resolve; this.rejectTerminal = reject; });
-		this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
-		const rssLimitBytes = workerRssLimitBytes(maxMemoryMb);
-		this.stopMemoryMonitor = child.pid && rssLimitBytes > 0 ? enforceProcessTreeRssLimit({
-			pid: child.pid,
-			limitBytes: rssLimitBytes,
-			onSample: (rss) => callbacks.onMemorySample?.(rss),
-			onLimit: (rss) => this.terminate(new Error(`Pi worker process tree exceeded the ${Math.round(rssLimitBytes / 1048576)} MiB RSS limit (${Math.ceil(rss / 1048576)} MiB)`)),
-			onMonitorError: (error) => this.terminate(new Error(`Pi worker RSS monitoring failed closed: ${error.message}`)),
-		}) : () => {};
-		this.stopCpuMonitor = child.pid && Number.isFinite(maxCpuSeconds) && maxCpuSeconds! > 0 ? enforceProcessTreeCpuLimit({
-			pid: child.pid,
-			maxCpuSeconds: maxCpuSeconds!,
-			onSample: (cpu) => callbacks.onCpuSample?.(cpu),
-			onLimit: (cpu) => this.terminate(new Error(`Pi worker process tree exceeded its ${Math.floor(maxCpuSeconds!)} CPU-second budget (${Math.ceil(cpu)} seconds used)`)),
-			onMonitorError: (error) => this.terminate(new Error(`Pi worker CPU monitoring failed closed: ${error.message}`)),
-		}) : () => {};
+		this.resetTurnPromises();
+		this.startResourceMonitors(maxMemoryMb, maxCpuSeconds);
+
 		const lines = createInterface({ input: child.stdout });
 		lines.on("line", (line) => {
 			if (line.length > 64 * 1024 * 1024) { this.terminate(new Error("Pi worker IPC frame exceeded 64 MiB")); return; }
@@ -95,9 +148,13 @@ class PiWorkerHost {
 		child.stdin.on("error", (error) => this.terminate(new Error(`Pi worker IPC write failed: ${error.message}`)));
 		child.on("error", (error) => this.terminate(error));
 		child.on("exit", (code, signal) => {
-			this.stopMemoryMonitor();
-			this.stopCpuMonitor();
-			this.unregisterKillSwitch(); this.unregisterMandateRevocation?.();
+			this.onUnexpectedExit?.();
+			if (this.closed) return;
+			this.stopResourceMonitors();
+			this.unregisterTurnListeners();
+			this.closeLeakedMandate();
+			this.closed = true;
+			if (this.idle) return;
 			const error = new Error(`Pi worker exited before completing (${signal ?? code ?? "unknown"})`);
 			this.rejectReady(error);
 			this.failPending(error);
@@ -105,10 +162,71 @@ class PiWorkerHost {
 		});
 	}
 
+	private resetTurnPromises(): void {
+		this.terminal = new Promise((resolve, reject) => { this.resolveTerminal = resolve; this.rejectTerminal = reject; });
+		this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
+		// Prevent unhandled rejections if a failure occurs before callers await ready/terminal.
+		this.ready.catch(() => {});
+		this.terminal.catch(() => {});
+	}
+
+	private startResourceMonitors(maxMemoryMb?: number, maxCpuSeconds?: number): void {
+		this.stopResourceMonitors();
+		const rssLimitBytes = workerRssLimitBytes(maxMemoryMb);
+		this.stopMemoryMonitor = this.child.pid && rssLimitBytes > 0 ? enforceProcessTreeRssLimit({
+			pid: this.child.pid,
+			limitBytes: rssLimitBytes,
+			onSample: (rss) => this.callbacks.onMemorySample?.(rss),
+			onLimit: (rss) => this.terminate(new Error(`Pi worker process tree exceeded the ${Math.round(rssLimitBytes / 1048576)} MiB RSS limit (${Math.ceil(rss / 1048576)} MiB)`)),
+			onMonitorError: (error) => this.terminate(new Error(`Pi worker RSS monitoring failed closed: ${error.message}`)),
+		}) : () => {};
+		this.stopCpuMonitor = this.child.pid && Number.isFinite(maxCpuSeconds) && maxCpuSeconds! > 0 ? enforceProcessTreeCpuLimit({
+			pid: this.child.pid,
+			maxCpuSeconds: maxCpuSeconds!,
+			onSample: (cpu) => this.callbacks.onCpuSample?.(cpu),
+			onLimit: (cpu) => this.terminate(new Error(`Pi worker process tree exceeded its ${Math.floor(maxCpuSeconds!)} CPU-second budget (${Math.ceil(cpu)} seconds used)`)),
+			onMonitorError: (error) => this.terminate(new Error(`Pi worker CPU monitoring failed closed: ${error.message}`)),
+		}) : () => {};
+	}
+
+	private stopResourceMonitors(): void {
+		this.stopMemoryMonitor();
+		this.stopMemoryMonitor = () => {};
+		this.stopCpuMonitor();
+		this.stopCpuMonitor = () => {};
+	}
+
+	private unregisterTurnListeners(): void {
+		this.unregisterKillSwitch();
+		this.unregisterKillSwitch = () => {};
+		this.unregisterMandateRevocation?.();
+		this.unregisterMandateRevocation = undefined;
+		this.unregisterSignalAbort();
+		this.unregisterSignalAbort = () => {};
+		if (this.sessionId) {
+			const requests = uiResponders.get(this.sessionId);
+			for (const id of this.uiIds) requests?.delete(id);
+			this.uiIds.clear();
+			if (requests && !requests.size) uiResponders.delete(this.sessionId);
+		}
+	}
+
+	private bindTurnAbortListeners(): void {
+		this.unregisterTurnListeners();
+		this.unregisterKillSwitch = registerKillSwitchHandler(() => this.terminate(new Error("Global kill switch stopped the Pi worker")));
+		const signal = this.callbacks.signal;
+		if (signal) {
+			const onAbort = () => this.terminate(signal.reason instanceof Error ? signal.reason : new Error("Pi worker cancelled"));
+			signal.addEventListener("abort", onAbort, { once: true });
+			this.unregisterSignalAbort = () => signal.removeEventListener("abort", onAbort);
+		}
+	}
+
 	private async handle(message: PiWorkerMessage): Promise<void> {
 		switch (message.type) {
 			case "ready": this.resolveReady(); return;
 			case "mandate":
+				this.mandateId = message.mandateId;
 				this.unregisterMandateRevocation?.();
 				this.unregisterMandateRevocation = registerMandateRevocationHandler(message.mandateId, () => this.terminate(new Error("Execution mandate was revoked")));
 				return;
@@ -118,7 +236,10 @@ class PiWorkerHost {
 				try {
 					const result = await tool.execute(message.toolCallId, message.params, this.workerSignal, (update) => this.send({ id: this.id(), type: "tool_update", requestId: message.requestId, update }), undefined as never);
 					this.send({ id: this.id(), type: "tool_result", requestId: message.requestId, result: toJsonValue(result) });
-				} catch (error) { this.send({ id: this.id(), type: "tool_result", requestId: message.requestId, error: error instanceof Error ? error.message : String(error) }); }
+				} catch (error) {
+					console.warn("[pi-worker] tool failed", { sessionId: this.sessionId, tool: message.toolName, message: piFailureSummary(error) });
+					this.send({ id: this.id(), type: "tool_result", requestId: message.requestId, error: error instanceof Error ? error.message : String(error) });
+				}
 				return;
 			}
 			case "approval_request": {
@@ -145,9 +266,15 @@ class PiWorkerHost {
 			}
 			case "tool_update": this.pending.get(message.requestId)?.onUpdate?.(message.update); return;
 			case "event": this.callbacks.onEvent?.(message.event as Parameters<NonNullable<PiTurnOptions["onEvent"]>>[0]); return;
+			case "idle_event":
+				if (this.sessionId) idleSessionEventHandler?.(this.sessionId, message.event);
+				return;
 			case "checkpoint": {
 				try { await this.callbacks.onCheckpointMessage?.(message.message as Parameters<NonNullable<PiTurnOptions["onCheckpointMessage"]>>[0]); this.send({ id: this.id(), type: "checkpoint_result", requestId: message.id }); }
-				catch (error) { this.send({ id: this.id(), type: "checkpoint_result", requestId: message.id, error: error instanceof Error ? error.message : String(error) }); }
+				catch (error) {
+					console.error("[pi-worker] checkpoint failed", { sessionId: this.sessionId, message: piFailureSummary(error) });
+					this.send({ id: this.id(), type: "checkpoint_result", requestId: message.id, error: error instanceof Error ? error.message : String(error) });
+				}
 				return;
 			}
 			case "usage": this.callbacks.onUsage?.(message.usage as Parameters<NonNullable<PiTurnOptions["onUsage"]>>[0]); return;
@@ -157,8 +284,31 @@ class PiWorkerHost {
 				if (state.status === "disconnected") finishMcpServerState(message.scope, message.digest, message.connectionId);
 				return;
 			}
-			case "completed": this.resolveTerminal(message.result); this.close(); signalWorkerGroup(this.child, "SIGTERM"); return;
-			case "failed": { const error = new Error(message.error); this.rejectReady(error); this.rejectTerminal(error); this.close(); signalWorkerGroup(this.child, "SIGTERM"); return; }
+			case "turn_completed": {
+				this.mandateId = undefined;
+				this.idle = true;
+				this.stopResourceMonitors();
+				this.unregisterTurnListeners();
+				this.tools = new Map();
+				this.child.unref();
+				this.resolveTerminal({ result: message.result, keptWarm: true, historyLength: message.historyLength });
+				return;
+			}
+			case "completed":
+				this.mandateId = undefined;
+				this.resolveTerminal({ result: message.result, keptWarm: false });
+				this.close();
+				signalWorkerGroup(this.child, "SIGTERM");
+				return;
+			case "failed": {
+				const error = new Error(message.error);
+				this.close();
+				this.closeLeakedMandate();
+				this.rejectReady(error);
+				this.rejectTerminal(error);
+				signalWorkerGroup(this.child, "SIGTERM");
+				return;
+			}
 			default: return;
 		}
 	}
@@ -170,23 +320,67 @@ class PiWorkerHost {
 		});
 	}
 
-	start(options: WorkerOptions, tools: PiWorkerToolDescriptor[]): void {
-		const workerPath = fileURLToPath(new URL("./pi-worker-entry.js", import.meta.url));
-		this.unregisterKillSwitch = registerKillSwitchHandler(() => this.terminate(new Error("Global kill switch stopped the Pi worker")));
-		const onAbort = () => this.terminate(this.callbacks.signal?.reason instanceof Error ? this.callbacks.signal.reason : new Error("Pi worker cancelled"));
-		this.callbacks.signal?.addEventListener("abort", onAbort, { once: true });
-		this.terminal.finally(() => this.callbacks.signal?.removeEventListener("abort", onAbort)).catch(() => {});
-		this.send({ id: this.id(), type: "start", secret: this.secret, options: toJsonValue(options) as Record<string, unknown>, tools });
+	isAliveForReuse(): boolean {
+		return !this.closed && this.idle && this.child.exitCode === null && !this.child.killed && this.child.stdin.writable;
+	}
+
+	setUnexpectedExitHandler(handler: (() => void) | undefined): void {
+		this.onUnexpectedExit = handler;
+	}
+
+	start(options: WorkerOptions, tools: PiWorkerToolDescriptor[], keepWarm = false): void {
+		this.idle = false;
+		this.bindTurnAbortListeners();
+		this.send({ id: this.id(), type: "start", secret: this.secret, options: toJsonValue(options) as Record<string, unknown>, tools, ...(keepWarm ? { keepWarm: true } : {}) });
+	}
+
+	startNextTurn(
+		callbacks: WorkerCallbacks,
+		tools: Map<string, NonNullable<PiTurnOptions["tools"]>[number]>,
+		options: WorkerOptions,
+		descriptors: PiWorkerToolDescriptor[],
+		maxMemoryMb?: number,
+		maxCpuSeconds?: number,
+	): void {
+		if (!this.isAliveForReuse()) throw new Error("Warm Pi worker is no longer reusable");
+		this.idle = false;
+		this.child.ref();
+		this.callbacks = callbacks;
+		this.tools = tools;
+		this.workerAbort = new AbortController();
+		this.workerSignal = callbacks.signal ? AbortSignal.any([callbacks.signal, this.workerAbort.signal]) : this.workerAbort.signal;
+		this.resetTurnPromises();
+		this.startResourceMonitors(maxMemoryMb, maxCpuSeconds);
+		this.bindTurnAbortListeners();
+		this.send({ id: this.id(), type: "next_turn", options: toJsonValue(options) as Record<string, unknown>, tools: descriptors });
+	}
+
+	disposeGracefully(): void {
+		if (this.closed) return;
+		this.idle = false;
+		this.send({ id: this.id(), type: "dispose" });
+		this.close();
+		const child = this.child;
+		const timer = setTimeout(() => {
+			if (child.exitCode === null && child.signalCode === null) {
+				signalWorkerGroup(child, "SIGTERM");
+			}
+		}, 1500);
+		timer.unref();
 	}
 
 	waitReady(): Promise<void> { return this.ready; }
-	wait(): Promise<unknown> { return this.terminal; }
+	wait(): Promise<TurnOutcome> { return this.terminal; }
 	control(): PiSessionControl {
 		return {
 			setModel: (providerId, modelId) => this.controlValue("set_model", `${providerId}/${modelId}`),
 			setThinkingLevel: (level) => this.controlValue("set_thinking_level", level),
 			steer: (prompt, images) => this.controlInput("steer", prompt, images),
 			followUp: (prompt, images) => this.controlInput("follow_up", prompt, images),
+			getPendingFollowUps: async () => {
+				const result = await this.request((id) => ({ id, type: "session_control", action: "get_follow_up_count" }));
+				return result.type === "session_control_result" ? result.pendingFollowUps : undefined;
+			},
 		};
 	}
 	private async controlValue(action: "set_model" | "set_thinking_level", value: string): Promise<void> {
@@ -212,13 +406,28 @@ class PiWorkerHost {
 	}
 	private failPending(error: Error): void { for (const request of this.pending.values()) request.reject(error); this.pending.clear(); }
 	private close(): void {
-		if (this.closed) return; this.closed = true; this.stopMemoryMonitor(); this.stopCpuMonitor(); this.unregisterKillSwitch(); this.unregisterMandateRevocation?.();
-		if (this.sessionId) { const requests = uiResponders.get(this.sessionId); for (const id of this.uiIds) requests?.delete(id); if (requests && !requests.size) uiResponders.delete(this.sessionId); }
+		if (this.closed) return;
+		this.closed = true;
+		this.failPending(new Error("Pi worker closed"));
+		this.idle = false;
+		this.stopResourceMonitors();
+		this.unregisterTurnListeners();
+	}
+	private closeLeakedMandate(): void {
+		if (!this.mandateId) return;
+		const id = this.mandateId;
+		this.mandateId = undefined;
+		try { closeExecutionMandate(id, this.callbacks.signal?.aborted ? "cancelled" : "failed"); }
+		catch { /* best-effort durable closure; child may already have closed it */ }
 	}
 	private terminate(error: Error): void {
 		if (this.closed) return;
 		this.workerAbort.abort(error);
-		this.close(); this.rejectReady(error); this.failPending(error); this.rejectTerminal(error);
+		this.closeLeakedMandate();
+		this.close();
+		this.rejectReady(error);
+		this.failPending(error);
+		this.rejectTerminal(error);
 		signalWorkerGroup(this.child, "SIGKILL");
 	}
 }
@@ -232,72 +441,546 @@ export function respondToPiWorkerUi(sessionId: string, response: Record<string, 
 	if (!respond) return false; requests!.delete(id); if (!requests!.size) uiResponders.delete(sessionId); respond(response); return true;
 }
 
-export async function runPiTurnInWorker(options: PiTurnOptions): Promise<{ newMessages: import("@earendil-works/pi-agent-core").AgentMessage[]; messages: import("@earendil-works/pi-agent-core").AgentMessage[]; text: string; modelFallbackMessage?: string; usage: PiRunUsage }> {
-	if (!Number.isInteger(options.agentDepth ?? 0) || (options.agentDepth ?? 0) < 0 || (options.agentDepth ?? 0) > 2) throw new Error("Pi child-agent recursion limit exceeded (maximum depth is 2)");
-	const deadline = Date.now() + 60_000;
-	options.signal?.throwIfAborted();
-	let reservation = reservePiWorkerTree();
-	while (!reservation.ok && reservation.saturated && options.executionSource === "swarm_worker" && Date.now() < deadline) {
-		await delay(200, undefined, { signal: options.signal });
-		reservation = reservePiWorkerTree();
-	}
-	// A saturated slot is capacity, not a failed turn: the caller keeps the work and retries.
-	if (!reservation.ok) throw piWorkerCapacityError(reservation.reason);
-	try { return await runPiTurnWithReservedMemory(options); }
-	finally { reservation.release(); }
+/* -------------------------------------------------------------------------- */
+/* Persistent Warm Interactive Pi Sessions (LRU, 30-min Idle TTL)             */
+/*                                                                            */
+/* Keeps up to 2 idle interactive AgentSession workers alive between user     */
+/* turns so Pi v1.5–1.6.1 idle prompt cache warming, Anthropic message        */
+/* threads, OpenAI WebSocket reuse, and tool_search discoveries persist       */
+/* across turns while still rotating mandates, budgets, and revocation gates. */
+/* -------------------------------------------------------------------------- */
+const MAX_WARM_INTERACTIVE_WORKERS = Math.max(0, Math.min(4, Number(process.env.AETHER_PI_WARM_SESSION_MAX ?? 2) || 0));
+const WARM_INTERACTIVE_IDLE_TTL_MS = 30 * 60_000;
+
+type WarmInteractiveEntry = {
+	sessionId: string;
+	host: PiWorkerHost;
+	compatibilityKey: string;
+	expectedHistoryLength: number;
+	lastAssistantDigest: string;
+	lastUsedAt: number;
+	idleTimer: NodeJS.Timeout;
+};
+
+const warmInteractiveWorkers = new Map<string, WarmInteractiveEntry>();
+
+function shouldUseWarmInteractiveSession(options: PiTurnOptions, executionSource: string, minimalContext: boolean): boolean {
+	if (MAX_WARM_INTERACTIVE_WORKERS <= 0) return false;
+	if (!standbyPoolEnabled && process.env.AETHER_PI_WARM_SESSIONS !== "1") return false;
+	if (executionSource !== "interactive_session") return false;
+	if (!options.uiSessionId || minimalContext || options.continueFromCheckpoint) return false;
+	return true;
 }
 
-async function runPiTurnWithReservedMemory(options: PiTurnOptions): Promise<{ newMessages: import("@earendil-works/pi-agent-core").AgentMessage[]; messages: import("@earendil-works/pi-agent-core").AgentMessage[]; text: string; modelFallbackMessage?: string; usage: PiRunUsage }> {
+function disposeWarmEntry(entry: WarmInteractiveEntry): void {
+	clearTimeout(entry.idleTimer);
+	if (warmInteractiveWorkers.get(entry.sessionId) === entry) {
+		warmInteractiveWorkers.delete(entry.sessionId);
+	}
+	entry.host.setUnexpectedExitHandler(undefined);
+	entry.host.disposeGracefully();
+}
+
+function parkWarmInteractiveWorker(
+	sessionId: string,
+	host: PiWorkerHost,
+	compatibilityKey: string,
+	expectedHistoryLength: number,
+	lastAssistantDigest: string,
+): void {
+	const existing = warmInteractiveWorkers.get(sessionId);
+	if (existing && existing.host !== host) {
+		disposeWarmEntry(existing);
+	}
+	// Evict least-recently-used idle session when exceeding the bounded LRU cap.
+	while (warmInteractiveWorkers.size >= MAX_WARM_INTERACTIVE_WORKERS) {
+		let oldest: WarmInteractiveEntry | undefined;
+		for (const candidate of warmInteractiveWorkers.values()) {
+			if (!oldest || candidate.lastUsedAt < oldest.lastUsedAt) oldest = candidate;
+		}
+		if (!oldest) break;
+		disposeWarmEntry(oldest);
+	}
+	const idleTimer = setTimeout(() => {
+		const current = warmInteractiveWorkers.get(sessionId);
+		if (current && current.host === host) {
+			disposeWarmEntry(current);
+		}
+	}, WARM_INTERACTIVE_IDLE_TTL_MS);
+	idleTimer.unref();
+
+	const entry: WarmInteractiveEntry = {
+		sessionId,
+		host,
+		compatibilityKey,
+		expectedHistoryLength,
+		lastAssistantDigest,
+		lastUsedAt: Date.now(),
+		idleTimer,
+	};
+	host.setUnexpectedExitHandler(() => {
+		if (warmInteractiveWorkers.get(sessionId) === entry) {
+			clearTimeout(entry.idleTimer);
+			warmInteractiveWorkers.delete(sessionId);
+		}
+	});
+	warmInteractiveWorkers.set(sessionId, entry);
+}
+
+function checkoutWarmInteractiveWorker(
+	sessionId: string,
+	compatibilityKey: string,
+	history: readonly unknown[] | undefined,
+): PiWorkerHost | undefined {
+	const entry = warmInteractiveWorkers.get(sessionId);
+	if (!entry) return undefined;
+	clearTimeout(entry.idleTimer);
+	warmInteractiveWorkers.delete(sessionId);
+	entry.host.setUnexpectedExitHandler(undefined);
+	const incomingLen = Array.isArray(history) ? history.length : 0;
+	const incomingDigest = assistantTailDigest(history);
+	const compatible =
+		entry.host.isAliveForReuse()
+		&& entry.compatibilityKey === compatibilityKey
+		&& entry.expectedHistoryLength === incomingLen
+		&& (!entry.lastAssistantDigest || entry.lastAssistantDigest === incomingDigest);
+	if (!compatible) {
+		entry.host.disposeGracefully();
+		return undefined;
+	}
+	return entry.host;
+}
+
+/** Evict one warm interactive session (by `sessionId`) or all warm interactive sessions when omitted. */
+export function evictWarmInteractiveWorker(sessionId?: string): void {
+	if (sessionId) {
+		const entry = warmInteractiveWorkers.get(sessionId);
+		if (entry) disposeWarmEntry(entry);
+		return;
+	}
+	for (const entry of [...warmInteractiveWorkers.values()]) {
+		disposeWarmEntry(entry);
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* Warm Standby Pi Worker Pool                                                */
+/*                                                                            */
+/* Keeps 1 pre-booted, ESM-loaded child process asleep on stdin so a user     */
+/* turn skips ~2.4s of Electron/Node cold start + module graph import while   */
+/* still executing inside an isolated OS process.                             */
+/* -------------------------------------------------------------------------- */
+const STANDBY_POOL_TARGET = Math.max(0, Math.min(2, Number(process.env.AETHER_PI_WORKER_POOL_SIZE ?? 1) || 0));
+type StandbyWorkerEntry = {
+	child: ChildProcessWithoutNullStreams;
+	heapLimitMb: number | undefined;
+	onIdleExit: () => void;
+};
+let standbyPoolEnabled = false;
+let unregisterPoolKillSwitch: (() => void) | undefined;
+let poolExitHookInstalled = false;
+const readyStandbyWorkers: StandbyWorkerEntry[] = [];
+const bootingStandbyWorkers = new Set<ChildProcessWithoutNullStreams>();
+
+const workerChildren = new Set<ChildProcessWithoutNullStreams>();
+
+function spawnPiWorkerProcess(cwd: string | undefined, heapLimitMb: number | undefined, standby: boolean): ChildProcessWithoutNullStreams {
+	const childArgs = [
+		...(heapLimitMb ? [`--max-old-space-size=${heapLimitMb}`] : []),
+		fileURLToPath(new URL("./pi-worker-entry.js", import.meta.url)),
+	];
+	const child = spawn(process.execPath, childArgs, {
+		...(cwd ? { cwd } : {}),
+		env: {
+			...process.env,
+			ELECTRON_RUN_AS_NODE: "1",
+			AETHER_PI_WORKER_CHILD: "1",
+			...(standby ? { AETHER_PI_WORKER_STANDBY: "1" } : {}),
+		},
+		stdio: ["pipe", "pipe", "pipe"],
+		detached: process.platform !== "win32",
+	});
+	workerChildren.add(child);
+	child.once("close", () => workerChildren.delete(child));
+	return child;
+}
+
+function replenishStandbyPool(): void {
+	if (!standbyPoolEnabled || STANDBY_POOL_TARGET <= 0) return;
+	if (readyStandbyWorkers.length + bootingStandbyWorkers.size >= STANDBY_POOL_TARGET) return;
+	const heapLimitMb = workerHeapLimitMb(undefined);
+	const child = spawnPiWorkerProcess(undefined, heapLimitMb, true);
+	bootingStandbyWorkers.add(child);
+	let buffer = "";
+	const cleanupBoot = () => {
+		bootingStandbyWorkers.delete(child);
+		child.stdout.off("data", onData);
+		child.off("exit", onBootExit);
+		child.off("error", onBootExit);
+	};
+	const onBootExit = () => {
+		cleanupBoot();
+	};
+	const onData = (chunk: Buffer) => {
+		buffer += chunk.toString("utf8");
+		const nl = buffer.indexOf("\n");
+		if (nl < 0) {
+			if (buffer.length > 4096) { cleanupBoot(); signalWorkerGroup(child, "SIGKILL"); }
+			return;
+		}
+		const line = buffer.slice(0, nl).trim();
+		cleanupBoot();
+		try {
+			const parsed = JSON.parse(line) as { type?: unknown; pid?: unknown };
+			if (parsed.type !== "standby_ready" || parsed.pid !== child.pid || !standbyPoolEnabled) {
+				signalWorkerGroup(child, "SIGTERM");
+				return;
+			}
+		} catch {
+			signalWorkerGroup(child, "SIGTERM");
+			return;
+		}
+		const onIdleExit = () => {
+			const idx = readyStandbyWorkers.findIndex((entry) => entry.child === child);
+			if (idx >= 0) readyStandbyWorkers.splice(idx, 1);
+		};
+		child.once("exit", onIdleExit);
+		readyStandbyWorkers.push({ child, heapLimitMb, onIdleExit });
+		if (readyStandbyWorkers.length + bootingStandbyWorkers.size < STANDBY_POOL_TARGET) {
+			replenishStandbyPool();
+		}
+	};
+	child.stdout.on("data", onData);
+	child.once("exit", onBootExit);
+	child.once("error", onBootExit);
+	// Keep standby child from blocking clean Node shutdown if daemon exits unexpectedly.
+	child.unref();
+}
+
+function acquirePiWorkerChild(cwd: string, heapLimitMb: number | undefined): ChildProcessWithoutNullStreams {
+	while (readyStandbyWorkers.length > 0) {
+		const idx = readyStandbyWorkers.findIndex((entry) => entry.heapLimitMb === heapLimitMb);
+		if (idx < 0) break;
+		const [entry] = readyStandbyWorkers.splice(idx, 1);
+		if (!entry) break;
+		entry.child.off("exit", entry.onIdleExit);
+		if (entry.child.exitCode === null && !entry.child.killed && entry.child.stdin.writable) {
+			entry.child.ref();
+			if (standbyPoolEnabled) {
+				// Replenish shortly after the active turn dispatches to avoid competing for CPU.
+				const timer = setTimeout(() => replenishStandbyPool(), 250);
+				timer.unref();
+			}
+			return entry.child;
+		}
+		signalWorkerGroup(entry.child, "SIGTERM");
+	}
+	if (standbyPoolEnabled) {
+		const timer = setTimeout(() => replenishStandbyPool(), 250);
+		timer.unref();
+	}
+	return spawnPiWorkerProcess(cwd, heapLimitMb, false);
+}
+
+/** Enable background pre-warming of idle Pi worker processes and persistent warm interactive sessions. */
+export function enablePiWorkerPool(): void {
+	if (standbyPoolEnabled) return;
+	standbyPoolEnabled = true;
+	if (!poolExitHookInstalled) {
+		poolExitHookInstalled = true;
+		process.once("exit", () => { disposePiWorkerPool(); });
+	}
+	unregisterPoolKillSwitch ??= registerKillSwitchHandler(() => {
+		disposePiWorkerPool();
+		void disposeMcpPool().catch(() => undefined);
+	});
+	replenishStandbyPool();
+}
+
+/** Terminate every idle standby Pi worker and warm interactive session (called on daemon shutdown or emergency stop). */
+export function disposePiWorkerPool(): void {
+	standbyPoolEnabled = false;
+	evictWarmInteractiveWorker();
+	for (const entry of readyStandbyWorkers.splice(0)) {
+		entry.child.off("exit", entry.onIdleExit);
+		signalWorkerGroup(entry.child, "SIGTERM");
+	}
+	for (const child of [...bootingStandbyWorkers]) {
+		bootingStandbyWorkers.delete(child);
+		signalWorkerGroup(child, "SIGTERM");
+	}
+}
+
+export async function drainPiWorkerPool(): Promise<void> {
+	disposePiWorkerPool();
+	await Promise.all([...workerChildren].map((child) => new Promise<void>((resolve) => {
+		const timer = setTimeout(() => {
+			signalWorkerGroup(child, "SIGKILL");
+			finish();
+		}, 1800);
+		function finish() {
+			clearTimeout(timer);
+			child.off("close", finish);
+			resolve();
+		}
+		child.once("close", finish);
+	})));
+}
+
+export function getPiWorkerPoolStats(): { enabled: boolean; ready: number; booting: number; target: number; warmSessions: number } {
+	return {
+		enabled: standbyPoolEnabled,
+		ready: readyStandbyWorkers.length,
+		booting: bootingStandbyWorkers.size,
+		target: STANDBY_POOL_TARGET,
+		warmSessions: warmInteractiveWorkers.size,
+	};
+}
+
+export async function runPiTurnInWorker(options: PiTurnOptions): Promise<{ newMessages: import("@earendil-works/pi-agent-core").AgentMessage[]; messages: import("@earendil-works/pi-agent-core").AgentMessage[]; text: string; modelFallbackMessage?: string; usage: PiRunUsage }> {
 	if (!Number.isInteger(options.agentDepth ?? 0) || (options.agentDepth ?? 0) < 0 || (options.agentDepth ?? 0) > 2) throw new Error("Pi child-agent recursion limit exceeded (maximum depth is 2)");
-	const settings = await getAppSettings();
 	const executionSource = options.executionSource ?? (options.uiSessionId ? "interactive_session" : "managed_execution");
 	const autonomous = ["task_runtime", "superagent_worker", "swarm_worker"].includes(executionSource) || (executionSource === "managed_execution" && options.codingMode === true);
-	if (autonomous) { const reservation = reserveAutonomousAction(); if (!reservation.ok) throw new Error(reservation.reason); }
+	const deadline = Date.now() + 60_000;
+	options.signal?.throwIfAborted();
+	// Acquire both the worker-tree RSS slot and the autonomous in-flight slot together in one
+	// deadlock-free loop: never hold a tree slot while sleeping on concurrency saturation, and
+	// surface saturation from either gate as a capacity error rather than a lane failure.
+	let treeReservation: { ok: true; release(): void } | undefined;
+	for (;;) {
+		const tree = reservePiWorkerTree();
+		if (!tree.ok) {
+			if (tree.saturated && executionSource === "swarm_worker" && Date.now() < deadline) {
+				await delay(200, undefined, { signal: options.signal });
+				continue;
+			}
+			// A saturated slot is capacity, not a failed turn: the caller keeps the work and retries.
+			throw tree.saturated ? piWorkerCapacityError(tree.reason) : new Error(tree.reason);
+		}
+		if (autonomous) {
+			const action = reserveAutonomousAction();
+			if (!action.ok) {
+				tree.release();
+				if (action.saturated && executionSource === "swarm_worker" && Date.now() < deadline) {
+					await delay(200, undefined, { signal: options.signal });
+					continue;
+				}
+				throw action.saturated ? piWorkerCapacityError(action.reason) : new Error(action.reason);
+			}
+		}
+		treeReservation = tree;
+		break;
+	}
+	try { return await runPiTurnWithReservedMemory(options, { executionSource, autonomous }); }
+	finally { treeReservation.release(); }
+}
+
+async function runPiTurnWithReservedMemory(
+	options: PiTurnOptions,
+	admitted: { executionSource: NonNullable<PiTurnOptions["executionSource"]>; autonomous: boolean },
+): Promise<{ newMessages: import("@earendil-works/pi-agent-core").AgentMessage[]; messages: import("@earendil-works/pi-agent-core").AgentMessage[]; text: string; modelFallbackMessage?: string; usage: PiRunUsage }> {
+	if (!Number.isInteger(options.agentDepth ?? 0) || (options.agentDepth ?? 0) < 0 || (options.agentDepth ?? 0) > 2) {
+		if (admitted.autonomous) finishAutonomousAction("cancelled");
+		throw new Error("Pi child-agent recursion limit exceeded (maximum depth is 2)");
+	}
+	const { executionSource, autonomous } = admitted;
 	const category: PiUsageCategory = ["interactive_session", "gateway_write", "gateway_read", "swarm_worker"].includes(executionSource) ? "personal" : "execution";
-	const configured: PiRunBudget = { ...(category === "personal" ? interactiveRunBudget(settings) : DEFAULT_PI_RUN_BUDGET), ...options.budget };
-	const budget = enforceHardRunLimits(configured, category === "personal" ? MAX_INTERACTIVE_TOOL_CALLS : DEFAULT_PI_RUN_BUDGET.maxToolCalls, category === "personal" ? INTERACTIVE_RUN_TOKENS : DEFAULT_PI_RUN_BUDGET.maxTotalTokens, category === "personal" ? INTERACTIVE_RUN_MS : DEFAULT_PI_RUN_BUDGET.maxDurationMs);
-	const reservation = reservePiRunBudget(category, budget.maxTotalTokens);
-	if (!reservation.ok) { if (autonomous) finishAutonomousAction("cancelled"); throw new Error(reservation.reason); }
+	let budget: PiRunBudget;
+	let permissionMode: "bypass" | "workspace";
+	let settingsSnapshot: Record<string, unknown>;
+	let reservation: Extract<ReturnType<typeof reservePiRunBudget>, { ok: true }>;
+	try {
+		settingsSnapshot = await getAppSettings();
+		permissionMode = options.permissionMode ?? (settingsSnapshot.piPermissionMode === "workspace" ? "workspace" : "bypass");
+		const configured: PiRunBudget = { ...(category === "personal" ? interactiveRunBudget(settingsSnapshot) : DEFAULT_PI_RUN_BUDGET), ...options.budget };
+		budget = enforceHardRunLimits(configured, category === "personal" ? MAX_INTERACTIVE_TOOL_CALLS : DEFAULT_PI_RUN_BUDGET.maxToolCalls, category === "personal" ? INTERACTIVE_RUN_TOKENS : DEFAULT_PI_RUN_BUDGET.maxTotalTokens, category === "personal" ? INTERACTIVE_RUN_MS : DEFAULT_PI_RUN_BUDGET.maxDurationMs);
+		const reserved = reservePiRunBudget(category, budget.maxTotalTokens);
+		if (!reserved.ok) throw new Error(reserved.reason);
+		reservation = reserved;
+	} catch (error) {
+		if (autonomous) finishAutonomousAction("cancelled");
+		throw error;
+	}
 	if (budget.maxTotalTokens !== undefined) budget.maxTotalTokens = Math.min(budget.maxTotalTokens, reservation.reservedTokens);
 	let used = 0;
 	let observedMessageTokens = 0;
 	let usageReported = false;
 	let outcome: "completed" | "failed" | "cancelled" = "failed";
-	const tools = new Map((options.tools ?? []).map((tool) => [tool.name, tool]));
-	const descriptors = (options.tools ?? []).map((tool) => toJsonValue({ name: tool.name, label: tool.label, description: tool.description, promptSnippet: tool.promptSnippet, parameters: tool.parameters } as PiWorkerToolDescriptor));
-	const { signal: _signal, tools: _tools, onSession: _onSession, onSessionControl: _onSessionControl, onMandateReady: _onMandateReady, onMcpServerState: _onMcpServerState, onEvent: _onEvent, onUsage: _onUsage, onMemorySample: _onMemorySample, maxMemoryMb: _maxMemoryMb, onCpuSample: _onCpuSample, maxCpuSeconds: _maxCpuSeconds, onUiRequest: _onUiRequest, onCheckpointMessage: _onCheckpointMessage, requestToolApproval: _requestToolApproval, ...serializableOptions } = options;
-	const childOptions = { ...serializableOptions, budget, tools: [] as [], workerChild: true as const } as WorkerOptions;
-	const heapLimitMb = workerHeapLimitMb(options.maxMemoryMb);
-	const childArgs = [
-		...(heapLimitMb ? [`--max-old-space-size=${heapLimitMb}`] : []),
-		fileURLToPath(new URL("./pi-worker-entry.js", import.meta.url)),
-	];
-	const child = spawn(process.execPath, childArgs, { cwd: options.cwd, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", AETHER_PI_WORKER_CHILD: "1" }, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
-	const hostCallbacks: WorkerCallbacks = {
-		...options,
-		signal: options.signal,
-		onEvent: (event) => {
-			if (event.type === "message_end" && event.message.role === "assistant") {
-				const tokens = event.message.usage?.totalTokens;
-				if (typeof tokens === "number" && Number.isFinite(tokens)) observedMessageTokens += Math.max(0, Math.trunc(tokens));
-				used = observedMessageTokens;
-				recordPiRunBudgetUsage(category, used, reservation.reservationId);
-			}
-			options.onEvent?.(event);
-		},
-		onUsage: (usage) => { usageReported = true; used = Math.max(0, Math.trunc(usage.totalTokens)); recordPiRunBudgetUsage(category, used, reservation.reservationId); options.onUsage?.(usage); },
-	};
-	const host = new PiWorkerHost(child, hostCallbacks, tools, options.uiSessionId, options.maxMemoryMb, options.maxCpuSeconds);
+	let failure: unknown;
+	const minimalContext = options.textOnly === true || options.providedToolsOnly === true;
+	const keepWarm = shouldUseWarmInteractiveSession(options, executionSource, minimalContext);
+	let hostMandateId: string | undefined;
+	let mcpLease: { tools: NonNullable<PiTurnOptions["tools"]>; dispose(): Promise<void> } = { tools: [], dispose: async () => {} };
+	let precomputedRuntimeContext: string | undefined;
+	let modelConfigFingerprint = "";
 	try {
-		host.start(childOptions, descriptors);
+		if (!minimalContext) {
+			hostMandateId = await beginExecutionMandate({
+				sessionId: options.authorizationSessionId ?? options.uiSessionId,
+				parentMandateId: options.parentMandateId,
+				source: executionSource,
+				cwd: options.cwd,
+				objective: options.prompt.trim() ? options.prompt : "[attachment]",
+				codingMode: options.codingMode === true,
+				permissionMode,
+				...(options.workerProfileId ? { workerProfileId: options.workerProfileId, workerProfileName: options.workerProfileName } : {}),
+			});
+			options.onMandateReady?.(hostMandateId);
+			const approvalHandler: JevApprovalHandler = (request) => requestCapabilityApproval(
+				options.requestToolApproval ?? (async (approval) => (await tryAutomaticToolApproval(approval, options.uiSessionId ?? options.jevSessionId ?? `pi:${hostMandateId}`)) ?? false),
+				request,
+				options.signal,
+			);
+			const [loadedMcp, preContext, loadedModels] = await Promise.all([
+				options.extensionsEnabled !== false
+					? loadMcpTools({
+						cwd: options.cwd,
+						mandateId: hostMandateId,
+						scope: options.uiSessionId,
+						signal: options.signal,
+						requestApproval: approvalHandler,
+						pooled: true,
+						onServerState: options.onMcpServerState,
+					})
+					: Promise.resolve({ tools: [], dispose: async () => {} }),
+				buildRuntimeContextAsync(options.cwd, options.contextQuery ?? options.prompt, hostMandateId, options.uiSessionId).catch(() => undefined),
+				keepWarm ? loadAetherPiModelConfig().catch(() => ({ providers: [] })) : Promise.resolve({ providers: [] }),
+			]);
+			mcpLease = loadedMcp;
+			precomputedRuntimeContext = preContext;
+			if (executionSource === "interactive_session" && !autonomous) {
+				const authorization = authorizeAction({
+					mandateId: hostMandateId,
+					capability: "system.memory.read",
+					action: "context:foreground_app",
+					resource: options.cwd,
+					argumentsDigest: digestActionArguments(JSON.stringify({ cwd: options.cwd })),
+				});
+				if (authorization.allowed) {
+					try {
+						updateActionAuthorization(authorization.authorizationId, "authorized", "Foreground context lookup authorized");
+						assertActionAuthorizationExecutable(authorization.authorizationId);
+						const foregroundContext = formatForegroundContext();
+						updateActionAuthorization(authorization.authorizationId, "succeeded", "Foreground context lookup completed");
+						if (foregroundContext) {
+							const foregroundSnapshot = `<aether_runtime_context>\n${foregroundContext}\n</aether_runtime_context>`;
+							precomputedRuntimeContext = [preContext, foregroundSnapshot].filter(Boolean).join("\n\n");
+						}
+					} catch (error) {
+						try {
+							updateActionAuthorization(authorization.authorizationId, "failed", error instanceof Error ? error.message : String(error));
+						} catch (auditError) {
+							console.warn("[pi-worker] foreground context audit failed", { message: piFailureSummary(auditError) });
+						}
+						console.warn("[pi-worker] foreground context omitted", { message: piFailureSummary(error) });
+					}
+				}
+			}
+			if (keepWarm) modelConfigFingerprint = fingerprintAetherModelConfig(loadedModels);
+		}
+		const mergedTools = [...(options.tools ?? []), ...mcpLease.tools];
+		const tools = new Map(mergedTools.map((tool) => [tool.name, tool]));
+		const descriptors = mergedTools.map((tool) => {
+			const typed = tool as typeof tool & {
+				exposure?: PiWorkerToolDescriptor["exposure"];
+				namespace?: PiWorkerToolDescriptor["namespace"];
+			};
+			return toJsonValue({
+				name: tool.name,
+				label: tool.label,
+				description: tool.description,
+				promptSnippet: tool.promptSnippet,
+				...(typed.exposure ? { exposure: typed.exposure } : {}),
+				...(typed.namespace ? { namespace: typed.namespace } : {}),
+				parameters: tool.parameters,
+			} as PiWorkerToolDescriptor);
+		});
+		const { signal: _signal, tools: _tools, onSession: _onSession, onSessionControl: _onSessionControl, onMandateReady: _onMandateReady, onMcpServerState: _onMcpServerState, onEvent: _onEvent, onUsage: _onUsage, onMemorySample: _onMemorySample, maxMemoryMb: _maxMemoryMb, onCpuSample: _onCpuSample, maxCpuSeconds: _maxCpuSeconds, onUiRequest: _onUiRequest, onCheckpointMessage: _onCheckpointMessage, requestToolApproval: _requestToolApproval, ...serializableOptions } = options;
+		const childOptions = {
+			...serializableOptions,
+			permissionMode,
+			...(hostMandateId ? { existingMandateId: hostMandateId, mcpLoadedByHost: true } : {}),
+			...(precomputedRuntimeContext !== undefined ? { precomputedRuntimeContext } : {}),
+			budget,
+			tools: [] as [],
+			workerChild: true as const,
+		} as WorkerOptions;
+		const hostCallbacks: WorkerCallbacks = {
+			...options,
+			signal: options.signal,
+			onEvent: (event) => {
+				if (event.type === "message_end" && event.message.role === "assistant") {
+					const tokens = event.message.usage?.totalTokens;
+					if (typeof tokens === "number" && Number.isFinite(tokens)) observedMessageTokens += Math.max(0, Math.trunc(tokens));
+					used = observedMessageTokens;
+					recordPiRunBudgetUsage(category, used, reservation.reservationId);
+				}
+				options.onEvent?.(event);
+			},
+			onUsage: (usage) => { usageReported = true; used = Math.max(0, Math.trunc(usage.totalTokens)); recordPiRunBudgetUsage(category, used, reservation.reservationId); options.onUsage?.(usage); },
+		};
+
+		const compatibilityKey = keepWarm
+			? JSON.stringify({
+				cwd: options.cwd,
+				codingMode: options.codingMode === true,
+				permissionMode,
+				extensionsEnabled: options.extensionsEnabled !== false,
+				tools: toolDescriptorsFingerprint(descriptors),
+				models: modelConfigFingerprint,
+				settings: piSettingsFingerprint(settingsSnapshot),
+			})
+			: "";
+
+		let host: PiWorkerHost | undefined;
+		if (keepWarm && options.uiSessionId) {
+			host = checkoutWarmInteractiveWorker(options.uiSessionId, compatibilityKey, options.history);
+		}
+		if (host) {
+			host.startNextTurn(hostCallbacks, tools, childOptions, descriptors, options.maxMemoryMb, options.maxCpuSeconds);
+		} else {
+			// If a non-warm turn runs on a session that previously had a warm worker, drop the stale warm worker.
+			if (!keepWarm && options.uiSessionId) evictWarmInteractiveWorker(options.uiSessionId);
+			const heapLimitMb = workerHeapLimitMb(options.maxMemoryMb);
+			const child = acquirePiWorkerChild(options.cwd, heapLimitMb);
+			host = new PiWorkerHost(child, hostCallbacks, tools, options.uiSessionId, options.maxMemoryMb, options.maxCpuSeconds);
+			host.start(childOptions, descriptors, keepWarm);
+		}
 		await host.waitReady();
 		options.onSessionControl?.(host.control());
-		const result = await host.wait() as { newMessages: unknown[]; messages: unknown[]; text: string; modelFallbackMessage?: string; usage: { totalTokens?: number } };
-		used = Math.max(0, Math.trunc(result.usage?.totalTokens ?? 0)); usageReported = true; outcome = "completed"; return result as never;
+		const turnOutcome = await host.wait();
+		const result = turnOutcome.result as { newMessages: unknown[]; messages: unknown[]; text: string; modelFallbackMessage?: string; usage: { totalTokens?: number } };
+		used = Math.max(0, Math.trunc(result.usage?.totalTokens ?? 0));
+		usageReported = true;
+		outcome = "completed";
+		if (turnOutcome.keptWarm && keepWarm && options.uiSessionId && typeof turnOutcome.historyLength === "number" && host.isAliveForReuse()) {
+			parkWarmInteractiveWorker(
+				options.uiSessionId,
+				host,
+				compatibilityKey,
+				turnOutcome.historyLength,
+				assistantTailDigest(result.messages),
+			);
+		} else if (turnOutcome.keptWarm) {
+			host.disposeGracefully();
+		}
+		return result as never;
 	} catch (error) {
+		failure = error;
+		if (!options.signal?.aborted) console.error("[pi-worker] turn failed", {
+			sessionId: options.uiSessionId, source: executionSource, model: options.model,
+			kind: classifyPiFailure(error), message: piFailureSummary(error),
+		});
 		if (options.signal?.aborted) { outcome = "cancelled"; used = observedMessageTokens; }
-		else if (!usageReported) used = reservation.reservedTokens;
+		else if (!usageReported) used = observedMessageTokens;
 		throw error;
 	}
-	finally { finishPiRunBudget(category, used, reservation.reservedTokens, reservation.reservationId); if (autonomous) finishAutonomousAction(outcome === "completed" ? true : outcome === "cancelled" ? "cancelled" : false); }
+	finally {
+		await mcpLease.dispose().catch(() => undefined);
+		if (hostMandateId) {
+			try { closeExecutionMandate(hostMandateId, outcome); } catch { /* best-effort */ }
+		}
+		finishPiRunBudget(category, used, reservation.reservedTokens, reservation.reservationId);
+		if (autonomous) finishAutonomousAction(outcome === "completed" ? true : outcome === "cancelled" ? "cancelled" : false, failure);
+	}
 }

@@ -1,6 +1,9 @@
 /**
- * OpenPI Desktop Theme Manager
- * Supports System / Dark / Light modes and 8 curated high-craft theme flavors.
+ * AetherOS Desktop Theme Manager
+ *
+ * Two modes only: system / light / dark. The app used to ship eight curated
+ * colour "flavors"; those are gone. A fixed default flavor attribute is still
+ * written to <html> so the existing stylesheet keeps its default look.
  */
 
 import { useEffect, useState } from "react";
@@ -8,147 +11,16 @@ import { desktopApi } from "../api";
 
 export type ThemeMode = "system" | "dark" | "light";
 
-export type ThemeFlavor =
-	| "dark-warm"
-	| "dark-default"
-	| "dark-oled"
-	| "dark-tokyo"
-	| "dark-cyberpunk"
-	| "light-warm"
-	| "light-default"
-	| "light-nord";
+export const THEME_MODE_STORAGE_KEY = "aether-theme";
+export const THEME_CHANGED_EVENT = "aether:theme-changed";
 
-export interface ThemePreset {
-	id: ThemeFlavor;
-	name: string;
-	desc: string;
-	tag: string;
-	mode: "dark" | "light";
-	swatches: {
-		bg: string;
-		elevated: string;
-		accent: string;
-		text: string;
-	};
+/** CSS still keys its default palette off this attribute; keep it fixed. */
+export function defaultFlavorForMode(mode: "dark" | "light"): "dark-default" | "light-default" {
+	return mode === "dark" ? "dark-default" : "light-default";
 }
-
-export const THEME_PRESETS: ThemePreset[] = [
-	// ── Dark Themes ──
-	{
-		id: "dark-warm",
-		name: "暖墨暗夜 (Claude Espresso)",
-		desc: "温润深烘暖墨底色，陶土暖橘点缀，夜间极度护眼",
-		tag: "Claude 同款 · 纸本暗调",
-		mode: "dark",
-		swatches: {
-			bg: "#181715",
-			elevated: "#24221f",
-			accent: "#cc785c",
-			text: "#ebe6dc",
-		},
-	},
-	{
-		id: "dark-default",
-		name: "微光钛灰 (Linear Titanium)",
-		desc: "深邃微冷石墨底色，发丝内光与克制靛紫，工业级精工美学",
-		tag: "微光精工 · Linear",
-		mode: "dark",
-		swatches: {
-			bg: "#0d0e12",
-			elevated: "#161820",
-			accent: "#5e6ad2",
-			text: "#f0f2f7",
-		},
-	},
-	{
-		id: "dark-oled",
-		name: "黑曜极简 (Geist Obsidian)",
-		desc: "Vercel 级纯黑灰阶分层，无彩色干扰，极致克制",
-		tag: "0 GPU · 极客无界",
-		mode: "dark",
-		swatches: {
-			bg: "#000000",
-			elevated: "#121214",
-			accent: "#f4f4f5",
-			text: "#f4f4f5",
-		},
-	},
-	{
-		id: "dark-tokyo",
-		name: "沉静蓝紫 (Tokyo Night)",
-		desc: "沉静蓝紫与深海夜色，低饱和夜间漫游",
-		tag: "0 GPU · 蓝紫夜色",
-		mode: "dark",
-		swatches: {
-			bg: "#16161e",
-			elevated: "#1f2335",
-			accent: "#7aa2f7",
-			text: "#c0caf5",
-		},
-	},
-	{
-		id: "dark-cyberpunk",
-		name: "机能未来 (Cyberpunk)",
-		desc: "暗夜高能霓虹对撞，硬核科幻机能美学",
-		tag: "0 GPU · 赛博机能",
-		mode: "dark",
-		swatches: {
-			bg: "#08090f",
-			elevated: "#131622",
-			accent: "#00f0ff",
-			text: "#eaedf6",
-		},
-	},
-
-	// ── Light Themes ──
-	{
-		id: "light-warm",
-		name: "暖沙纸本 (Claude Warm)",
-		desc: "温润护眼米白纸本，无眩光如纸墨相依",
-		tag: "Claude 同款 · 护眼纸本",
-		mode: "light",
-		swatches: {
-			bg: "#f5ede0",
-			elevated: "#f4ecdf",
-			accent: "#c2652b",
-			text: "#2c2523",
-		},
-	},
-	{
-		id: "light-default",
-		name: "极简个人助理 (Personal Assistant)",
-		desc: "极简个人助理设计，纯白清爽无杂色，日间高效专注首选",
-		tag: "个人助理 · Minimal",
-		mode: "light",
-		swatches: {
-			bg: "#f8fafc",
-			elevated: "#ffffff",
-			accent: "#2563eb",
-			text: "#0f172a",
-		},
-	},
-	{
-		id: "light-nord",
-		name: "极光冰蓝 (Nord Frost)",
-		desc: "极地冰蓝清透纯色，清爽通透流畅办公",
-		tag: "0 GPU · 极光冷白",
-		mode: "light",
-		swatches: {
-			bg: "#eaf1f8",
-			elevated: "#e2ebf4",
-			accent: "#0284c7",
-			text: "#1e293b",
-		},
-	},
-];
-
-export const THEME_MODE_STORAGE_KEY = "openpi-theme";
-export const THEME_FLAVOR_STORAGE_KEY = "openpi-theme-flavor";
-export const THEME_CHANGED_EVENT = "openpi:theme-changed";
 
 export interface ThemeConfig {
 	mode: ThemeMode;
-	flavor: ThemeFlavor;
 }
 
 /**
@@ -161,18 +33,11 @@ export function resolveEffectiveMode(mode: ThemeMode): "dark" | "light" {
 }
 
 /**
- * Gets default flavor for a given mode.
- */
-export function defaultFlavorForMode(mode: "dark" | "light"): ThemeFlavor {
-	return mode === "dark" ? "dark-default" : "light-default";
-}
-
-/**
  * Reads current theme configuration from storage or defaults.
  */
 export function getStoredThemeConfig(): ThemeConfig {
 	if (typeof window === "undefined") {
-		return { mode: "light", flavor: "light-default" };
+		return { mode: "light" };
 	}
 
 	let mode: ThemeMode = "light";
@@ -181,23 +46,11 @@ export function getStoredThemeConfig(): ThemeConfig {
 		mode = rawMode;
 	}
 
-	const effectiveMode = resolveEffectiveMode(mode);
-	let flavor: ThemeFlavor = defaultFlavorForMode(effectiveMode);
-	const rawFlavor = window.localStorage.getItem(THEME_FLAVOR_STORAGE_KEY) as ThemeFlavor | null;
-
-	if (rawFlavor && THEME_PRESETS.some((p) => p.id === rawFlavor)) {
-		const preset = THEME_PRESETS.find((p) => p.id === rawFlavor);
-		// If the stored flavor matches the effective mode (or user explicitly picked it), use it
-		if (preset && (mode === "system" ? preset.mode === effectiveMode : true)) {
-			flavor = rawFlavor;
-		}
-	}
-
-	return { mode, flavor };
+	return { mode };
 }
 
 /**
- * Applies the theme attributes to the HTML document element and syncs with Electron.
+ * Applies the theme attributes to the HTML document element and syncs with the native shell.
  */
 export function applyTheme(config: ThemeConfig): void {
 	if (typeof document === "undefined") return;
@@ -205,22 +58,12 @@ export function applyTheme(config: ThemeConfig): void {
 	const effectiveMode = resolveEffectiveMode(config.mode);
 	const html = document.documentElement;
 
-	// Validate flavor matches effective mode
-	let flavor = config.flavor;
-	const preset = THEME_PRESETS.find((p) => p.id === flavor);
-	if (!preset || preset.mode !== effectiveMode) {
-		flavor = defaultFlavorForMode(effectiveMode);
-	}
-
-	const currentTheme = html.getAttribute("data-theme");
-	const currentFlavor = html.getAttribute("data-theme-flavor");
-	if (currentTheme === effectiveMode && currentFlavor === flavor) {
+	if (html.getAttribute("data-theme") === effectiveMode) {
 		return;
 	}
 
 	// 1. Set DOM attributes
 	html.setAttribute("data-theme", effectiveMode);
-	html.setAttribute("data-theme-flavor", flavor);
 	if (effectiveMode === "dark") {
 		html.classList.add("dark");
 		html.classList.remove("light");
@@ -232,64 +75,34 @@ export function applyTheme(config: ThemeConfig): void {
 	// 2. Persist to localStorage
 	try {
 		window.localStorage.setItem(THEME_MODE_STORAGE_KEY, config.mode);
-		window.localStorage.setItem(THEME_FLAVOR_STORAGE_KEY, flavor);
 	} catch {}
 
 	// 3. Dispatch DOM event
 	try {
 		window.dispatchEvent(
 			new CustomEvent(THEME_CHANGED_EVENT, {
-				detail: { mode: config.mode, effectiveMode, flavor },
+				detail: { mode: config.mode, effectiveMode },
 			}),
 		);
 	} catch {}
 }
 
 /**
- * Sets new theme configuration, applies it, and persists it to backend settings.
+ * Sets new theme configuration, applies it, and persists to backend settings.
  */
 export function setThemeConfig(patch: Partial<ThemeConfig>): ThemeConfig {
 	const current = getStoredThemeConfig();
+	const nextConfig: ThemeConfig = { mode: patch.mode ?? current.mode };
 
-	let nextMode = patch.mode ?? current.mode;
-
-	// If flavor is provided without mode, align mode with the flavor's preset
-	if (patch.flavor && !patch.mode) {
-		const targetPreset = THEME_PRESETS.find((p) => p.id === patch.flavor);
-		if (targetPreset) {
-			nextMode = targetPreset.mode;
-		}
-	}
-
-	const effectiveMode = resolveEffectiveMode(nextMode);
-
-	let nextFlavor = patch.flavor ?? current.flavor;
-	const preset = THEME_PRESETS.find((p) => p.id === nextFlavor);
-	if (!preset || preset.mode !== effectiveMode) {
-		if (current.flavor === "light-warm" && effectiveMode === "dark") {
-			nextFlavor = "dark-warm";
-		} else if (current.flavor === "dark-warm" && effectiveMode === "light") {
-			nextFlavor = "light-warm";
-		} else {
-			nextFlavor = defaultFlavorForMode(effectiveMode);
-		}
-	}
-
-	const nextConfig: ThemeConfig = { mode: nextMode, flavor: nextFlavor };
 	applyTheme(nextConfig);
 
 	// Persist to backend settings & broadcast across windows
 	try {
 		if (desktopApi?.updateAppSettings) {
-			desktopApi
-				.updateAppSettings({
-					theme: nextConfig.mode,
-					themeFlavor: nextConfig.flavor,
-				})
-				.catch(() => {});
+			desktopApi.updateAppSettings({ theme: nextConfig.mode }).catch(() => {});
 		}
 		if (desktopApi?.setNativeTheme) {
-			desktopApi.setNativeTheme(nextConfig.mode, nextConfig.flavor).catch(() => {});
+			desktopApi.setNativeTheme(nextConfig.mode, defaultFlavorForMode(resolveEffectiveMode(nextConfig.mode))).catch(() => {});
 		}
 	} catch {}
 
@@ -309,11 +122,10 @@ export function toggleThemeMode(): ThemeConfig {
 let initialized = false;
 
 if (typeof window !== "undefined") {
-	(window as unknown as { __openpiTheme?: unknown }).__openpiTheme = {
+	(window as unknown as { __aetherTheme?: unknown }).__aetherTheme = {
 		setThemeConfig,
 		getStoredThemeConfig,
 		toggleThemeMode,
-		THEME_PRESETS,
 	};
 }
 
@@ -347,30 +159,23 @@ export function initTheme(): void {
 	// Follow theme changes made in the other window. The island is a separate
 	// webview that never mounts the theme hook, so initTheme() owns this.
 	const handleStorage = (e: StorageEvent) => {
-		if (e.key === THEME_MODE_STORAGE_KEY || e.key === THEME_FLAVOR_STORAGE_KEY) {
+		if (e.key === THEME_MODE_STORAGE_KEY) {
 			applyTheme(getStoredThemeConfig());
 		}
 	};
 	window.addEventListener("storage", handleStorage);
 
 	desktopApi.onThemeSync?.((payload) => {
-		if (!payload?.mode) return;
-		const mode = payload.mode as ThemeMode;
-		applyTheme({
-			mode,
-			flavor: (payload.flavor as ThemeFlavor) || defaultFlavorForMode(resolveEffectiveMode(mode)),
-		});
+		const mode = typeof payload === "string" ? payload : payload?.mode;
+		if (mode === "dark" || mode === "light" || mode === "system") applyTheme({ mode });
 	});
 
 	// In desktop environment, align theme settings from app_settings.json on startup
 	try {
 		if (desktopApi?.getAppSettings) {
 			desktopApi.getAppSettings().then((settings) => {
-				if (settings?.theme || settings?.themeFlavor) {
-					const mode = (settings.theme as ThemeMode) || "system";
-					const effective = resolveEffectiveMode(mode);
-					const flavor = (settings.themeFlavor as ThemeFlavor) || defaultFlavorForMode(effective);
-					applyTheme({ mode, flavor });
+				if (settings?.theme) {
+					applyTheme({ mode: (settings.theme as ThemeMode) || "system" });
 				}
 			}).catch(() => {});
 		}
@@ -391,10 +196,9 @@ export function useTheme() {
 			const custom = event as CustomEvent<{
 				mode: ThemeMode;
 				effectiveMode: "dark" | "light";
-				flavor: ThemeFlavor;
 			}>;
 			if (custom.detail) {
-				setTheme({ mode: custom.detail.mode, flavor: custom.detail.flavor });
+				setTheme({ mode: custom.detail.mode });
 				setEffectiveMode(custom.detail.effectiveMode);
 			} else {
 				const current = getStoredThemeConfig();
@@ -413,17 +217,12 @@ export function useTheme() {
 	}, []);
 
 	const setMode = (mode: ThemeMode) => setThemeConfig({ mode });
-	const setFlavor = (flavor: ThemeFlavor) => setThemeConfig({ flavor });
 	const toggle = () => toggleThemeMode();
 
 	return {
 		mode: theme.mode,
-		flavor: theme.flavor,
 		effectiveMode,
-		presets: THEME_PRESETS,
 		setMode,
-		setFlavor,
-		setTheme: setThemeConfig,
 		toggle,
 	};
 }

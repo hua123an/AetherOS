@@ -41,6 +41,33 @@ describe("auto compaction of long conversations", () => {
 		expect(plan.chars).toBe(12_000);
 	});
 
+	it("uses model capacity, pending prompt and cached upstream overhead", () => {
+		const history = Array.from({ length: 6 }, () => userTurn("x".repeat(3000)));
+		history.push({ role: "assistant", model: "quick", provider: "relay",
+			usage: { input: 300, cacheRead: 48000, cacheWrite: 0 }, content: [] });
+		const small = autoCompactPlan(history, { contextWindow: 64000, reserveTokens: 4000,
+			modelId: "quick", providerId: "relay", prompt: "x".repeat(4000) });
+		expect(small.needed).toBe(true);
+		expect(small.overheadTokens).toBeGreaterThan(39000);
+		const switched = autoCompactPlan(history, { contextWindow: 128000, modelId: "other", providerId: "relay" });
+		expect(switched.overheadTokens).toBe(0);
+		expect(switched.needed).toBe(false);
+		expect(autoCompactPlan(history).threshold).toBe(150000);
+		expect(autoCompactPlan(history, { contextWindow: 32000, reserveTokens: 1000 }).threshold)
+			.toBeLessThan(autoCompactPlan(history, { contextWindow: 64000, reserveTokens: 1000 }).threshold);
+	});
+
+	it("compacts a relay byte budget independently of model tokens, including UTF-8 and the pending prompt", () => {
+		const history = Array.from({ length: 6 }, () => userTurn("汉".repeat(1000)));
+		const modelOnly = autoCompactPlan(history, { contextWindow: 1_000_000 });
+		expect(modelOnly.needed).toBe(false);
+		const relay = autoCompactPlan(history, { contextWindow: 1_000_000, maxHistoryBytes: 16000 });
+		expect(relay.needed).toBe(true);
+		expect(relay.bytes).toBeGreaterThan(18000);
+		expect(autoCompactPlan(history, { maxHistoryBytes: 24000 }).needed).toBe(false);
+		expect(autoCompactPlan(history, { maxHistoryBytes: 24000, prompt: "汉".repeat(3000) }).needed).toBe(true);
+	});
+
 	it("does nothing when the user turned autoCompact off", async () => {
 		// Settings live under <dataDir>/agent/, and are read on every call.
 		mkdirSync(join(root, "data", "agent"), { recursive: true });
@@ -66,6 +93,30 @@ describe("auto compaction of long conversations", () => {
 		expect(returned).toBe(history, "an uncompacted turn is better than a failed one");
 		expect(events[0]).toBe("compaction_started");
 		expect(events.at(-1)).toBe("compaction_failed");
+	});
+
+	it("trims bulky tool outputs when a few-turn session exceeds the character budget", async () => {
+		writeFileSync(join(root, "data", "agent", "app_settings.json"), JSON.stringify({ autoCompact: true }));
+		const toolHeavy = [
+			userTurn("investigate the repo"),
+			...Array.from({ length: 30 }, (_, i) => ([
+				{ role: "assistant", content: [{ type: "toolCall", id: `c${i}`, name: "read", arguments: { path: `f${i}.ts` } }], timestamp: i * 2 + 1 },
+				{ role: "toolResult", toolCallId: `c${i}`, toolName: "read", content: [{ type: "text", text: "y".repeat(6_000) }], timestamp: i * 2 + 2 },
+			])).flat(),
+			userTurn("continue"),
+		];
+		const plan = autoCompactPlan(toolHeavy, { thresholdChars: 40_000 });
+		expect(plan.needed).toBe(false);
+		expect(plan.trimNeeded).toBe(true);
+		const events = [];
+		const trimmed = await autoCompactIfNeeded("00000000-0000-4000-8000-000000000000", { cwd: root }, toolHeavy, {
+			thresholdChars: 40_000,
+			onEvent: (event) => events.push(event),
+		});
+		expect(historyChars(trimmed)).toBeLessThan(historyChars(toolHeavy));
+		expect(historyChars(trimmed)).toBeLessThanOrEqual(40_000);
+		expect(trimmed.at(-1)?.role).toBe("user");
+		expect(events.some((e) => e.type === "compaction_finished" && e.mode === "tool_trim")).toBe(true);
 	});
 
 	it("honours an explicit threshold from settings", async () => {

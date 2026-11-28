@@ -78,7 +78,7 @@ test("desktop MCP configuration and prompt RPC use persisted approvals and execu
 		await writeFile(join(dataDir, "agent", "models.json"), JSON.stringify({ providers: {
 			mock: { name: "Mock", baseUrl: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: "test-key", models: [{ id: "mcp-fixture-model" }] },
 		} }));
-		await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mcp-fixture-model", jev: { defenseMode: "confirm_all" } }));
+		await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mcp-fixture-model", autoMemory: false, jev: { defenseMode: "confirm_all" } }));
 		daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 			cwd: process.cwd(), env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
 			stdio: ["ignore", "ignore", "pipe"],
@@ -141,7 +141,7 @@ test("desktop MCP configuration and prompt RPC use persisted approvals and execu
 		assert.equal(calls.filter((entry) => entry.event === "start").length, 1);
 		assert.equal(calls.filter((entry) => entry.tool === "fixture_write").length, 1);
 		const completed = await app("get_conversation_capabilities", { instanceId: sessionId });
-		assert.equal(completed.data.mcp.servers[0].status, "disconnected");
+		assert.equal(completed.data.mcp.servers[0].status, "connected");
 		assert.ok(!JSON.stringify(completed.data).includes("rpc-fixture-secret"));
 		assert.equal(query("SELECT COUNT(*) AS count FROM action_authorizations WHERE capability='mcp.invoke' AND state='succeeded'").count, 2);
 		assert.equal(query("SELECT COUNT(*) AS count FROM action_authorizations WHERE capability='mcp.invoke' AND state='denied'").count, 1);

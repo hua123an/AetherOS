@@ -1,6 +1,7 @@
 import { X } from "../../icons.tsx";
 import { instanceTitle } from "../../../lib/helpers";
 import type { AgentInstance } from "../../../types";
+import { useDialogEscape } from "./use-dialog-escape";
 
 export function DeleteConversationDialog({
 	conversation,
@@ -13,6 +14,7 @@ export function DeleteConversationDialog({
 	onClose(): void;
 	onDelete(): Promise<void>;
 }) {
+	useDialogEscape(true, onClose, busy);
 	return (
 		<div
 			className="dialog-backdrop"
@@ -20,7 +22,7 @@ export function DeleteConversationDialog({
 				if (event.target === event.currentTarget && !busy) onClose();
 			}}
 		>
-			<div className="dialog conversation-dialog">
+			<div className="dialog conversation-dialog" role="dialog" aria-modal="true" aria-label="删除对话">
 				<div className="dialog-header">
 					<div>
 						<span className="eyebrow danger-text">删除对话</span>

@@ -1,5 +1,5 @@
 /**
- * Lightweight, zero-dependency Supabase client for OpenPI Desktop.
+ * Lightweight, zero-dependency Supabase client for AetherOS Desktop.
  * Directly communicates with Supabase Auth (GoTrue) REST APIs via native fetch().
  */
 
@@ -27,8 +27,8 @@ export interface SupabaseConfig {
   anonKey: string;
 }
 
-const STORAGE_KEY_CONFIG = "openpi:supabase_config";
-const STORAGE_KEY_SESSION = "openpi:supabase_session";
+const STORAGE_KEY_CONFIG = "aether:supabase_config";
+const STORAGE_KEY_SESSION = "aether:supabase_session";
 
 // Built-in Supabase project configuration (can be overridden by user in settings/localStorage)
 const DEFAULT_URL =
@@ -121,7 +121,7 @@ export class SupabaseClient {
     }
     if (typeof window !== "undefined") {
       window.dispatchEvent(
-        new CustomEvent("openpi:supabase-auth-changed", { detail: { user } }),
+        new CustomEvent("aether:supabase-auth-changed", { detail: { user } }),
       );
     }
   }
@@ -181,12 +181,12 @@ export class SupabaseClient {
 
   private randomState(): string {
     const c = (globalThis as any).crypto;
-    if (c?.getRandomValues) {
-      const b = new Uint8Array(24);
-      c.getRandomValues(b);
-      return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    if (!c?.getRandomValues) {
+      throw new Error("当前环境不支持安全随机数，已阻止启动 OAuth 登录");
     }
-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    const b = new Uint8Array(24);
+    c.getRandomValues(b);
+    return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
   }
 
   private getHeaders(token?: string): Record<string, string> {
@@ -345,8 +345,7 @@ export class SupabaseClient {
     const redirect =
       redirectTo ||
       (typeof window !== "undefined"
-        ? window.location.origin.includes("tauri") ||
-          window.location.protocol === "file:"
+        ? window.location.protocol === "file:"
           ? "http://127.0.0.1:5179/"
           : window.location.origin
         : "");

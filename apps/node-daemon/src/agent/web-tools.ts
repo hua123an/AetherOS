@@ -64,10 +64,11 @@ function result(text: string, isError = false) {
 	return { content: [{ type: "text" as const, text }], details: undefined, ...(isError ? { isError: true } : {}) };
 }
 
-export function createWebTools(cwd: string, mandateId: string): ToolDefinition[] {
+export function createWebTools(cwd: string, mandateId: string | (() => string)): ToolDefinition[] {
+	const resolveMandateId = typeof mandateId === "function" ? mandateId : () => mandateId;
 	const resource = realpathSync.native(cwd);
 	async function execute(action: string, args: unknown, operation: () => Promise<string>) {
-		const authorization = authorizeAction({ mandateId, capability: "web.read", action, resource, argumentsDigest: digestActionArguments(JSON.stringify(args)) });
+		const authorization = authorizeAction({ mandateId: resolveMandateId(), capability: "web.read", action, resource, argumentsDigest: digestActionArguments(JSON.stringify(args)) });
 		if (!authorization.allowed) return result(`Web access denied: ${authorization.reason}`, true);
 		try {
 			updateActionAuthorization(authorization.authorizationId, "authorized", "Web read grant accepted");

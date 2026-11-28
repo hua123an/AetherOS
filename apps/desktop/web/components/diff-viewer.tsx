@@ -26,7 +26,7 @@ export function MiniDiffView({
 	const [viewMode, setViewMode] = useState<"unified" | "split">(() => {
 		if (initialMode) return initialMode;
 		try {
-			const saved = localStorage.getItem("openpi_diff_view_mode");
+			const saved = localStorage.getItem("aether_diff_view_mode");
 			if (saved === "unified" || saved === "split") return saved;
 		} catch {}
 		return "split";
@@ -52,7 +52,7 @@ export function MiniDiffView({
 	const handleToggleViewMode = (mode: "unified" | "split") => {
 		setViewMode(mode);
 		try {
-			localStorage.setItem("openpi_diff_view_mode", mode);
+			localStorage.setItem("aether_diff_view_mode", mode);
 		} catch {}
 	};
 

@@ -81,5 +81,21 @@ test("persona settings become a system-prompt section", async () => {
 	});
 	assert.ok(withTools?.messages?.[0]?.content.includes("<aether_capabilities>"));
 	assert.ok(withTools?.messages?.[0]?.content.includes("<aether_web_tools>"));
+	assert.ok(!withTools?.messages?.[0]?.content.includes("<aether_rich_ui>"), "headless turns without ask_user must not inject <aether_rich_ui>");
 	assert.equal(toolContext({ messages: withTools.messages }), undefined, "must not duplicate tool sections");
+
+	// Interactive turns with ask_user receive <aether_rich_ui> guidance (and never duplicate it).
+	const richHandlers = new Map();
+	createActiveToolContextExtension()({
+		on: (name, handler) => { richHandlers.set(name, handler); },
+		getActiveTools: () => ["ask_user", "bash", "read"],
+	});
+	const richStart = richHandlers.get("before_agent_start");
+	const richEvent = { systemPromptOptions: { selectedTools: ["ask_user", "bash"], sections: {} } };
+	richStart(richEvent);
+	assert.ok(richEvent.systemPromptOptions.sections.aether_rich_ui?.includes("aether-widget"));
+	const richContext = richHandlers.get("context_with_system");
+	const withRichUi = richContext({ messages: [{ role: "system", content: "base prompt" }] });
+	assert.ok(withRichUi?.messages?.[0]?.content.includes("<aether_rich_ui>"));
+	assert.equal(richContext({ messages: withRichUi.messages }), undefined, "must not duplicate <aether_rich_ui>");
 });

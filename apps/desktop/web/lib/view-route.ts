@@ -15,7 +15,7 @@ const VIEW_VALUES = new Set<string>([
 	"projects",
 ]);
 
-export const VIEW_STORAGE_KEY = "openpi-active-view";
+export const VIEW_STORAGE_KEY = "aether-active-view";
 
 export function isView(value: string | null | undefined): value is View {
 	return typeof value === "string" && VIEW_VALUES.has(value);

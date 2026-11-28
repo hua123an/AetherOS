@@ -5,7 +5,6 @@ const mocks = vi.hoisted(() => ({
 	render: vi.fn(), cloudSync: vi.fn(), theme: vi.fn(),
 	App: () => null, IslandApp: () => null, MobileApp: () => null,
 }));
-vi.mock("./lib/tauri-bridge", () => ({}));
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: mocks.render }) }));
 vi.mock("./App", () => ({ App: mocks.App }));
 vi.mock("./components/IslandApp", () => ({ IslandApp: mocks.IslandApp }));
@@ -31,14 +30,17 @@ async function boot(userAgent: string, search: string) {
 }
 
 describe("renderer entrypoint isolation", () => {
-	it.each(["X11; Linux x86_64", "Windows NT 10.0", "unknown"])("never mounts a second main App or sync bridge in an unsupported island: %s", async (ua) => {
-		expect(await boot(ua, "?window=island")).toBeNull();
-		expect(mocks.cloudSync).not.toHaveBeenCalled();
-	});
-	it("mounts only IslandApp on macOS, without main-window cloud sync", async () => {
-		expect((await boot("Macintosh; Intel Mac OS X", "?window=island"))?.type).toBe(mocks.IslandApp);
-		expect(mocks.cloudSync).not.toHaveBeenCalled();
-	});
+	// Each case dynamically imports the renderer entrypoint, so it pays the
+	// module transform cost. Under a full parallel run that cost lands on the
+	// default 5s timeout and the suite fails on load, not on behaviour.
+	it.each(["X11; Linux x86_64", "Windows NT 10.0", "Macintosh; Intel Mac OS X", "unknown"])(
+		"never mounts a second main App or sync bridge in an island window: %s",
+		async (ua) => {
+			expect(await boot(ua, "?window=island")).toBeNull();
+			expect(mocks.cloudSync).not.toHaveBeenCalled();
+		},
+		30_000,
+	);
 	it.each(["X11; Linux x86_64", "Windows NT 10.0", "Macintosh; Intel Mac OS X"])("mounts exactly one main App with one sync bridge in a main renderer: %s", async (ua) => {
 		expect((await boot(ua, ""))?.type).toBe(mocks.App);
 		expect(mocks.cloudSync).toHaveBeenCalledTimes(1);

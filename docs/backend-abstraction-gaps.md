@@ -4,6 +4,22 @@
 > 配套设计稿：`docs/unified-abstraction-plan.md`。本文件只记录**已确认的缺口与证据**，
 > 不做方案争论；每条都带代码位置，便于直接排期。
 
+## 2026-11-05 现状复核
+
+- **C2 进度/流事件主路径已归一**：Pi adapter 过滤底座自己的 turn 生命周期并转发
+  `message_update` / `tool_execution_*`；Pi Durable worker 与 Codex adapter 也发相同事件形状；
+  主窗口与灵动岛共用 `apps/desktop/web/lib/turn-progress.ts::reduceTurnProgress()`。
+  所以 C2 不再是“每个底座各写一份 UI 进度映射”的待办。历史 event 的 journal schema
+  仍按底座格式保存，见 C1/B3，不混作实时 UI 事件。
+- **D1 能力查询已接通，health 仍缺**：trait 有 `capabilities()`，daemon status 报告
+  `available` 与能力表；`Backend` trait 仍没有运行时 `health()`。
+- **A5 的 Aether 托管工具目录已跨底座接通**（2026-11-05）：native、Pi、Pi Durable、Codex
+  从同一个 `ToolRegistry` 暴露定义并经同一执行/授权/审计入口运行；Pi 与 Pi Durable 通过
+  Jev loopback bridge 调用，Codex 注册 thread dynamic tools 并回调同一 bridge。只读沙箱会
+  在定义阶段过滤写工具，执行阶段仍由 registry 再次约束。Codex 动态工具现在也发送统一的
+  `tool_execution_start/end`，daemon 能持续显示真实工具阶段。底座自带工具仍保留各自的原生
+  生命周期和能力边界；共享目录覆盖 Aether 托管工具，不把底座私有工具假装成通用能力。
+
 ## 结论一句话
 
 抽象只做到了「数据能传进去」，没做到「行为对齐」。
@@ -23,7 +39,7 @@
 ### A2. 个人上下文（记忆库 / 项目上下文）外部底座收不到 —— ✅ 已修 2026-10-28
 - 证据：`build_personal_context_directive()` 仅被 `agent_loop.rs:446` 调用，进 native system_prompt。
 - 影响：codex / pi 轮次拿不到记忆库检索结果与项目上下文，跨底座切换等于换了个"失忆"的助手。
-- 修复：`TurnPolicy.personal_directive` + `runtime_overlay()` / `prompt_for_backend()` 双注入。
+- 修复：`TurnPolicy.personal_directive` + `runtime_overlay()` / `pi_system_prompt()` 双注入（pi 走 spawn-time `--append-system-prompt`，不进用户轮）。
 - 钉住：`backend::tests::overlay_carries_runtime_facts_persona_personal_and_skills`。
 - 运行时验证：临时 bin 调 `runtime_overlay()`，codex/pi 两个 kind 的 overlay 均含
   `Sakurana` 与 `[OpenPI Personal Memory Context]`，且不含用户原话。
@@ -46,7 +62,7 @@
   |---|---|---|---|
   | native | **Dropped**（历史按轮/字节开窗，没有 token 窗口可挂） | `build_request_body` → chat `max_tokens` | `is_reasoning_model` → `high` 采样预设 |
   | pi | `set_model.contextWindow`（pi 自己的自动压缩阈值） | `set_model.maxTokens` | `set_thinking_level`（true→`high`，false→`off`） |
-  | codex | config.toml `model_context_window` | config.toml `model_max_output_tokens` → Responses `max_output_tokens` | config.toml `model_reasoning_effort`/`model_reasoning_summary`（仅 `reasoning: true`） |
+  | codex | `Config.model_context_window` | **Dropped**（本机 codex-core 没有 output-token cap 通道；`model_max_output_tokens` 不是它认识的键，Responses 请求也不设置 `max_output_tokens`） | `Config.model_reasoning_effort` / `ThreadSettingsOverrides.effort` |
 - 不再沉默：`report_dropped_model_params()`（`run_turn_routed` 里真正服务这一轮的位置调用）
   → 每 (底座, 字段) 一条 `warn!` + `{"type":"model_params_reduced",...}` 事件。
   native 的 `context_window` 走这条路径（降级链耗尽、回合落到 native 时触发），**不刷屏**。
@@ -66,10 +82,11 @@
   pi 只能表达「high 或 off」；要分级得先给 `ModelConfig` 加 `thinkingLevel`。
   native 的 `context_window` 要真消费，得让 `session_journal` 的开窗吃 token 预算（不在本轮范围）。
 
-### A5. 内置工具集未统一
-- native 用 `tool_registry.stable_definitions()`；codex 用自己 config.toml 里的 MCP；pi 用内置工具。
-- `TurnPolicy.mcp_servers` 只统一了 MCP 一层，**内置工具集不在抽象内**。
-- 影响："native 能做、codex 做不到"的操作差异长期存在，且不可枚举。
+### A5. 内置工具集未统一 —— ✅ Aether 托管工具目录已统一（2026-11-05）
+- `TurnRequest.tool_registry` 是工具定义和执行事实来源；四种执行方式（native / Pi / Pi Durable / Codex）都暴露共享定义，并把调用送回 registry 执行。
+- Pi / Pi Durable 通过有 token 的 Jev bridge；Codex 通过 `DynamicToolSpec` 注册和 `DynamicToolCallRequest` 回调。所有调用复用 StopDecider、Jev 审核、工具预算、只读 gating、执行审计和结果注入策略。
+- 回归：host-tool registry 执行与预算单测、Pi extension callback 测试、Pi Durable faux-model worker 测试、Codex 动态工具事件形状测试；`yarn check:targets` 通过。真实 Codex 动态工具调用仍需具备可用 Codex 模型权限时做在线 smoke。
+- 范围：各底座原生自带工具不强制伪装成同一组；需要跨底座的 Aether 工具必须通过 registry 暴露，能力声明仍由 `BackendCapabilities` 决定。
 
 ---
 
@@ -184,10 +201,13 @@
   钉住它的测试：`agent_loop::tests::native_usage_guard_emits_exactly_one_turn_usage_event`、
   `backend::tests::turn_usage_event_has_one_shape_for_every_backend`。
 
-### C2. 事件词汇表不统一
-- codex：`tool_execution_start` / `message_update` + `assistantMessageEvent` 嵌套
-- pi：`prompt` / `set_model` / `toolCall`
-- 影响：UI 必须为每个底座写一套映射；新增底座=新增一份 UI 适配。
+### C2. 进度/流事件词汇 → ✅ 主路径已归一（2026-11-05）
+- Native、Pi、Pi Durable、Codex 的实时流都采用 `message_update` +
+  `assistantMessageEvent`，工具生命周期采用 `tool_execution_*`；Pi adapter 不转发底座自己的
+  turn 生命周期，避免重复结算。
+- `App.tsx` 与 `IslandApp.tsx` 都调用 `lib/turn-progress.ts::reduceTurnProgress()`，进度状态
+  与文案由同一个 reducer 推导。
+- 仍有底座专属事件用于内部控制/审计，实时进度主路径不再为每个底座重复写 reducer。
 
 ---
 
@@ -354,8 +374,12 @@
 - 干净收尾：任务由 `CancellationToken` 取消并在 `shutdown_all` 里 await（最多 5s），引擎先别走。
 - `drain_follow_up` 改回 `DrainOutcome`：settle 驱动的调用者照旧每次失败都喊，sweep 故意不喊。
 
-**D4 residual #3（abort 与"刚取走队首"之间的窄窗口）仍留着**：要根治得给队列加 generation/epoch，
-本轮判断不值得 —— 它需要"停止"恰好落在一次 await 的长度里。
+**D4 residual #3 ✅ 已闭环（2026-11-03）**：每会话的 `FollowUpControl` 用 admission mutex
+串行化追问入队、取队首到 engine 受理的交接，以及 prompt/steer/continue 与 stop。drain 必须先拿锁
+再取队首，generation 检查配合队列重查，避免停止已推进 generation 但尚未清空 sidecar 时，drain
+捕获新 generation 并偷走旧票据。停止先拿锁时会清空内存和 sidecar；交接先拿锁时，停止等 engine
+接收、清理票据并发出 started 事件后再中断。停止反馈把 sidecar 中已出队的票据也计入 dropped 数。
+回归测试覆盖两种锁顺序、已排队 RPC 与 stop 同时等待，以及 model 是否实际启动。
 
 
 ### D5. 装 daemon 时实测到：**两个 daemon 同时活着，一个守着已死的 socket**（2026-10-29）
@@ -523,7 +547,7 @@ base 进程和一份 state。
 | ~~P2~~ | ~~C1 TurnReport 扩用量字段~~ | ✅ 2026-10-29 完成：`turn_usage_event()` 唯一构造；native 用 `NativeUsageGuard` 在 `Drop` 里发一次（覆盖十来个出口） | `agent_loop.rs` + `backend/mod.rs` |
 | ~~P2~~ | ~~D5 重复 daemon 静默抢 socket~~ | ✅ 2026-10-29 完成：`single_instance` flock（键=DB 路径）+ install 脚本扫残留；实测第二个进程 `DUPLICATE_EXIT=1`。**机制推测已更正**：不是抢 socket | `main.rs` + `single_instance.rs` + `install-daemon.sh` |
 | ~~P2~~ | ~~A3 digest 预算收敛~~ | ✅ 2026-10-29 完成（预算部分）：`DIGEST_*` 具名常量；通道/触发条件三套留给 C2/D2 | `backend/mod.rs` |
-| **P3** | C2 事件词汇表归一 | 收益大但要点 UI | 全链路，单独一轮 |
+| ~~P3~~ | ~~C2 实时进度/流事件归一~~ | ✅ 2026-11-05 复核：Pi/Pi Durable/Codex 与 Native 使用同形进度事件；主窗口/灵动岛共用 reducer | `backend/pi.rs`、`backend/pi_durable.rs`、`backend/codex_embed.rs`、`lib/turn-progress.ts` |
 | ~~P1~~ | ~~D1b `images` 透传（daemon 丢弃 images）~~ | ✅ 2026-10-29 完成：daemon 解析 + native 真有图片 part + pi/codex 显式上报丢弃 | `prompt_images.rs` + `TurnRequest` + `agent_loop.rs` |
 | ~~P1~~ | ~~D1c 图片进 journal（replay 后图片丢失）~~ | ✅ 2026-10-29 完成：entry 存 image 块，`replay()`/`load_history_messages()` 都重建；`smoke:images` 加了「杀 daemon → 重启 → 追问」的回放断言 | `session_journal.rs` + `agent_loop.rs` |
 | ~~P2~~ | ~~D4 daemon 缺 `follow_up` 分支（`_ => Ok(true)` 假成功）~~ | ✅ 2026-10-29 完成：空闲→立即起、忙→有界 FIFO(8) 排空于 `agent_settled`、回包 `started`/`queued(position)`、满队列显式报错 | `supervisor.rs` + `follow_up_queue.rs` |

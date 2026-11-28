@@ -12,6 +12,15 @@ export type McpServerState = {
 	toolCount: number;
 	error?: string;
 	toolNames: string[];
+	transport?: McpServerConfig["transport"];
+	enabled?: boolean;
+	exposure?: "direct" | "deferred";
+	command?: string;
+	args?: string[];
+	url?: string;
+	envKeys?: string[];
+	headerKeys?: string[];
+	timeoutMs?: number;
 };
 type CachedState = { connectionId: string; state: McpServerState };
 const states = new Map<string, Map<string, CachedState>>();
@@ -22,6 +31,61 @@ function configDigest(config: McpServerConfig): string {
 		env: Object.fromEntries(Object.entries(config.env).sort(([left], [right]) => left.localeCompare(right))),
 		headers: Object.fromEntries(Object.entries(config.headers).sort(([left], [right]) => left.localeCompare(right))),
 	})).digest("hex");
+}
+
+function collectConfigSecrets(config: McpServerConfig): string[] {
+	const secrets = [
+		...Object.values(config.env),
+		...Object.values(config.headers).flatMap((value) => [value, value.replace(/^Bearer\s+/i, "")]),
+	]
+		.map((value) => value.trim())
+		.filter((value) => value.length >= 4);
+	return [...new Set(secrets)].sort((left, right) => right.length - left.length);
+}
+
+function redactSecretStrings(text: string, secrets: string[]): string {
+	let output = text;
+	for (const secret of secrets) {
+		if (output.includes(secret)) output = output.split(secret).join("[REDACTED]");
+	}
+	// Redact embedded URL credentials (e.g. postgresql://user:pass@host)
+	output = output.replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3");
+	// Redact sensitive query parameters (?token=..., ?api_key=..., ?secret=...)
+	output = output.replace(/([?&](?:api[_-]?key|token|secret|password|auth|key)=)([^&#\s]+)/gi, "$1[REDACTED]");
+	return output;
+}
+
+function sanitizeArgsForSummary(args: string[], secrets: string[]): string[] {
+	const sensitiveFlag = /^(?:-s|--secret|--token|--api-?key|--password|--auth|--bearer)$/i;
+	const sensitiveEqFlag = /^(--(?:secret|token|api-?key|password|auth|bearer)=)(.+)$/i;
+	const out: string[] = [];
+	for (let i = 0; i < args.length; i += 1) {
+		const raw = args[i]!;
+		if (i > 0 && sensitiveFlag.test(args[i - 1]!)) {
+			out.push("[REDACTED]");
+			continue;
+		}
+		if (sensitiveEqFlag.test(raw)) {
+			out.push(raw.replace(sensitiveEqFlag, "$1[REDACTED]"));
+			continue;
+		}
+		out.push(redactSecretStrings(raw, secrets));
+	}
+	return out;
+}
+
+function summarizeConfig(config: McpServerConfig): Pick<McpServerState, "transport" | "enabled" | "exposure" | "command" | "args" | "url" | "envKeys" | "headerKeys" | "timeoutMs"> {
+	const secrets = collectConfigSecrets(config);
+	return {
+		transport: config.transport ?? (config.command ? "stdio" : "http"),
+		enabled: config.enabled && !config.disabled,
+		...(config.exposure ? { exposure: config.exposure } : {}),
+		...(config.command ? { command: config.command, args: sanitizeArgsForSummary(config.args, secrets) } : {}),
+		...(config.url ? { url: redactSecretStrings(config.url, secrets) } : {}),
+		envKeys: Object.keys(config.env).sort(),
+		headerKeys: Object.keys(config.headers).sort(),
+		timeoutMs: config.timeoutMs,
+	};
 }
 
 /** Read owner-authored MCP configuration without starting processes or making connections. */
@@ -75,6 +139,85 @@ export async function saveMcpConfigurationText(content: string): Promise<void> {
 	} finally { await rm(temporary, { force: true }); }
 }
 
+function serializeMcpServerEntry(config: McpServerConfig): Record<string, unknown> {
+	const transport = config.transport ?? (config.command ? "stdio" : "http");
+	return {
+		name: config.name,
+		transport,
+		...(config.command ? { command: config.command, args: config.args } : {}),
+		...(config.url ? { url: config.url } : {}),
+		...(Object.keys(config.env).length ? { env: config.env } : {}),
+		...(Object.keys(config.headers).length ? { headers: config.headers } : {}),
+		enabled: config.enabled && !config.disabled,
+		...(config.exposure ? { exposure: config.exposure } : {}),
+		...(config.timeoutMs !== 30_000 ? { timeoutMs: config.timeoutMs } : {}),
+	};
+}
+
+/** Return structured MCP server configurations for the owner Settings UI. */
+export async function listMcpServerConfigs(): Promise<{ servers: McpServerConfig[]; diagnostics: string[] }> {
+	const parsed = await readMcpConfiguration();
+	return { servers: parsed.servers.map((entry) => entry.config), diagnostics: parsed.diagnostics };
+}
+
+/** Create or update one MCP server in `mcp_servers.json` atomically without disturbing sibling servers. */
+export async function upsertMcpServer(input: Record<string, unknown>, previousName?: string): Promise<McpServerConfig> {
+	const normalized = {
+		...input,
+		transport: input.transport ?? input.type ?? (typeof input.command === "string" && input.command.trim() ? "stdio" : "http"),
+		disabled: input.enabled === false ? true : Boolean(input.disabled),
+		enabled: input.enabled === undefined ? !Boolean(input.disabled) : Boolean(input.enabled),
+	};
+	const validated = McpServerConfigSchema.safeParse(normalized);
+	if (!validated.success) {
+		const issue = validated.error.issues[0];
+		throw new Error(issue ? `MCP 配置无效 (${issue.path.join(".") || "server"}): ${issue.message}` : "MCP 服务配置无效");
+	}
+	const nextConfig = validated.data;
+	nextConfig.transport ??= nextConfig.command ? "stdio" : "http";
+
+	const current = await readMcpConfiguration();
+	const targetKey = (previousName?.trim() || nextConfig.name).toLowerCase();
+	const nextList: McpServerConfig[] = [];
+	let replaced = false;
+	for (const entry of current.servers) {
+		if (entry.config.name.toLowerCase() === targetKey || entry.config.name.toLowerCase() === nextConfig.name.toLowerCase()) {
+			if (!replaced) {
+				nextList.push(nextConfig);
+				replaced = true;
+			}
+			continue;
+		}
+		nextList.push(entry.config);
+	}
+	if (!replaced) nextList.push(nextConfig);
+
+	const content = `${JSON.stringify(nextList.map(serializeMcpServerEntry), null, 2)}\n`;
+	await saveMcpConfigurationText(content);
+	return nextConfig;
+}
+
+/** Delete one configured MCP server by name from `mcp_servers.json`. */
+export async function deleteMcpServer(name: string): Promise<boolean> {
+	const target = name.trim();
+	if (!target) throw new Error("MCP server name is required");
+	const current = await readMcpConfiguration();
+	const nextList = current.servers.filter((entry) => entry.config.name !== target).map((entry) => entry.config);
+	if (nextList.length === current.servers.length) return false;
+	const content = `${JSON.stringify(nextList.map(serializeMcpServerEntry), null, 2)}\n`;
+	await saveMcpConfigurationText(content);
+	return true;
+}
+
+/** Toggle one configured MCP server's enabled state without losing its arguments or env vars. */
+export async function setMcpServerEnabled(name: string, enabled: boolean): Promise<McpServerConfig> {
+	const target = name.trim();
+	const current = await readMcpConfiguration();
+	const existing = current.servers.find((entry) => entry.config.name === target);
+	if (!existing) throw new Error(`MCP server not found: ${target}`);
+	return await upsertMcpServer({ ...existing.config, enabled, disabled: !enabled }, target);
+}
+
 export function setMcpServerState(scope: string, digest: string, connectionId: string, state: McpServerState): void {
 	let scoped = states.get(scope);
 	if (!scoped) {
@@ -99,7 +242,15 @@ export async function describeMcpServers(scope?: string): Promise<{ configured: 
 			const candidates = [...states.values()].flatMap((items) => items.has(digest) ? [items.get(digest)!] : []);
 			cached = candidates.find((item) => item.state.status === "connected") ?? candidates.at(-1);
 		}
-		return cached?.state ?? { name: config.name, status: config.enabled && !config.disabled ? "configured" as const : "disabled" as const, toolCount: 0, toolNames: [] };
+		const meta = summarizeConfig(config);
+		const isEnabled = config.enabled && !config.disabled;
+		if (!isEnabled) {
+			return { name: config.name, status: "disabled" as const, toolCount: 0, toolNames: [], ...meta };
+		}
+		if (cached?.state) {
+			return { ...cached.state, ...meta };
+		}
+		return { name: config.name, status: "configured" as const, toolCount: 0, toolNames: [], ...meta };
 	});
 	return { configured: configuration.servers.length > 0 || configuration.diagnostics.length > 0, loaded: servers.some((server) => server.status === "connected"), servers, diagnostics: configuration.diagnostics };
 }

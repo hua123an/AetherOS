@@ -72,6 +72,14 @@ vi.mock("../../../lib/agent-os", () => ({
 		openCards: actions.cards,
 		activity: [],
 		loading: false,
+		runtimeSnapshot: {
+			daemonRunning: false,
+			instances: [],
+			tasks: [],
+			runs: [],
+			health: {},
+		},
+		liveSession: { isStreaming: false, runningTools: [] },
 		reload: vi.fn(async () => {}),
 		executeCard: actions.execute,
 		dismissCard: actions.dismiss,
@@ -134,10 +142,6 @@ const baseProps: ComponentProps<typeof NowSurface> = {
 	onNavigate: vi.fn(),
 	onSendPrompt: vi.fn(async () => {}),
 	onOpenSettings: vi.fn(),
-	instances: [],
-	taskRuns: [],
-	runningTools: [],
-	isStreaming: false,
 	sending: false,
 };
 function render(overrides: Partial<ComponentProps<typeof NowSurface>> = {}) {
@@ -346,15 +350,15 @@ describe("NowSurface submission contract", () => {
 			onSendPrompt: send,
 			onNavigate: navigate,
 		});
-		(buttonWithText(tree, "一起梳理下一步").props?.onClick as () => void)();
+		(buttonWithText(tree, "执行任务").props?.onClick as () => void)();
 		tree = rerender({
 			workspace: "/repo",
 			onSendPrompt: send,
 			onNavigate: navigate,
 		});
-		expect(inputOf(tree).props?.value).toContain("请结合当前项目 /repo");
+		expect(inputOf(tree).props?.value).toContain("请结合我的当前目标和工作区 /repo");
 		expect(send).not.toHaveBeenCalled();
-		(buttonWithText(tree, "打开对话").props?.onClick as () => void)();
+		(buttonWithText(tree, "开始会话").props?.onClick as () => void)();
 		expect(navigate).toHaveBeenCalledWith("chat");
 		expect(send).not.toHaveBeenCalled();
 	});

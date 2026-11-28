@@ -9,11 +9,16 @@ const GRID_STEPS = 40;
 const PARALLELISM = 4;
 
 type Failure = "ok" | "repairable" | "hard";
-type Context = "quick_fix" | "refactor" | "exploration" | "general";
+export type DreamContext = "quick_fix" | "refactor" | "exploration" | "general";
 type Node = { id: string; parent: string | null; branch: number; step: number; cmd: string; score: number; failure: Failure; churn: number };
-type Tree = { root: string; nodes: Map<string, Node>; context: Context };
+type Tree = { root: string; nodes: Map<string, Node>; context: DreamContext };
 type Metrics = { discovery_quality: number; total_probes: number; decision_rounds: number; parallelism_efficiency: number; total_churn: number; counterfactual_speedup: number; pareto_reward: number };
-type State = { version: number; optimalBeta: number; contextualBetas: Record<string, number>; lastMetrics: Metrics | null; lastDreamTimeMs: number | null };
+type DreamInsights = { highFailureTools: Array<{ tool: string; failureRate: number; failures: number; total: number }>; recommendedStance: "exploit_fast" | "balanced" | "explore_broad" };
+type State = { version: number; optimalBeta: number; contextualBetas: Record<string, number>; lastMetrics: Metrics | null; lastDreamTimeMs: number | null; insights?: DreamInsights | null };
+
+let autoSchedulerEnabled = false;
+let lastAutoCheckMs: number | null = null;
+const DEFAULT_IDLE_INTERVAL_MS = 15 * 60_000;
 
 function number(value: unknown, fallback = 0): number {
 	return typeof value === "number" && Number.isFinite(value) ? value : fallback;
@@ -49,7 +54,12 @@ async function loadState(): Promise<State> {
 		contextualBetas: contextual && typeof contextual === "object" && !Array.isArray(contextual) ? contextual as Record<string, number> : (legacyDream.contextualBetas as Record<string, number> | undefined) ?? {},
 		lastMetrics: metrics && typeof metrics === "object" ? metrics as Metrics : fallbackMetrics,
 		lastDreamTimeMs: typeof (raw.lastDreamTimeMs ?? raw.last_dream_time_ms ?? legacyDream.timestamp) === "number" ? number(raw.lastDreamTimeMs ?? raw.last_dream_time_ms ?? legacyDream.timestamp) : null,
+		insights: raw.insights && typeof raw.insights === "object" && !Array.isArray(raw.insights) ? raw.insights as DreamInsights : null,
 	};
+}
+
+export function loopBreakerThresholdForBeta(beta: number): number {
+	return beta <= 0.3 ? 2 : beta >= 0.7 ? 4 : 3;
 }
 
 export async function getJevDreamerStatus(): Promise<Record<string, unknown>> {
@@ -58,9 +68,15 @@ export async function getJevDreamerStatus(): Promise<Record<string, unknown>> {
 		enabled: true,
 		optimal_beta: state.optimalBeta,
 		contextual_betas: state.contextualBetas,
-		loop_breaker_threshold: state.optimalBeta <= 0.3 ? 2 : state.optimalBeta >= 0.7 ? 4 : 3,
+		loop_breaker_threshold: loopBreakerThresholdForBeta(state.optimalBeta),
 		last_metrics: state.lastMetrics,
 		last_dream_time_ms: state.lastDreamTimeMs,
+		insights: state.insights ?? null,
+		auto_scheduler: {
+			enabled: autoSchedulerEnabled,
+			idle_interval_ms: DEFAULT_IDLE_INTERVAL_MS,
+			last_auto_check_ms: lastAutoCheckMs,
+		},
 		search_method: "deterministic_grid",
 		search_candidates: GRID_STEPS + 1,
 		search_resolution: 1 / GRID_STEPS,
@@ -106,12 +122,15 @@ function churn(cmd: string, output: string): number {
 	return patches;
 }
 
-function inferContext(prompts: string[]): Context {
-	const text = prompts.join(" ");
-	if (/(refactor|重构|迁移|rewrite|migrate|architecture|重新设计)/i.test(text)) return "refactor";
-	if (/(fix|bug|报错|修复|异常|error|crash|fail|patch|排查)/i.test(text)) return "quick_fix";
-	if (/(search|explore|find|read|调研|查看|分析|benchmark|对比)/i.test(text)) return "exploration";
+export function inferDreamContext(prompt: string): DreamContext {
+	if (/(refactor|重构|迁移|rewrite|migrate|architecture|重新设计)/i.test(prompt)) return "refactor";
+	if (/(fix|bug|报错|修复|异常|error|crash|fail|patch|排查)/i.test(prompt)) return "quick_fix";
+	if (/(search|explore|find|read|调研|查看|分析|benchmark|对比)/i.test(prompt)) return "exploration";
 	return "general";
+}
+
+function inferContext(prompts: string[]): DreamContext {
+	return inferDreamContext(prompts.join(" "));
 }
 
 async function parseTree(path: string): Promise<Tree | null> {
@@ -239,16 +258,85 @@ export async function triggerJevDreaming(): Promise<Record<string, unknown>> {
 	if (!parsed.length || !totalProbes) return { status: "skipped", reason: "no_usable_probes", message: "Found session files, but none contained usable exploration probes", sessions_evaluated: 0, files_considered: selected.length, optimal_beta: state.optimalBeta };
 	if (totalProbes < 3) return { status: "skipped", reason: "insufficient_data", message: "At least three historical exploration probes are required before adapting policy", sessions_evaluated: parsed.length, total_nodes_replayed: totalProbes, minimum_probes: 3, optimal_beta: state.optimalBeta };
 	const best = optimize(parsed);
-	const groups = new Map<Context, Tree[]>();
+	const groups = new Map<DreamContext, Tree[]>();
 	for (const tree of parsed) groups.set(tree.context, [...(groups.get(tree.context) ?? []), tree]);
 	const contextual: Record<string, number> = {};
 	for (const [context, trees] of groups) contextual[context] = optimize(trees).beta;
-	const next: State = { version: 1, optimalBeta: best.beta, contextualBetas: contextual, lastMetrics: best.metrics, lastDreamTimeMs: now };
-	await atomicJson(join(dataDir, "jev_dream_state.json"), { version: 1, optimalBeta: next.optimalBeta, contextualBetas: next.contextualBetas, lastMetrics: next.lastMetrics, lastDreamTimeMs: now });
+	const toolCounts = new Map<string, { failures: number; total: number }>();
+	for (const tree of parsed) {
+		for (const node of tree.nodes.values()) {
+			if (node.step <= 0) continue;
+			const tool = node.cmd.replace(/^tool:/, "") || "tool";
+			const current = toolCounts.get(tool) ?? { failures: 0, total: 0 };
+			current.total += 1;
+			if (node.failure !== "ok") current.failures += 1;
+			toolCounts.set(tool, current);
+		}
+	}
+	const highFailureTools = [...toolCounts.entries()]
+		.filter(([, stats]) => stats.total >= 2 && stats.failures / stats.total >= 0.35)
+		.map(([tool, stats]) => ({ tool, failureRate: Math.round((stats.failures / stats.total) * 100) / 100, failures: stats.failures, total: stats.total }))
+		.sort((a, b) => b.failureRate - a.failureRate || b.failures - a.failures)
+		.slice(0, 5);
+	const insights: DreamInsights = {
+		highFailureTools,
+		recommendedStance: best.beta <= 0.3 ? "exploit_fast" : best.beta >= 0.7 ? "explore_broad" : "balanced",
+	};
+	const next: State = { version: 1, optimalBeta: best.beta, contextualBetas: contextual, lastMetrics: best.metrics, lastDreamTimeMs: now, insights };
+	await atomicJson(join(dataDir, "jev_dream_state.json"), { version: 1, optimalBeta: next.optimalBeta, contextualBetas: next.contextualBetas, lastMetrics: next.lastMetrics, lastDreamTimeMs: now, insights });
 	const telemetryPath = join(dataDir, "jev_telemetry.json");
 	const telemetry = await readJson(telemetryPath);
 	const history = Array.isArray(telemetry.recentDreams ?? telemetry.recent_dreams) ? (telemetry.recentDreams ?? telemetry.recent_dreams) as Array<Record<string, unknown>> : [];
-	const record = { timestamp: now, sessionsEvaluated: parsed.length, totalNodes, optimalBeta: best.beta, paretoReward: best.metrics.pareto_reward, decisionRounds: best.metrics.decision_rounds, parallelismEfficiency: best.metrics.parallelism_efficiency, discoveryQuality: best.metrics.discovery_quality, totalChurn: best.metrics.total_churn, counterfactualSpeedup: best.metrics.counterfactual_speedup, contextualBetas: contextual };
+	const record = { timestamp: now, sessionsEvaluated: parsed.length, totalNodes, optimalBeta: best.beta, paretoReward: best.metrics.pareto_reward, decisionRounds: best.metrics.decision_rounds, parallelismEfficiency: best.metrics.parallelism_efficiency, discoveryQuality: best.metrics.discovery_quality, totalChurn: best.metrics.total_churn, counterfactualSpeedup: best.metrics.counterfactual_speedup, contextualBetas: contextual, insights };
 	await atomicJson(telemetryPath, { ...telemetry, recentDreams: [record, ...history].slice(0, 50) });
-	return { status: "success", sessions_evaluated: parsed.length, cache_hits: 0, cache_misses: parsed.length, total_nodes_replayed: totalNodes, optimal_beta: best.beta, tested_beta_candidates: GRID_STEPS + 1, search_resolution: 1 / GRID_STEPS, reward_aggregation: "equal_mean_per_session", search_method: "deterministic_grid", minimum_probes: 3, max_sessions: MAX_SESSIONS, max_session_file_bytes: MAX_FILE_BYTES, contextual_betas: contextual, latest_metrics: best.metrics };
+	return { status: "success", sessions_evaluated: parsed.length, cache_hits: 0, cache_misses: parsed.length, total_nodes_replayed: totalNodes, optimal_beta: best.beta, tested_beta_candidates: GRID_STEPS + 1, search_resolution: 1 / GRID_STEPS, reward_aggregation: "equal_mean_per_session", search_method: "deterministic_grid", minimum_probes: 3, max_sessions: MAX_SESSIONS, max_session_file_bytes: MAX_FILE_BYTES, contextual_betas: contextual, insights, latest_metrics: best.metrics };
+}
+
+export async function resolveDreamPolicy(prompt?: string): Promise<{
+	context: DreamContext;
+	beta: number;
+	source: "contextual" | "global";
+	loopBreakerThreshold: number;
+	insights: DreamInsights | null;
+}> {
+	const state = await loadState();
+	const context = prompt?.trim() ? inferDreamContext(prompt) : "general";
+	const contextualBeta = state.contextualBetas[context];
+	const hasContextual = typeof contextualBeta === "number" && Number.isFinite(contextualBeta);
+	const beta = Math.max(0, Math.min(1, hasContextual ? contextualBeta : state.optimalBeta));
+	return {
+		context,
+		beta,
+		source: hasContextual ? "contextual" : "global",
+		loopBreakerThreshold: loopBreakerThresholdForBeta(beta),
+		insights: state.insights ?? null,
+	};
+}
+
+export function startJevDreamScheduler(options: {
+	isIdle: () => boolean;
+	isBlocked?: () => boolean;
+	intervalMs?: number;
+}): () => void {
+	const intervalMs = Math.max(100, options.intervalMs ?? DEFAULT_IDLE_INTERVAL_MS);
+	autoSchedulerEnabled = true;
+	let running = false;
+	const tick = async () => {
+		lastAutoCheckMs = Date.now();
+		if (running || options.isBlocked?.() || !options.isIdle()) return;
+		running = true;
+		try {
+			await triggerJevDreaming();
+		} catch (error) {
+			console.error(`[jev-dreamer] background dream failed: ${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			running = false;
+		}
+	};
+	const timer = setInterval(() => { void tick(); }, intervalMs);
+	timer.unref();
+	return () => {
+		autoSchedulerEnabled = false;
+		clearInterval(timer);
+	};
 }

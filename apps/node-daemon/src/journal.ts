@@ -1,4 +1,4 @@
-import { appendFile, mkdir, open, readFile, readdir, rm } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -33,6 +33,54 @@ async function findJournal(sessionId: string): Promise<string | undefined> {
 function journalPath(sessionId: string): string {
 	if (!/^[A-Za-z0-9._-]+$/.test(sessionId)) throw new Error("invalid session id");
 	return join(dataDir, "sessions", `${sessionId}.jsonl`);
+}
+
+/** Fast head-only read (first 32KB + mtime) to backfill unnamed session titles and activity timestamps. */
+export async function readSessionTitleSeed(
+	sessionId: string,
+): Promise<{ firstUserPrompt?: string; updatedAt?: string } | undefined> {
+	const filePath = await findJournal(sessionId);
+	if (!filePath) return undefined;
+	const handle = await open(filePath, "r");
+	try {
+		const info = await handle.stat();
+		const updatedAt = Number.isFinite(info.mtimeMs) ? new Date(info.mtimeMs).toISOString() : undefined;
+		const headBytes = Math.min(info.size, 32 * 1024);
+		let firstUserPrompt: string | undefined;
+		if (headBytes > 0) {
+			const buffer = Buffer.allocUnsafe(headBytes);
+			const { bytesRead } = await handle.read(buffer, 0, headBytes, 0);
+			const text = buffer.subarray(0, bytesRead).toString("utf8");
+			for (const line of text.split("\n")) {
+				const trimmed = line.trim();
+				if (!trimmed) continue;
+				let parsed: Record<string, unknown>;
+				try { parsed = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
+				const message = parsed.type === "message" && parsed.message && typeof parsed.message === "object"
+					? (parsed.message as Record<string, unknown>)
+					: parsed;
+				if (message.role !== "user") continue;
+				const content = message.content;
+				let extracted = "";
+				if (typeof content === "string") {
+					extracted = content;
+				} else if (Array.isArray(content)) {
+					extracted = content
+						.map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+							? (part as { text: string }).text
+							: ""))
+						.join(" ");
+				}
+				if (extracted.trim()) {
+					firstUserPrompt = extracted.trim();
+					break;
+				}
+			}
+		}
+		return { firstUserPrompt, updatedAt };
+	} finally {
+		await handle.close();
+	}
 }
 
 /**
@@ -274,6 +322,43 @@ export async function rollbackToLastUserMessage(
 	};
 }
 
+/**
+ * Copy the active branch of `sourceSessionId` up to `upToEntryId` into a brand-new
+ * session journal (`targetSessionId`). When `excludeTarget` is true, entries strictly
+ * preceding `upToEntryId` are copied (used for "edit user prompt and branch").
+ */
+export async function forkJournalAtEntry(
+	sourceSessionId: string,
+	targetSessionId: string,
+	options?: { upToEntryId?: string; excludeTarget?: boolean },
+): Promise<{ copiedEntries: number }> {
+	assertNodeWritesEnabled();
+	const targetPath = journalPath(targetSessionId);
+	const sourcePath = await findJournal(sourceSessionId);
+	if (!sourcePath) return { copiedEntries: 0 };
+	const { activeEntries } = resolveActiveBranch((await readTail(sourcePath)).split(/\r?\n/));
+	let entries = activeEntries.filter((entry) => entry.type !== "branch_head");
+	const upToEntryId = typeof options?.upToEntryId === "string" && options.upToEntryId.trim()
+		? options.upToEntryId.trim()
+		: undefined;
+	if (upToEntryId) {
+		const idx = entries.findIndex((entry) => entry.id === upToEntryId);
+		if (idx < 0) throw new Error(`Branch point ${upToEntryId} not found in conversation history`);
+		entries = options?.excludeTarget ? entries.slice(0, idx) : entries.slice(0, idx + 1);
+	}
+	if (entries.length === 0) return { copiedEntries: 0 };
+	await mkdir(join(dataDir, "sessions"), { recursive: true, mode: 0o700 });
+	let prevId: string | null = null;
+	const lines = entries.map((entry) => {
+		const id = typeof entry.id === "string" && entry.id ? entry.id : randomBytes(4).toString("hex");
+		const copy = { ...entry, id, parentId: prevId };
+		prevId = id;
+		return JSON.stringify(copy);
+	});
+	await writeFile(targetPath, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+	return { copiedEntries: lines.length };
+}
+
 export async function readAgentHistory(sessionId: string): Promise<AgentMessage[]> {
 	const path = await findJournal(sessionId);
 	if (!path) return [];
@@ -358,7 +443,21 @@ export async function deleteAgentHistory(sessionId: string): Promise<void> {
 	}
 }
 
+const messageWrites = new Map<string, Promise<string>>();
+
 export async function appendAgentMessage(sessionId: string, message: AgentMessage): Promise<string> {
+	const previous = messageWrites.get(sessionId);
+	const write = (previous ? previous.catch(() => undefined) : Promise.resolve())
+		.then(() => appendAgentMessageEntry(sessionId, message));
+	messageWrites.set(sessionId, write);
+	try {
+		return await write;
+	} finally {
+		if (messageWrites.get(sessionId) === write) messageWrites.delete(sessionId);
+	}
+}
+
+async function appendAgentMessageEntry(sessionId: string, message: AgentMessage): Promise<string> {
 	assertNodeWritesEnabled();
 	const existingPath = await findJournal(sessionId);
 	const path = existingPath ?? journalPath(sessionId);

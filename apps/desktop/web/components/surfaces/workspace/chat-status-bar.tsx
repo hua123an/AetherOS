@@ -11,29 +11,32 @@ const STATUS_LABELS: Record<AgentPresenceStatus, string> = {
 };
 
 /** Chat owns only one status row; detailed state stays opt-in and out of layout. */
-export function ChatStatusBar({ status, detail, notice, children, onNavigate }: {
+export function ChatStatusBar({ status, detail, notice, compact = false, rightSlot, children, onNavigate }: {
   status: AgentPresenceStatus;
   detail?: string;
   notice?: string;
+  compact?: boolean;
+  rightSlot?: ReactNode;
   children: ReactNode;
   onNavigate: (view: "activity" | "today") => void;
 }) {
   const [open, setOpen] = useState(false);
   const label = STATUS_LABELS[status];
+  const showDetail = Boolean(detail && (!compact || status !== "idle"));
   function navigate(view: "activity" | "today") {
     setOpen(false);
     onNavigate(view);
   }
   return (
-    <div className="pa-chat-overview">
+    <div className={compact ? "pa-chat-overview is-compact" : "pa-chat-overview"}>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
-          <button type="button" className="pa-chat-status-trigger" aria-label={`OpenPI ${label}，${notice ? "有待处理事项，" : ""}查看状态详情`}>
+          <button type="button" className="pa-chat-status-trigger" aria-label={`AetherOS ${label}，${notice ? "有待处理事项，" : ""}查看状态详情`}>
             <span className={`pa-chat-status-dot pa-chat-status-${status}`} aria-hidden="true" />
-            <span className="pa-chat-status-label">OpenPI · {label}</span>
-            <span className="pa-chat-status-detail" title={detail}>{detail}</span>
+            <span className="pa-chat-status-label">AetherOS · {label}</span>
+            {showDetail && <span className="pa-chat-status-detail" title={detail}>{detail}</span>}
             {notice && <span className="pa-chat-status-notice" title={notice}>待处理</span>}
-            <ChevronDown size={13} aria-hidden="true" />
+            <ChevronDown size={12} aria-hidden="true" />
           </button>
         </PopoverTrigger>
         <PopoverContent className="pa-chat-status-popover" side="bottom" align="start" collisionPadding={12} aria-label="助手状态详情">
@@ -45,6 +48,7 @@ export function ChatStatusBar({ status, detail, notice, children, onNavigate }: 
           {children}
         </PopoverContent>
       </Popover>
+      {rightSlot && <div className="pa-chat-overview-right">{rightSlot}</div>}
     </div>
   );
 }

@@ -32,21 +32,37 @@ function envelope(parts: string[]): string {
 }
 
 /** Keep complete sections and recall metadata within the inline budget. */
-export function formatRuntimeContext(worldSections: WorldSection[], memories: ContextMemoryRecord[]): string {
-	if (!worldSections.length && !memories.length) return "";
+export function formatRuntimeContext(
+	worldSections: WorldSection[],
+	memories: ContextMemoryRecord[],
+	options?: { maxChars?: number; prioritySections?: WorldSection[] },
+): string {
+	const prioritySections = options?.prioritySections ?? [];
+	if (!prioritySections.length && !worldSections.length && !memories.length) return "";
+	const maxChars = Math.max(MAX_CONTEXT_CHARS, options?.maxChars ?? MAX_CONTEXT_CHARS);
+	const priorityParts: string[] = [];
+	// Priority sections (e.g., explicitly @-referenced historical sessions) are reserved first so they are never silently dropped.
+	let priorityBudget = Math.max(0, maxChars - 1_500);
+	for (const section of prioritySections) {
+		const text = section.content.length + 1 <= priorityBudget ? section.content : section.fallback;
+		if (text.length + 1 <= priorityBudget) {
+			priorityParts.push(text);
+			priorityBudget -= text.length + 1;
+		}
+	}
 	const selected: ContextMemoryRecord[] = [];
 	const blocks: string[] = [];
 	const omittedNotice = "Additional memory references exceeded the inline budget.";
 	for (const memory of memories) {
 		const block = memoryBlock(memory, 0);
-		if (envelope([MEMORY_INTRO, ...blocks, block, omittedNotice]).length <= MAX_CONTEXT_CHARS - 512) {
+		if (envelope([...priorityParts, MEMORY_INTRO, ...blocks, block, omittedNotice]).length <= maxChars - 512) {
 			selected.push(memory);
 			blocks.push(block);
 		}
 	}
 	const memoryParts = () => [...(selected.length ? [MEMORY_INTRO] : []), ...blocks, ...(selected.length < memories.length ? [omittedNotice] : [])];
 	const worldParts: string[] = [];
-	let worldBudget = Math.min(3_000, MAX_CONTEXT_CHARS - envelope(memoryParts()).length);
+	let worldBudget = Math.min(3_500, Math.max(0, maxChars - envelope([...priorityParts, ...memoryParts()]).length));
 	for (let index = 0; index < worldSections.length; index += 1) {
 		const section = worldSections[index];
 		const remainingFallbackSize = worldSections.slice(index + 1).reduce((sum, entry) => sum + entry.fallback.length + 1, 0);
@@ -58,7 +74,7 @@ export function formatRuntimeContext(worldSections: WorldSection[], memories: Co
 	}
 	for (let index = 0; index < selected.length; index += 1) {
 		const memory = selected[index];
-		const available = MAX_CONTEXT_CHARS - envelope([...worldParts, ...memoryParts()]).length;
+		const available = maxChars - envelope([...priorityParts, ...worldParts, ...memoryParts()]).length;
 		const allowance = blocks[index].length + Math.floor(available / (selected.length - index));
 		let low = 0;
 		let high = Math.min(800, memory.content.length);
@@ -72,5 +88,5 @@ export function formatRuntimeContext(worldSections: WorldSection[], memories: Co
 		}
 		blocks[index] = memoryBlock(memory, low);
 	}
-	return envelope([...worldParts, ...memoryParts()]);
+	return envelope([...priorityParts, ...worldParts, ...memoryParts()]);
 }

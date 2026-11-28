@@ -1,3 +1,4 @@
+import { classifyPiFailure } from "./agent/failure-diagnostics.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -311,7 +312,7 @@ export function getBudgetSnapshot(): ReturnType<typeof budgetSnapshot> {
 	return budgetSnapshot();
 }
 
-export function reserveGatewayAction(readOnly: boolean): { ok: true } | { ok: false; reason: string } {
+export function reserveGatewayAction(readOnly: boolean): { ok: true } | { ok: false; reason: string; saturated?: true } {
 	if (globalKillSwitch) return { ok: false, reason: "Global kill switch is enabled; all execution is stopped." };
 	const safety = getBudgetSnapshot();
 	if (state === "degraded") return { ok: false, reason: "Circuit breaker is degraded after repeated failures; retry after the 30-second cooldown." };
@@ -323,7 +324,7 @@ export function reserveGatewayAction(readOnly: boolean): { ok: true } | { ok: fa
 		recoveryProbeInFlight = false;
 	}
 	if (state === "recovery" && recoveryProbeInFlight) return { ok: false, reason: "A circuit recovery probe is already running." };
-	if (inFlight >= 3) return { ok: false, reason: "Gateway concurrency limit reached." };
+	if (inFlight >= maxPiWorkerTrees) return { ok: false, saturated: true, reason: "Gateway concurrency limit reached." };
 	if (safety.is_critical && !readOnly) {
 		return { ok: false, reason: "The shared token budget is at or above 85%; only read-only observation is allowed." };
 	}
@@ -333,20 +334,22 @@ export function reserveGatewayAction(readOnly: boolean): { ok: true } | { ok: fa
 }
 
 /** Admit background/autonomous Pi runs through the same circuit and concurrency gate. */
-export function reserveAutonomousAction(): { ok: true } | { ok: false; reason: string } {
+export function reserveAutonomousAction(): { ok: true } | { ok: false; reason: string; saturated?: true } {
 	if (globalKillSwitch) return { ok: false, reason: "Global kill switch is enabled; autonomous execution is stopped." };
 	getSafetyStatus();
 	if (state !== "healthy") return { ok: false, reason: `Autonomous execution is paused while the circuit breaker is ${state}.` };
 	if (budgetSnapshot().is_critical) return { ok: false, reason: "The shared token budget is at or above 85%; autonomous execution is paused." };
-	if (inFlight >= 3) return { ok: false, reason: "Agent execution concurrency limit reached." };
+	if (inFlight >= maxPiWorkerTrees) return { ok: false, saturated: true, reason: "Agent execution concurrency limit reached." };
 	inFlight += 1;
 	return { ok: true };
 }
 
 /** Release an autonomous reservation and feed its result into the circuit breaker. */
-export function finishAutonomousAction(succeeded: boolean | "cancelled"): void {
+export function finishAutonomousAction(succeeded: boolean | "cancelled", error?: unknown): void {
 	inFlight = Math.max(0, inFlight - 1);
 	if (succeeded === "cancelled") return;
+	// Provider configuration and per-run limits cannot establish a daemon-wide outage.
+	if (succeeded === false && error !== undefined && classifyPiFailure(error) !== "runtime") return;
 	if (succeeded) {
 		if (state === "healthy") {
 			state = "healthy";

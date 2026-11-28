@@ -1,51 +1,77 @@
-import { useState, useEffect } from "react";
+import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import {
-	Target,
-	ListTodo,
-	Plus,
-	Trash2,
 	Check,
-	RefreshCw,
-	X,
-	Play,
-	Clock3,
-	AlertCircle,
-	Shield,
+	ChevronDown,
 	ChevronRight,
+	ListTodo,
+	Play,
+	Plus,
+	RefreshCw,
 	Sparkles,
+	Target,
+	Trash2,
+	X,
 } from "../../icons.tsx";
 import type { PersonalGoalRecord } from "../../../lib/app-types.ts";
+import type { TaskDefinition, TaskRun } from "../../../types.ts";
 import { desktopApi } from "../../../api.ts";
-import "../today/styles/today-os-dashboard.css";
+
+const GOAL_STATUS_LABELS: Record<PersonalGoalRecord["status"], string> = {
+	draft: "草稿",
+	active: "进行中",
+	blocked: "已阻塞",
+	waiting: "等待中",
+	completed: "已完成",
+	cancelled: "已取消",
+	archived: "已归档",
+};
+
+type GoalFilter = "active" | "completed" | "all";
+
+export function nextUnacceptedGoalProgress(progress: number, delta: number): number {
+	const proposed = Number((progress + delta).toFixed(2));
+	return delta > 0 ? Math.max(progress, Math.min(0.99, proposed)) : Math.max(0, proposed);
+}
 
 interface GoalsSurfaceProps {
 	workspace?: string;
 	onStartGoalWork?: (goalTitle: string) => void;
+	tasks?: TaskDefinition[];
+	taskRuns?: TaskRun[];
+	onCreateGoalTask?: (goalId: string) => void;
+	onSelectTask?: (taskId: string) => void;
 	onClose?: () => void;
 }
 
-export function GoalsSurface({ workspace, onStartGoalWork, onClose }: GoalsSurfaceProps) {
+export function GoalsSurface({
+	onStartGoalWork,
+	tasks = [],
+	taskRuns = [],
+	onCreateGoalTask,
+	onSelectTask,
+}: GoalsSurfaceProps) {
 	const [goals, setGoals] = useState<PersonalGoalRecord[]>([]);
 	const [loading, setLoading] = useState(false);
-	const [statusFilter, setStatusFilter] = useState<string>("all");
-	const [showNewGoal, setShowNewGoal] = useState(false);
-	const [newTitle, setNewTitle] = useState("");
-	const [newDescription, setNewDescription] = useState("");
-	const [newPriority, setNewPriority] = useState(1);
-	const [newCriteria, setNewCriteria] = useState("");
+	const [errorText, setErrorText] = useState<string | null>(null);
+	const [filter, setFilter] = useState<GoalFilter>("active");
+	const [draftTitle, setDraftTitle] = useState("");
+	const [draftDescription, setDraftDescription] = useState("");
+	const [draftCriteria, setDraftCriteria] = useState("");
+	const [showDetails, setShowDetails] = useState(false);
 	const [submitting, setSubmitting] = useState(false);
 	const [updatingGoalId, setUpdatingGoalId] = useState<string | null>(null);
+	const [expandedGoalIds, setExpandedGoalIds] = useState<Record<string, boolean>>({});
 
 	const loadGoals = async () => {
 		setLoading(true);
 		try {
-			// `list_personal_goals` 返回的是 `{ goals: [...] }` 包装对象，不是裸数组。
-			const res = await desktopApi.listPersonalGoals(statusFilter === "all" ? undefined : statusFilter);
+			const res = await desktopApi.listPersonalGoals();
 			if (Array.isArray(res?.goals)) {
 				setGoals(res.goals);
 			}
-		} catch {
-			// ignore
+			setErrorText(null);
+		} catch (error) {
+			setErrorText(error instanceof Error ? error.message : "加载目标失败");
 		} finally {
 			setLoading(false);
 		}
@@ -53,489 +79,416 @@ export function GoalsSurface({ workspace, onStartGoalWork, onClose }: GoalsSurfa
 
 	useEffect(() => {
 		void loadGoals();
-	}, [statusFilter]);
+	}, []);
 
-	const handleCreateGoal = async () => {
-		if (!newTitle.trim()) return;
+	const createGoal = async (startWithAi: boolean) => {
+		const title = draftTitle.trim();
+		if (!title || submitting) return;
 		setSubmitting(true);
+		setErrorText(null);
 		try {
-			const criteriaList = newCriteria
+			const criteriaList = draftCriteria
 				.split("\n")
 				.map((s) => s.trim())
 				.filter(Boolean);
-
-			const newGoal: PersonalGoalRecord = {
+			const now = new Date().toISOString();
+			const record: PersonalGoalRecord = {
 				id: `goal-${Date.now()}`,
-				title: newTitle.trim(),
-				description: newDescription.trim() || null,
+				title,
+				description: draftDescription.trim() || null,
 				status: "active",
-				priority: newPriority,
+				priority: 1,
 				source: "user",
-				progress: 0.0,
+				progress: 0,
 				constraints: [],
 				successCriteria: criteriaList,
-				createdAt: new Date().toISOString(),
-				updatedAt: new Date().toISOString(),
+				createdAt: now,
+				updatedAt: now,
 			};
-
-			await desktopApi.upsertPersonalGoal(newGoal);
-			setNewTitle("");
-			setNewDescription("");
-			setNewCriteria("");
-			setShowNewGoal(false);
-			void loadGoals();
-		} catch {
-			// ignore
+			await desktopApi.upsertPersonalGoal(record);
+			setDraftTitle("");
+			setDraftDescription("");
+			setDraftCriteria("");
+			setShowDetails(false);
+			setFilter("active");
+			await loadGoals();
+			if (startWithAi && onStartGoalWork) {
+				onStartGoalWork(title);
+			}
+		} catch (error) {
+			setErrorText(error instanceof Error ? error.message : "创建目标失败");
 		} finally {
 			setSubmitting(false);
 		}
 	};
 
-	const handleUpdateProgress = async (goal: PersonalGoalRecord, delta: number) => {
-		const nextProgress = Math.min(1.0, Math.max(0.0, Number((goal.progress + delta).toFixed(2))));
+	const handleToggleComplete = async (goal: PersonalGoalRecord) => {
 		setUpdatingGoalId(goal.id);
+		setErrorText(null);
 		try {
-			await desktopApi.updatePersonalGoalProgress(
-				goal.id,
-				nextProgress,
-				nextProgress >= 1.0 ? "completed" : goal.status === "completed" ? "active" : goal.status,
-			);
-			void loadGoals();
-		} catch {
-			// ignore
+			if (goal.status === "completed") {
+				await desktopApi.updatePersonalGoalProgress(goal.id, Math.min(goal.progress, 0.9), "active");
+			} else {
+				await desktopApi.updatePersonalGoalProgress(goal.id, 1, "completed");
+			}
+			await loadGoals();
+		} catch (error) {
+			setErrorText(error instanceof Error ? error.message : "更新目标状态失败");
 		} finally {
 			setUpdatingGoalId(null);
 		}
 	};
 
-	const handleDeleteGoal = async (id: string) => {
+	const handleStepProgress = async (goal: PersonalGoalRecord, delta: number) => {
+		const nextProgress = nextUnacceptedGoalProgress(goal.progress, delta);
+		setUpdatingGoalId(goal.id);
+		setErrorText(null);
 		try {
-			await desktopApi.deletePersonalGoal(id);
-			void loadGoals();
-		} catch {
-			// ignore
+			await desktopApi.updatePersonalGoalProgress(
+				goal.id,
+				nextProgress,
+				goal.status === "completed" ? "active" : goal.status,
+			);
+			await loadGoals();
+		} catch (error) {
+			setErrorText(error instanceof Error ? error.message : "更新进度失败");
+		} finally {
+			setUpdatingGoalId(null);
 		}
 	};
 
-	const activeCount = goals.filter((g) => g.status === "active").length;
-	const completedCount = goals.filter((g) => g.status === "completed").length;
-	const blockedCount = goals.filter((g) => g.status === "blocked").length;
+	const handleDeleteGoal = async (goal: PersonalGoalRecord) => {
+		setUpdatingGoalId(goal.id);
+		setErrorText(null);
+		try {
+			await desktopApi.deletePersonalGoal(goal.id);
+			await loadGoals();
+		} catch (error) {
+			setErrorText(error instanceof Error ? error.message : "删除目标失败");
+		} finally {
+			setUpdatingGoalId(null);
+		}
+	};
+
+	const latestRunByTaskId = useMemo(() => {
+		const map = new Map<string, TaskRun>();
+		for (const run of taskRuns) {
+			const previous = map.get(run.taskId);
+			if (!previous || Date.parse(run.createdAt) > Date.parse(previous.createdAt)) {
+				map.set(run.taskId, run);
+			}
+		}
+		return map;
+	}, [taskRuns]);
+
+	const activeGoals = useMemo(
+		() => goals.filter((g) => g.status === "active" || g.status === "blocked" || g.status === "waiting" || g.status === "draft"),
+		[goals],
+	);
+	const completedGoals = useMemo(() => goals.filter((g) => g.status === "completed"), [goals]);
+
+	const visibleGoals = useMemo(() => {
+		if (filter === "active") return activeGoals;
+		if (filter === "completed") return completedGoals;
+		return goals;
+	}, [filter, activeGoals, completedGoals, goals]);
+
+	const onInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+		if (event.key === "Enter" && !event.nativeEvent.isComposing && draftTitle.trim()) {
+			event.preventDefault();
+			void createGoal(false);
+		}
+	};
 
 	return (
-		<div style={{ flex: 1, height: "100%", overflowY: "auto", padding: "24px 32px", background: "var(--bg)", color: "var(--text)" }}>
-			{/* Top Hero Bar */}
-			<div
-				style={{
-					background: "var(--bg-elevated)",
-					border: "1px solid var(--border)",
-					borderRadius: 14,
-					padding: "20px 24px",
-					marginBottom: 20,
-					display: "flex",
-					alignItems: "center",
-					justifyContent: "space-between",
-					boxShadow: "var(--shadow-soft)",
-				}}
-			>
-				<div>
-					<div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-						<div
-							style={{
-								width: 32,
-								height: 32,
-								borderRadius: 8,
-								background: "var(--accent-soft)",
-								color: "var(--accent)",
-								display: "flex",
-								alignItems: "center",
-								justifyContent: "center",
-							}}
-						>
-							<Target size={18} />
+		<div className="goals-page">
+			<div className="goals-container">
+				{/* Editorial Header */}
+				<header className="goals-header">
+					<div className="goals-title-group">
+						<h1 className="goals-title">目标</h1>
+						<span className="goals-summary">
+							{activeGoals.length} 个进行中 · {completedGoals.length} 个已完成
+						</span>
+					</div>
+					<div className="goals-header-controls">
+						<div className="goals-segment" role="tablist" aria-label="目标筛选">
+							{([
+								{ id: "active", label: "进行中", count: activeGoals.length },
+								{ id: "completed", label: "已完成", count: completedGoals.length },
+								{ id: "all", label: "全部", count: goals.length },
+							] as const).map((tab) => (
+								<button
+									key={tab.id}
+									type="button"
+									role="tab"
+									aria-selected={filter === tab.id}
+									className={`goals-segment-btn ${filter === tab.id ? "active" : ""}`}
+									onClick={() => setFilter(tab.id)}
+								>
+									<span>{tab.label}</span>
+									{tab.count > 0 && <span className="goals-segment-count">{tab.count}</span>}
+								</button>
+							))}
 						</div>
-						<h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "var(--text)" }}>
-							长期目标与长程规划 (Goals Management)
-						</h2>
-					</div>
-					<p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--text-secondary)" }}>
-						跨会话持久化与状态机流转 · 约束守护与多阶段演进 · 驱动 Agent 在长期任务中持续自驱推进
-					</p>
-				</div>
-				<div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-					<button
-						type="button"
-						style={{
-							width: 34,
-							height: 34,
-							borderRadius: 8,
-							border: "1px solid var(--border)",
-							background: "var(--bg-elevated)",
-							color: "var(--text-secondary)",
-							cursor: "pointer",
-							display: "flex",
-							alignItems: "center",
-							justifyContent: "center",
-						}}
-						onClick={() => void loadGoals()}
-						disabled={loading}
-						title="刷新目标列表"
-					>
-						<RefreshCw size={14} className={loading ? "spin" : undefined} />
-					</button>
-					<button
-						type="button"
-						style={{
-							height: 34,
-							padding: "0 14px",
-							fontSize: 12.5,
-							fontWeight: 600,
-							borderRadius: 8,
-							border: "none",
-							background: "var(--accent)",
-							color: "var(--accent-contrast, #ffffff)",
-							cursor: "pointer",
-							display: "flex",
-							alignItems: "center",
-							gap: 6,
-						}}
-						onClick={() => setShowNewGoal((prev) => !prev)}
-					>
-						<Plus size={14} />
-						<span>新建主线目标</span>
-					</button>
-				</div>
-			</div>
-
-			{/* Filter Tabs & Quick Counters */}
-			<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 18 }}>
-				<div style={{ display: "flex", gap: 8 }}>
-					{[
-						{ id: "all", label: `全部 (${goals.length})` },
-						{ id: "active", label: `进行中 (${activeCount})` },
-						{ id: "completed", label: `已完成 (${completedCount})` },
-						{ id: "blocked", label: `阻塞待办 (${blockedCount})` },
-					].map((tab) => (
-						<button
-							key={tab.id}
-							type="button"
-							style={{
-								padding: "6px 14px",
-								fontSize: 12.5,
-								fontWeight: 600,
-								borderRadius: 8,
-								border: "1px solid",
-								borderColor: statusFilter === tab.id ? "var(--accent)" : "var(--border)",
-								background: statusFilter === tab.id ? "var(--accent-soft)" : "var(--bg-elevated)",
-								color: statusFilter === tab.id ? "var(--accent)" : "var(--text-secondary)",
-								cursor: "pointer",
-								transition: "all 0.15s ease",
-							}}
-							onClick={() => setStatusFilter(tab.id)}
-						>
-							{tab.label}
-						</button>
-					))}
-				</div>
-			</div>
-
-			{/* Create Goal Dialog Drawer */}
-			{showNewGoal && (
-				<div
-					style={{
-						background: "var(--bg-elevated)",
-						border: "1px solid var(--border)",
-						borderRadius: 12,
-						padding: "20px 24px",
-						marginBottom: 20,
-						boxShadow: "var(--shadow)",
-					}}
-				>
-					<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
-						<h4 style={{ margin: 0, fontSize: 14.5, fontWeight: 700, color: "var(--text)", display: "flex", alignItems: "center", gap: 6 }}>
-							<Sparkles size={15} color="var(--accent)" /> 创建长程主线目标
-						</h4>
 						<button
 							type="button"
-							style={{ background: "none", border: "none", color: "var(--text-tertiary)", cursor: "pointer" }}
-							onClick={() => setShowNewGoal(false)}
+							className="goals-icon-btn"
+							onClick={() => void loadGoals()}
+							disabled={loading}
+							title="刷新"
+							aria-label="刷新目标列表"
 						>
-							<X size={14} />
+							<RefreshCw size={14} className={loading ? "spin" : undefined} />
 						</button>
 					</div>
-					<div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+				</header>
+
+				{/* Quick Capture Composer */}
+				<section className="goals-capture" aria-label="快速新建目标">
+					<div className="goals-capture-row">
+						<Plus size={16} className="goals-capture-icon" />
 						<input
 							type="text"
-							placeholder="目标标题 (例如: OpenPI Personal Agent OS 全量进化)"
-							value={newTitle}
-							onChange={(e) => setNewTitle(e.target.value)}
-							style={{
-								background: "var(--bg-muted)",
-								border: "1px solid var(--border)",
-								borderRadius: 8,
-								padding: "8px 12px",
-								color: "var(--text)",
-								fontSize: 13,
-								outline: "none",
-							}}
+							className="goals-capture-input"
+							placeholder="写下你想推进的目标，回车创建，或直接交给 AI 拆解…"
+							value={draftTitle}
+							onChange={(e) => setDraftTitle(e.target.value)}
+							onKeyDown={onInputKeyDown}
+							disabled={submitting}
 						/>
-						<textarea
-							placeholder="目标描述与核心愿景 (可选)..."
-							rows={3}
-							value={newDescription}
-							onChange={(e) => setNewDescription(e.target.value)}
-							style={{
-								background: "var(--bg-muted)",
-								border: "1px solid var(--border)",
-								borderRadius: 8,
-								padding: "8px 12px",
-								color: "var(--text)",
-								fontSize: 13,
-								outline: "none",
-								resize: "vertical",
-							}}
-						/>
-						<textarea
-							placeholder="验收标准 (每行一条)..."
-							rows={2}
-							value={newCriteria}
-							onChange={(e) => setNewCriteria(e.target.value)}
-							style={{
-								background: "var(--bg-muted)",
-								border: "1px solid var(--border)",
-								borderRadius: 8,
-								padding: "8px 12px",
-								color: "var(--text)",
-								fontSize: 13,
-								outline: "none",
-								resize: "vertical",
-							}}
-						/>
-						<div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 4 }}>
+						<div className="goals-capture-actions">
 							<button
 								type="button"
-								style={{
-									padding: "6px 14px",
-									borderRadius: 8,
-									background: "var(--bg-muted)",
-									border: "1px solid var(--border)",
-									color: "var(--text-secondary)",
-									cursor: "pointer",
-								}}
-								onClick={() => setShowNewGoal(false)}
+								className="goals-ghost-btn"
+								onClick={() => setShowDetails((v) => !v)}
+								title="补充说明与验收标准"
 							>
-								取消
+								{showDetails ? "收起" : "补充"}
 							</button>
 							<button
 								type="button"
-								style={{
-									height: 32,
-									padding: "0 16px",
-									fontSize: 13,
-									fontWeight: 600,
-									borderRadius: 8,
-									border: "none",
-									background: "var(--accent)",
-									color: "var(--accent-contrast, #ffffff)",
-									cursor: "pointer",
-								}}
-								disabled={submitting || !newTitle.trim()}
-								onClick={() => void handleCreateGoal()}
+								className="goals-secondary-btn"
+								disabled={submitting || !draftTitle.trim()}
+								onClick={() => void createGoal(false)}
 							>
-								{submitting ? "创建中..." : "保存目标"}
+								创建
 							</button>
+							{onStartGoalWork && (
+								<button
+									type="button"
+									className="goals-primary-btn"
+									disabled={submitting || !draftTitle.trim()}
+									onClick={() => void createGoal(true)}
+								>
+									<Sparkles size={13} />
+									<span>AI 拆解推进</span>
+								</button>
+							)}
 						</div>
 					</div>
-				</div>
-			)}
+					{showDetails && (
+						<div className="goals-capture-details">
+							<textarea
+								className="goals-capture-textarea"
+								rows={2}
+								placeholder="背景或期望结果（可选）…"
+								value={draftDescription}
+								onChange={(e) => setDraftDescription(e.target.value)}
+							/>
+							<textarea
+								className="goals-capture-textarea"
+								rows={2}
+								placeholder="验收里程碑（每行一条，可选）…"
+								value={draftCriteria}
+								onChange={(e) => setDraftCriteria(e.target.value)}
+							/>
+						</div>
+					)}
+				</section>
 
-			{/* Goals Card Grid */}
-			<div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-				{goals.map((goal) => {
-					const pct = Math.round(goal.progress * 100);
-					const isCompleted = goal.status === "completed";
-					const isBlocked = goal.status === "blocked";
-					return (
-						<div
-							key={goal.id}
-							style={{
-								background: "var(--bg-elevated)",
-								border: "1px solid var(--border)",
-								borderRadius: 12,
-								padding: "18px 22px",
-								display: "flex",
-								flexDirection: "column",
-								gap: 12,
-								boxShadow: "var(--shadow-soft)",
-							}}
-						>
-							<div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16 }}>
-								<div style={{ flex: 1 }}>
-									<div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-										<span
-											style={{
-												padding: "2px 8px",
-												borderRadius: 5,
-												fontSize: 11,
-												fontWeight: 700,
-												background: isCompleted
-													? "var(--ok-soft, rgba(16, 185, 129, 0.12))"
-													: isBlocked
-													? "var(--danger-soft, rgba(239, 68, 68, 0.12))"
-													: "var(--accent-soft)",
-												color: isCompleted ? "var(--ok, #10b981)" : isBlocked ? "var(--danger, #ef4444)" : "var(--accent)",
-												border: "1px solid",
-												borderColor: isCompleted
-													? "var(--ok, #10b981)"
-													: isBlocked
-													? "var(--danger, #ef4444)"
-													: "var(--accent)",
-											}}
-										>
-											{goal.status.toUpperCase()}
-										</span>
-										<span style={{ fontSize: 11, color: "var(--text-secondary)" }}>优先级: P{goal.priority}</span>
-										<span style={{ fontSize: 11, color: "var(--text-secondary)" }}>来源: {goal.source}</span>
-									</div>
-									<h3 style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 700, color: "var(--text)" }}>
-										{goal.title}
-									</h3>
-									{goal.description && (
-										<p style={{ margin: 0, fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-											{goal.description}
-										</p>
-									)}
-								</div>
+				{errorText && (
+					<div className="goals-error-banner" role="alert">
+						<span>{errorText}</span>
+						<button type="button" className="goals-icon-btn" onClick={() => setErrorText(null)} aria-label="关闭提示">
+							<X size={13} />
+						</button>
+					</div>
+				)}
 
-								{/* Actions */}
-								<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-									{onStartGoalWork && (
+				{/* Goals List */}
+				{loading && goals.length === 0 ? (
+					<div className="surface-skeleton-stack" aria-busy="true" aria-label="加载目标列表">
+						<div className="surface-skeleton surface-skeleton-card" style={{ height: 84 }} />
+						<div className="surface-skeleton surface-skeleton-card" style={{ height: 84 }} />
+					</div>
+				) : visibleGoals.length === 0 ? (
+					<div className="goals-empty">
+						<div className="goals-empty-icon">
+							<Target size={22} />
+						</div>
+						<p className="goals-empty-title">
+							{filter === "completed" ? "还没有已完成的目标" : "目前没有进行中的目标"}
+						</p>
+						<p className="goals-empty-sub">
+							在上方输入一句话，直接创建或让 AI 帮你拆解成可执行计划。
+						</p>
+					</div>
+				) : (
+					<div className="goals-list">
+						{visibleGoals.map((goal) => {
+							const pct = Math.round((goal.progress ?? 0) * 100);
+							const isCompleted = goal.status === "completed";
+							const isBusy = updatingGoalId === goal.id;
+							const linkedTasks = tasks.filter((task) => task.goalId === goal.id);
+							const hasDetails = Boolean(goal.description || goal.successCriteria.length > 0 || linkedTasks.length > 0);
+							const isExpanded = expandedGoalIds[goal.id] ?? (linkedTasks.length > 0 || goal.successCriteria.length > 0);
+
+							return (
+								<article
+									key={goal.id}
+									className={`goal-card ${isCompleted ? "is-completed" : ""}`}
+								>
+									<div className="goal-card-main">
 										<button
 											type="button"
-											style={{
-												height: 32,
-												padding: "0 12px",
-												fontSize: 12,
-												fontWeight: 600,
-												borderRadius: 8,
-												border: "none",
-												background: "var(--accent)",
-												color: "var(--accent-contrast, #ffffff)",
-												cursor: "pointer",
-												display: "flex",
-												alignItems: "center",
-												gap: 6,
-											}}
-											onClick={() => onStartGoalWork(goal.title)}
-											title="在 Chat 中启动 Agent 推进此目标"
+											className={`goal-check ${isCompleted ? "checked" : ""}`}
+											disabled={isBusy}
+											onClick={() => void handleToggleComplete(goal)}
+											title={isCompleted ? "重新打开目标" : "标记已完成"}
+											aria-label={isCompleted ? `重新打开目标：${goal.title}` : `完成目标：${goal.title}`}
 										>
-											<Play size={11} fill="currentColor" />
-											<span>启动推进</span>
+											{isCompleted && <Check size={12} />}
 										</button>
-									)}
-									<button
-										type="button"
-										style={{
-											width: 32,
-											height: 32,
-											borderRadius: 8,
-											border: "1px solid var(--danger-soft, #fecaca)",
-											background: "var(--danger-soft, #fee2e2)",
-											color: "var(--danger, #ef4444)",
-											cursor: "pointer",
-											display: "flex",
-											alignItems: "center",
-											justifyContent: "center",
-										}}
-										title="删除目标"
-										onClick={() => void handleDeleteGoal(goal.id)}
-									>
-										<Trash2 size={13} />
-									</button>
-								</div>
-							</div>
 
-							{/* Progress Bar & Stepper */}
-							<div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-								<div style={{ flex: 1, height: 6, background: "var(--border)", borderRadius: 3, overflow: "hidden" }}>
-									<div
-										style={{
-											width: `${pct}%`,
-											height: "100%",
-											background: isCompleted ? "var(--ok, #10b981)" : "var(--accent)",
-											transition: "width 0.3s ease",
-										}}
-									/>
-								</div>
-								<span style={{ fontSize: 12.5, fontWeight: 700, color: isCompleted ? "var(--ok, #10b981)" : "var(--accent)", minWidth: 42 }}>
-									{pct}%
-								</span>
-								<div style={{ display: "flex", gap: 4 }}>
-									<button
-										type="button"
-										style={{
-											padding: "2px 8px",
-											borderRadius: 4,
-											border: "1px solid var(--border)",
-											background: "var(--bg-muted)",
-											color: "var(--text-secondary)",
-											fontSize: 11,
-											cursor: "pointer",
-										}}
-										onClick={() => void handleUpdateProgress(goal, -0.1)}
-									>
-										-10%
-									</button>
-									<button
-										type="button"
-										style={{
-											padding: "2px 8px",
-											borderRadius: 4,
-											border: "1px solid var(--border)",
-											background: "var(--bg-muted)",
-											color: "var(--text-secondary)",
-											fontSize: 11,
-											cursor: "pointer",
-										}}
-										onClick={() => void handleUpdateProgress(goal, 0.1)}
-									>
-										+10%
-									</button>
-								</div>
-							</div>
-
-							{/* Success Criteria */}
-							{goal.successCriteria && goal.successCriteria.length > 0 && (
-								<div style={{ background: "var(--bg-muted)", border: "1px solid var(--border-subtle)", borderRadius: 8, padding: "8px 12px" }}>
-									<span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>验收标准 (Criteria):</span>
-									<div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
-										{goal.successCriteria.map((c, i) => (
-											<div key={i} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text)" }}>
-												<Check size={12} color="var(--ok, #10b981)" />
-												<span>{c}</span>
+										<div className="goal-card-body">
+											<div className="goal-card-headline">
+												<h3 className="goal-card-title">{goal.title}</h3>
+												{goal.status !== "active" && goal.status !== "completed" && (
+													<span className={`goal-status-chip is-${goal.status}`}>
+														{GOAL_STATUS_LABELS[goal.status]}
+													</span>
+												)}
 											</div>
-										))}
+											{goal.description && (
+												<p className="goal-card-desc">{goal.description}</p>
+											)}
+											<div className="goal-progress-row">
+												<div className="goal-progress-track" aria-label={`进度 ${pct}%`}>
+													<div className="goal-progress-fill" style={{ width: `${pct}%` }} />
+												</div>
+												<span className="goal-progress-pct">{pct}%</span>
+												{!isCompleted && (
+													<span className="goal-progress-steps">
+														<button
+															type="button"
+															className="goal-step-btn"
+															disabled={isBusy || pct <= 0}
+															onClick={() => void handleStepProgress(goal, -0.1)}
+															title="减少 10%"
+														>
+															-10%
+														</button>
+														<button
+															type="button"
+															className="goal-step-btn"
+															disabled={isBusy || pct >= 99}
+															onClick={() => void handleStepProgress(goal, 0.1)}
+															title="推进 10%"
+														>
+															+10%
+														</button>
+													</span>
+												)}
+											</div>
+										</div>
+
+										<div className="goal-card-actions">
+											{onStartGoalWork && !isCompleted && (
+												<button
+													type="button"
+													className="goal-run-btn"
+													onClick={() => onStartGoalWork(goal.title)}
+													title="交给 AI / Swarm 推进这个目标"
+												>
+													<Play size={12} />
+													<span>推进</span>
+												</button>
+											)}
+											{onCreateGoalTask && !isCompleted && (
+												<button
+													type="button"
+													className="goals-icon-btn"
+													onClick={() => onCreateGoalTask(goal.id)}
+													title="新建关联定时任务"
+													aria-label="新建关联定时任务"
+												>
+													<ListTodo size={14} />
+												</button>
+											)}
+											{hasDetails && (
+												<button
+													type="button"
+													className="goals-icon-btn"
+													onClick={() =>
+														setExpandedGoalIds((prev) => ({ ...prev, [goal.id]: !isExpanded }))
+													}
+													title={isExpanded ? "收起详情" : "展开详情"}
+													aria-label={isExpanded ? "收起详情" : "展开详情"}
+												>
+													{isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+												</button>
+											)}
+											<button
+												type="button"
+												className="goals-icon-btn is-danger"
+												disabled={isBusy}
+												onClick={() => void handleDeleteGoal(goal)}
+												title="删除目标"
+												aria-label={`删除目标：${goal.title}`}
+											>
+												<Trash2 size={14} />
+											</button>
+										</div>
 									</div>
-								</div>
-							)}
 
-							<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, fontSize: 11.5, background: "var(--bg-muted)", border: "1px solid var(--border-subtle)", padding: "10px 12px", borderRadius: 8 }}>
-								<div>
-									<span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>WHY (愿景与初衷):</span>
-									<div style={{ color: "var(--text)", marginTop: 2 }}>从被动执行框架进化为懂用户、长记忆、高可靠的 Personal Agent OS。</div>
-								</div>
-								<div>
-									<span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>NEXT ACTION (下一步动作):</span>
-									<div style={{ color: "var(--accent)", marginTop: 2 }}>推进可靠性熔断状态机与分层预算闭环。</div>
-								</div>
-							</div>
-						</div>
-					);
-				})}
-
-				{goals.length === 0 && !loading && (
-					<div style={{ textAlign: "center", padding: "40px 20px", color: "var(--text-secondary)" }}>
-						<Target size={36} style={{ opacity: 0.4, marginBottom: 10 }} />
-						<p style={{ margin: 0, fontSize: 14 }}>当前分类下暂无目标，点击右上角“新建主线目标”创建！</p>
+									{isExpanded && (goal.successCriteria.length > 0 || linkedTasks.length > 0) && (
+										<div className="goal-card-extra">
+											{goal.successCriteria.length > 0 && (
+												<ul className="goal-criteria-list">
+													{goal.successCriteria.map((item, idx) => (
+														<li key={idx} className="goal-criteria-item">
+															<span className="goal-criteria-dot" aria-hidden="true" />
+															<span>{item}</span>
+														</li>
+													))}
+												</ul>
+											)}
+											{linkedTasks.length > 0 && (
+												<div className="goal-tasks-strip">
+													{linkedTasks.map((task) => {
+														const run = latestRunByTaskId.get(task.id);
+														const tone = run?.status === "succeeded" ? "ok" : run?.status === "failed" ? "danger" : "neutral";
+														return (
+															<button
+																key={task.id}
+																type="button"
+																className="goal-task-pill"
+																onClick={() => onSelectTask?.(task.id)}
+															>
+																<span className={`goal-task-dot is-${tone}`} />
+																<span className="goal-task-name">{task.title}</span>
+																{run && <span className="goal-task-status">{run.status}</span>}
+															</button>
+														);
+													})}
+												</div>
+											)}
+										</div>
+									)}
+								</article>
+							);
+						})}
 					</div>
 				)}
 			</div>

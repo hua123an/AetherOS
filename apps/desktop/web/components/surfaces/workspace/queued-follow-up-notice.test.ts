@@ -3,8 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { QueuedFollowUpNotice } from "./queued-follow-up-notice";
 
-function render(position?: number): string {
-	return renderToStaticMarkup(createElement(QueuedFollowUpNotice, { position }));
+function render(position?: number, durable?: boolean, uncertain?: boolean): string {
+	return renderToStaticMarkup(createElement(QueuedFollowUpNotice, { position, durable, uncertain }));
 }
 
 describe("QueuedFollowUpNotice", () => {
@@ -22,6 +22,19 @@ describe("QueuedFollowUpNotice", () => {
 
 		expect(html).toContain("排队中");
 		expect(html).not.toContain("排队中 #");
+	});
+
+	it("warns when the parked message exists only in memory", () => {
+		const html = render(1, false);
+
+		expect(html).toContain("队列持久化未确认，daemon 重启可能丢失");
+	});
+
+	it("shows an uncertain state while daemon reconnects", () => {
+		const html = render(undefined, undefined, true);
+
+		expect(html).toContain("排队状态待确认");
+		expect(html).toContain("恢复连接后自动同步");
 	});
 
 	it("renders nothing for a nonsensical position", () => {

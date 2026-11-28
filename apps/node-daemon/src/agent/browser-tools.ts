@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { chromium, type Browser, type Page } from "playwright-core";
+import type { Browser, Page } from "playwright-core";
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 
@@ -14,6 +14,9 @@ export function createBrowserTools(): { tools: ToolDefinition[]; dispose(): Prom
 			"/usr/bin/google-chrome", "/usr/bin/chromium",
 		].find(existsSync);
 		if (!executablePath) throw new Error("Install Google Chrome or set AETHER_BROWSER_PATH to a Chromium executable");
+		// Lazy-load playwright-core only when the browser tool is actually invoked; importing it
+		// eagerly on every chat turn added ~500ms of module parsing even for text-only turns.
+		const { chromium } = await import("playwright-core");
 		browser = await chromium.launch({ executablePath, headless: true });
 		page = await browser.newPage();
 		page.setDefaultTimeout(15_000);

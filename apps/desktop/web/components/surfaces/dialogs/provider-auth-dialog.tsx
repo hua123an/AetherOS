@@ -1,4 +1,5 @@
 import { ExternalLink, RefreshCw, X } from "../../icons.tsx";
+import { useDialogEscape } from "./use-dialog-escape";
 
 export function ProviderAuthDialog({
 	auth,
@@ -19,9 +20,15 @@ export function ProviderAuthDialog({
 	onOpenUrl(url: string): void;
 	onDone(): void;
 }) {
+	useDialogEscape(true, onClose, busy);
 	return (
-		<div className="dialog-backdrop">
-			<div className="dialog conversation-dialog auth-dialog">
+		<div
+			className="dialog-backdrop"
+			onMouseDown={(event) => {
+				if (event.target === event.currentTarget && !busy) onClose();
+			}}
+		>
+			<div className="dialog conversation-dialog auth-dialog" role="dialog" aria-modal="true" aria-label={auth.provider}>
 				<div className="dialog-header">
 					<div>
 						<span className="eyebrow">服务商登录</span>

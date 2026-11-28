@@ -3,17 +3,17 @@ import { parseFileLink } from "./file-links";
 
 describe("parseFileLink", () => {
 	it("parses file:// absolute URL with line number", () => {
-		const result = parseFileLink("file:///Users/huaan/openpi-next/apps/desktop/web/lib/markdown.tsx#L123");
+		const result = parseFileLink("file:///Users/huaan/aether-next/apps/desktop/web/lib/markdown.tsx#L123");
 		expect(result).not.toBeNull();
-		expect(result?.filePath).toBe("/Users/huaan/openpi-next/apps/desktop/web/lib/markdown.tsx");
+		expect(result?.filePath).toBe("/Users/huaan/aether-next/apps/desktop/web/lib/markdown.tsx");
 		expect(result?.lineStart).toBe(123);
 		expect(result?.lineEnd).toBeUndefined();
 	});
 
 	it("parses file:// absolute URL with line range", () => {
-		const result = parseFileLink("file:///Users/huaan/openpi-next/package.json#L10-L20");
+		const result = parseFileLink("file:///Users/huaan/aether-next/package.json#L10-L20");
 		expect(result).not.toBeNull();
-		expect(result?.filePath).toBe("/Users/huaan/openpi-next/package.json");
+		expect(result?.filePath).toBe("/Users/huaan/aether-next/package.json");
 		expect(result?.lineStart).toBe(10);
 		expect(result?.lineEnd).toBe(20);
 	});
@@ -33,7 +33,7 @@ describe("parseFileLink", () => {
 	});
 
 	it("ignores web URLs (http, https)", () => {
-		expect(parseFileLink("https://github.com/janehuaan/OpenPI")).toBeNull();
+		expect(parseFileLink("https://github.com/janehuaan/AetherOS")).toBeNull();
 		expect(parseFileLink("http://localhost:5179")).toBeNull();
 	});
 

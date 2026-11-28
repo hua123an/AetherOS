@@ -12,7 +12,7 @@ if (params.has("parent")) {
 } else {
   const text = "长活动详情与项目上下文，不应挤占聊天可见区域。".repeat(40);
   const cards = Array.from({ length: 6 }, (_, i) => ({ id: `card-${i}`, title: `测试活动 ${i}`, summary: text, createdAt: new Date().toISOString(), status: "open" }));
-  Object.assign(window, { openpi: { invoke: async (channel: string) => {
+  Object.assign(window, { aether: { onConversationEvent: () => () => {}, invoke: async (channel: string) => {
     if (channel === "list_action_cards") return { cards };
     if (channel === "list_personal_goals") return { goals: [{ id: "goal", title: "项目的真实目标", progress: 0.3 }] };
     if (channel === "get_safety_status") return null;
@@ -21,6 +21,18 @@ if (params.has("parent")) {
   initTheme();
   const instance: AgentInstance = { id: "viewport-session", status: "online", mode: "work", cwd: "/tmp/viewport-project", label: "长会话回归" };
   const messages = Array.from({ length: 80 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `${i + 1}：验证长会话仍可完整滚动，输入框保持可见。`, timestamp: Date.now() + i }));
+  if (params.has("execution")) {
+    messages.splice(0, messages.length);
+    messages.push({ role: "user", content: "查看项目并总结", timestamp: Date.now() });
+    for (let i = 0; i < 6; i++) {
+      messages.push({ role: "assistant", content: [
+        { type: "thinking", thinking: "检查项目文件和执行结果。" },
+        { type: "toolCall", id: `fixture-${i}`, name: "read", arguments: { path: `file-${i}.ts` } },
+      ] as any, timestamp: Date.now() + i });
+      messages.push({ role: "toolResult", toolCallId: `fixture-${i}`, toolName: "read", content: "文件内容", timestamp: Date.now() + i } as any);
+    }
+    messages.push({ role: "assistant", content: "项目检查完成，正文应该直接可见。", timestamp: Date.now() + 10 });
+  }
   function Fixture() {
     const [session, setSession] = useState(instance.id);
     const [sidebar, setSidebar] = useState(false);

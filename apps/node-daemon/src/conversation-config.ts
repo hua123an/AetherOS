@@ -81,32 +81,42 @@ export async function setConversationThinkingLevel(
 	applyToRuntime?: (level: string) => Promise<void>,
 ): Promise<{ thinkingLevel: string; sessionId: string }> {
 	if (!sessionId) throw new Error("set_conversation_thinking_level requires sessionId");
-	const allowed = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+	const allowed = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 	if (!allowed.has(level)) throw new Error(`invalid thinking level: ${level}`);
 	if (applyToRuntime) await applyToRuntime(level);
 	await appendJournalEvent(sessionId, { type: "thinking_level_change", thinkingLevel: level });
 	return { thinkingLevel: level, sessionId };
 }
 
-export async function getVisionFallback(): Promise<JsonObject> {
+export async function readVisionFallback() {
 	const settings = await readSettings();
 	const configured = object(settings.visionFallback);
-	return Object.keys(configured).length
-		? { ...configured, configured: true }
-		: { enabled: true, provider: "自建", model: "glm-5.3-flash", configured: true };
+	const credentials = await readFileObject("vision-credentials.json");
+	return {
+		enabled: configured.enabled === true,
+		provider: "智谱",
+		model: typeof configured.model === "string" ? configured.model : "glm-4v-plus",
+		apiKey: typeof credentials.apiKey === "string" ? credentials.apiKey : "",
+	};
 }
 
-export async function configureVisionFallback(input: { enabled?: boolean; provider?: string; model?: string }): Promise<JsonObject> {
+export async function getVisionFallback(): Promise<JsonObject> {
+	const { apiKey, ...fallback } = await readVisionFallback();
+	return { ...fallback, configured: Boolean(apiKey) };
+}
+
+export async function configureVisionFallback(input: { enabled?: boolean; model?: string; apiKey?: string }): Promise<JsonObject> {
+	const current = await readVisionFallback();
+	const apiKey = input.apiKey?.trim() || current.apiKey;
+	const model = input.model?.trim() || current.model;
+	const enabled = input.enabled ?? current.enabled;
+	if (enabled && !apiKey) throw new Error("请先输入智谱 API Key");
+	if (!/^[\w.-]{1,128}$/.test(model)) throw new Error("无效的视觉模型 ID");
+	if (input.apiKey?.trim()) await writeFileObject("vision-credentials.json", { apiKey });
 	const settings = await readSettings();
-	const fallback = {
-		enabled: input.enabled ?? true,
-		provider: input.provider?.trim() || "自建",
-		model: input.model?.trim() || "glm-5.3-flash",
-		configured: true,
-	};
-	settings.visionFallback = fallback;
+	settings.visionFallback = { enabled, model };
 	await writeSettings(settings);
-	return fallback;
+	return getVisionFallback();
 }
 
 /** Merge the core Pi settings with desktop overrides, as the legacy desktop did. */
@@ -117,6 +127,7 @@ export async function getAppSettings(): Promise<JsonObject> {
 const appSettingsSyncedToCore = [
 	"defaultModel", "defaultProvider", "reviewer", "defaultThinkingLevel", "defaultMode",
 	"autoCompact", "autoMemory", "reserveTokens", "desktopNotifications", "notificationThresholdSec",
+	"cacheWarming", "transport", "notices", "mcpToolSearchThreshold",
 ];
 
 export async function updateAppSettings(patch: JsonObject): Promise<JsonObject> {

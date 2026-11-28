@@ -37,7 +37,7 @@ describe("settings exclusive navigation", () => {
     expect(html.match(/role="tab"/g)).toHaveLength(8);
     expect(html).toContain("常规偏好");
     expect(html).toContain("安全与认证");
-    expect(html).toContain("执行底座");
+    expect(html).not.toContain("执行底座");
   });
   it.each(["today", "chat", "projects", "git", "activity"])("preserves both main-navigation states on return to %s", view => {
     for (const sidebarOpen of [true, false]) {

@@ -61,6 +61,9 @@ export function ConversationUiDialog({
 		<div className="dialog-backdrop">
 			<form
 				className="dialog agent-dialog"
+				role="dialog"
+				aria-modal="true"
+				aria-label={request.title}
 				onKeyDown={handleKeyDown}
 				onSubmit={(event) => {
 					event.preventDefault();
@@ -73,7 +76,13 @@ export function ConversationUiDialog({
 			>
 				<div className="dialog-header">
 					<div>
-						<span className="eyebrow">助手请求</span>
+						<span className="eyebrow">
+							{request.blockedKind === "permission"
+								? "需要授权确认"
+								: request.blockedKind === "auth"
+									? "需要登录认证"
+									: "等待你的决定"}
+						</span>
 						<h2>{request.title}</h2>
 					</div>
 					<button

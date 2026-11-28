@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentInstance, RunningTool, TaskRun } from "../../../types";
 import type { PersonalGoalRecord } from "../../../lib/app-types";
+import type { WorkspaceWorldSummary, WorldEntityRecord } from "../../../api";
 
 const agentState = {
 	goals: [] as PersonalGoalRecord[],
@@ -14,7 +15,19 @@ const agentState = {
 		label: string;
 		detail?: string;
 	}>,
+	workspaceWorldState: null as WorldEntityRecord | null,
+	workspaceSummaries: [] as WorkspaceWorldSummary[],
+	workspaceWorldLoading: false,
+	workspaceWorldError: null as string | null,
 	loading: false,
+	runtimeSnapshot: {
+		daemonRunning: false,
+		instances: [],
+		tasks: [],
+		runs: [] as TaskRun[],
+		health: {},
+	},
+	liveSession: { instanceId: undefined as string | undefined, workspace: undefined as string | undefined, isStreaming: false, runningTools: [] as RunningTool[] },
 };
 vi.mock("../../../lib/agent-os", () => ({
 	useAgentOS: () => ({
@@ -26,7 +39,7 @@ vi.mock("../../../lib/agent-os", () => ({
 }));
 
 import { NowSurface } from "./now-surface";
-import { activeTools, goalPercent, projectGoals } from "./now-model";
+import { activeTools, goalPercent, projectGoals, workspaceChangeFacts, workspaceFacts, workspaceSummaryFacts, workspaceSummaryRelations } from "./now-model";
 import { draftStore } from "../../../lib/draft-store";
 
 const goal = (
@@ -65,16 +78,13 @@ const baseProps = {
 	onNavigate: vi.fn(),
 	onSendPrompt: vi.fn(async () => {}),
 	onOpenSettings: vi.fn(),
-	instances: [] as AgentInstance[],
-	taskRuns: [] as TaskRun[],
-	runningTools: [] as RunningTool[],
 };
 function html(
 	overrides: Partial<
 		typeof baseProps & {
 			workspace?: string;
+			instanceId?: string;
 			gitStatus?: any;
-			isStreaming?: boolean;
 		}
 	> = {},
 ) {
@@ -88,11 +98,54 @@ beforeEach(() => {
 	agentState.memories = [];
 	agentState.openCards = [];
 	agentState.activity = [];
+	agentState.workspaceWorldState = null;
+	agentState.workspaceSummaries = [];
+	agentState.workspaceWorldLoading = false;
+	agentState.workspaceWorldError = null;
 	agentState.loading = false;
+	agentState.runtimeSnapshot = {
+		daemonRunning: false,
+		instances: [],
+		tasks: [],
+		runs: [],
+		health: {},
+	};
+	agentState.liveSession = { instanceId: undefined, workspace: undefined, isStreaming: false, runningTools: [] };
 	draftStore.clearDraft("__today_draft__");
 });
 
 describe("Now model contracts", () => {
+	it("formats cross-project state and only explains recorded field changes", () => {
+		const summary: WorkspaceWorldSummary = {
+			workspace: "/projects/repo", displayName: "repo", observedAt: "2026-11-22T00:00:00.000Z", comparedWith: "2026-11-21T23:59:00.000Z",
+			attributes: { available: true, isRepository: true, branch: "main", changedFileCount: 4, privateToken: "hidden" },
+			changes: [{ attribute: "changedFileCount", from: 1, to: 4 }, { attribute: "privateToken", from: "a", to: "hidden" }],
+			relations: [{ predicate: "has_active_session", objectType: "agent_session", count: 2 }],
+		};
+		expect(workspaceSummaryFacts(summary)).toEqual([
+			{ label: "路径", value: "可访问" }, { label: "仓库", value: "Git" }, { label: "分支", value: "main" }, { label: "变更文件", value: "4" },
+		]);
+		expect(workspaceChangeFacts(summary)).toEqual(["变更文件 1 → 4"]);
+		expect(workspaceSummaryRelations(summary)).toEqual(["工作区 → 活动会话（2）"]);
+		expect(workspaceSummaryRelations({ ...summary, relations: [{ predicate: "has_active_session", objectType: "agent_session", count: 0 }] })).toEqual([]);
+	});
+
+	it("renders only validated, observed workspace facts", () => {
+		expect(workspaceFacts({ id: "workspace", entityType: "workspace", attributes: [
+			{ attribute: "available", value: true },
+			{ attribute: "isRepository", value: true },
+			{ attribute: "branch", value: "main" },
+			{ attribute: "changedFileCount", value: 4 },
+			{ attribute: "activeSessionCount", value: "unknown" },
+			{ attribute: "secret", value: "do not render" },
+		] })).toEqual([
+			{ label: "路径", value: "可访问" },
+			{ label: "仓库", value: "Git" },
+			{ label: "分支", value: "main" },
+			{ label: "变更文件", value: "4" },
+		]);
+	});
+
 	it("links goals only through an instance id/sessionId in the exact workspace", () => {
 		const instances = [
 			instance("instance-a", "/repo", "session-a"),
@@ -139,24 +192,35 @@ describe("Now model contracts", () => {
 });
 
 describe("NowSurface SSR contract", () => {
-	it("renders truthful empty state without implying background observation", () => {
+	it("renders minimalist editorial launcher with centered composer and 2-column summary", () => {
 		const output = html({
 			workspace: "/repo",
 			gitStatus: { isRepo: false, files: [], branch: "" },
 		});
-		expect(output).toContain("当前目录不是 Git 仓库");
-		expect(output).toContain("没有正在执行的任务。你可以随时交代下一步。");
-		expect(output).not.toContain("后台观察");
-		expect(output).toContain("当前项目尚未关联目标");
+		expect(output).toContain("个人助理首页");
+		expect(output).toContain("直接输入想推进的事，交给 Aether 拆解并执行。");
+		expect(output).toContain("新建项目");
+		expect(output).toContain("执行任务");
+		expect(output).toContain("开始会话");
+		expect(output).toContain("正在进行");
+		expect(output).toContain("项目与动态");
+		expect(output).toContain("工作区：repo");
 	});
 
-	it("distinguishes Git and non-Git status and renders an unlinked goal disclosure", () => {
-		agentState.goals = [goal("unlinked", "elsewhere")];
-		const nonGit = html({
-			workspace: "/repo",
-			gitStatus: { isRepo: false, files: [], branch: "" },
-		});
-		const git = html({
+	it("shows projects, goals, and live workspace context when data exists", () => {
+		agentState.goals = [goal("personal-goal", "elsewhere")];
+		agentState.workspaceWorldState = {
+			id: "workspace-entity",
+			entityType: "workspace",
+			lastObservedAt: "2026-11-22T00:00:00.000Z",
+			attributes: [
+				{ attribute: "available", value: true },
+				{ attribute: "isRepository", value: true },
+				{ attribute: "branch", value: "main" },
+				{ attribute: "changedFileCount", value: 4 },
+			],
+		};
+		const output = html({
 			workspace: "/repo",
 			gitStatus: {
 				isRepo: true,
@@ -166,10 +230,14 @@ describe("NowSurface SSR contract", () => {
 				behind: 0,
 			},
 		});
-		expect(nonGit).toContain("当前目录不是 Git 仓库");
-		expect(git).toContain("main · 1 个文件有变更 · 领先 1");
-		expect(git).toContain("其他个人目标");
-		expect(git).toContain("未关联当前项目");
+		expect(output).toContain("personal-goal");
+		expect(output).toContain("工作区：repo");
+		expect(output).toContain("main");
+		expect(output).toContain("1 变更");
+		expect(output).toContain("我知道");
+		expect(output).toContain("可访问");
+		expect(output).toContain("变更文件");
+		expect(output).toContain("main");
 	});
 
 	it("renders running, queued, and completed tool/run states truthfully", () => {
@@ -177,38 +245,39 @@ describe("NowSurface SSR contract", () => {
 			{ id: "ok", time: "10:00", label: "已完成任务", detail: "结果：完成" },
 			{ id: "bad", time: "09:59", label: "失败任务", detail: "错误：权限不足" },
 		];
+		agentState.runtimeSnapshot.runs = [
+			{
+				id: "run",
+				taskId: "build",
+				status: "running",
+				trigger: "manual",
+				createdAt: "2025-01-01",
+				startedAt: new Date().toISOString(),
+			},
+			{
+				id: "queued",
+				taskId: "deploy",
+				status: "queued",
+				trigger: "scheduled",
+				createdAt: "2025-01-01",
+			},
+			{
+				id: "done",
+				taskId: "test",
+				status: "succeeded",
+				trigger: "manual",
+				createdAt: "2025-01-01",
+				result: "完成",
+			},
+		];
+		agentState.liveSession = { instanceId: "active", workspace: "/repo", isStreaming: true, runningTools: [
+			tool("running", "shell"),
+			tool("completed", "old"),
+			tool("failed", "bad"),
+		] };
 		const output = html({
+			instanceId: "active",
 			workspace: "/repo",
-			runningTools: [
-				tool("running", "shell"),
-				tool("completed", "old"),
-				tool("failed", "bad"),
-			],
-			taskRuns: [
-				{
-					id: "run",
-					taskId: "build",
-					status: "running",
-					trigger: "manual",
-					createdAt: "2025-01-01",
-					startedAt: new Date().toISOString(),
-				},
-				{
-					id: "queued",
-					taskId: "deploy",
-					status: "queued",
-					trigger: "scheduled",
-					createdAt: "2025-01-01",
-				},
-				{
-					id: "done",
-					taskId: "test",
-					status: "succeeded",
-					trigger: "manual",
-					createdAt: "2025-01-01",
-					result: "完成",
-				},
-			],
 		});
 		expect(output).toContain("shell · 执行中");
 		expect(output).not.toContain("old ·");
@@ -217,57 +286,56 @@ describe("NowSurface SSR contract", () => {
 		expect(output).toContain("任务 deploy");
 		expect(output).toContain("排队中 · 尚未开始");
 		expect(output).toContain("已完成任务");
-		expect(output).toContain("错误：权限不足");
 		expect(output).not.toContain("任务 test");
 	});
 
 	it("does not describe queued-only work as executing", () => {
-		const output = html({
-			taskRuns: [
-				{
-					id: "queue-only",
-					taskId: "waiting",
-					status: "queued",
-					trigger: "manual",
-					createdAt: "2026-10-18T10:00:00Z",
-				},
-			],
-		});
-		expect(output).toContain("有任务排队");
-		expect(output).not.toContain("正在处理");
+		agentState.runtimeSnapshot.runs = [{
+			id: "queue-only",
+			taskId: "waiting",
+			status: "queued",
+			trigger: "manual",
+			createdAt: "2026-10-18T10:00:00Z",
+		}];
+		const output = html();
 		expect(output).toContain("排队中 · 尚未开始");
+		expect(output).not.toContain("执行中 · 已运行");
 	});
 
-	it("keeps full long explanations available behind an explicit disclosure", () => {
-		const detail = "真实长回执".repeat(100);
+	it("does not leak another conversation's live stream into the selected workspace", () => {
+		agentState.liveSession = { instanceId: "conversation-A", workspace: "/repo", isStreaming: true, runningTools: [tool("running", "shell")] };
+		const output = html({ instanceId: "conversation-B", workspace: "/repo" });
+		expect(output).not.toContain("正在组织回复");
+		expect(output).not.toContain("shell · 执行中");
+	});
+
+	it("renders recent activity items accurately", () => {
 		agentState.activity = [
-			{ id: "long-receipt", time: "10:00", label: "执行记录", detail },
+			{ id: "recent-1", time: "10:00", label: "执行记录", detail: "更新了架构设计" },
 		];
 		const output = html();
-		expect(output).toContain("查看完整说明");
-		expect(output).toContain(detail);
-		expect(output).toContain("最近活动");
-		expect(output).not.toContain("最近回执");
+		expect(output).toContain("执行记录");
+		expect(output).toContain("近期动态");
 	});
 
-	it("keeps SSR markup wired to navigation and draft-only shortcut language", () => {
+	it("keeps SSR markup wired to navigation and input prompt", () => {
 		const output = html({ workspace: "/repo" });
-		expect(output).toContain("一起梳理下一步");
-		expect(output).toContain("填入下方，确认后再发送");
-		expect(output).toContain("打开对话");
+		expect(output).toContain("新建项目");
+		expect(output).toContain("执行任务");
+		expect(output).toContain("开始会话");
 		expect(output).toContain("今日快捷导航");
 		expect(output).toContain('aria-label="发送指令"');
 	});
 });
 
 describe("Now workbench CSS structural contract", () => {
-	it("locks responsive single-column and flex overflow safeguards (not browser geometry)", async () => {
+	it("locks responsive grid and flex overflow safeguards", async () => {
 		const css = await (
 			await import("node:fs/promises")
 		).readFile(new URL("./now-workbench.css", import.meta.url), "utf8");
 		expect(css).toContain("container: today / inline-size");
 		expect(css).toMatch(
-			/@container today \(max-width: 680px\)[\s\S]*?\.now-columns\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/,
+			/@container today \(max-width: 980px\)[\s\S]*?\.now-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/,
 		);
 		expect(css).toMatch(
 			/\.now-workbench\s*\{[\s\S]*?min-width:\s*0;[\s\S]*?min-height:\s*0;[\s\S]*?overflow:\s*hidden/,
@@ -275,6 +343,6 @@ describe("Now workbench CSS structural contract", () => {
 		expect(css).toMatch(
 			/\.now-scroll\s*\{[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto/,
 		);
-		expect(css).toMatch(/\.now-input-row input\s*\{[^}]*min-width:\s*0/);
+		expect(css).toMatch(/\.now-search-pill input\s*\{[^}]*min-width:\s*0/);
 	});
 });

@@ -1,8 +1,10 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
+import { promisify } from "node:util";
 import { homedir } from "node:os";
 import { readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { execFile, spawnSync } from "node:child_process";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dataDir } from "./paths.js";
 
 const ignoredDirectories = new Set([".git", "node_modules", "target", "dist", "build", ".next", ".turbo"]);
 const MAX_FILES = 1500;
@@ -60,6 +62,16 @@ export async function getRepositoryMap(cwd: string, maxDepth = 4, maxChars = 500
 	return { repo_map: lines.join("\n"), files: summary.fileCount, truncated: summary.truncated || lines.length < summary.files.length };
 }
 
+/**
+ * Dedicated neutral workspace for general (non-project) chat conversations.
+ * Ensures normal chats never accidentally inherit or modify an unrelated user project.
+ */
+export function defaultChatWorkspacePath(): string {
+	const dir = join(dataDir, "workspace");
+	if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+	return dir;
+}
+
 /** Resolve the default workspace without inheriting Electron's package cwd. */
 export function defaultWorkspacePath(): string {
 	const configured = process.env.AETHER_WORKSPACE?.trim();
@@ -102,7 +114,22 @@ export function getGitStatus(cwd: string): Record<string, unknown> {
 		cwd: resolve(cwd), encoding: "utf8", timeout: 5000, maxBuffer: 2 * 1024 * 1024,
 	});
 	if (result.error || result.status !== 0) return { isRepo: false, branch: "", ahead: 0, behind: 0, files: [] };
-	const lines = result.stdout.split(/\r?\n/).filter(Boolean);
+	return parseGitStatus(result.stdout);
+}
+
+const execGit = promisify(execFile);
+
+export async function getGitStatusAsync(cwd: string): Promise<Record<string, unknown>> {
+	try {
+		const { stdout } = await execGit("git", ["status", "--porcelain=v1", "--branch"], { cwd: resolve(cwd), encoding: "utf8", timeout: 5000, maxBuffer: 2 * 1024 * 1024 });
+		return parseGitStatus(stdout);
+	} catch {
+		return { isRepo: false, branch: "", ahead: 0, behind: 0, files: [] };
+	}
+}
+
+function parseGitStatus(stdout: string): Record<string, unknown> {
+	const lines = stdout.split(/\r?\n/).filter(Boolean);
 	const header = lines.shift() ?? "";
 	const branchMatch = /^## ([^ .]+|HEAD)(?:\.\.\.(\S+))?(?: \[ahead (\d+)(?:, behind (\d+))?\])?/.exec(header);
 	const files = lines.map((line) => {
@@ -211,10 +238,50 @@ export function gitOperation(name: string, input: Record<string, unknown>): Reco
 	}
 }
 
+/**
+ * Safely resolve a file path inside `root`, normalizing accidental `#L...` line anchors
+ * and a duplicated leading workspace-folder prefix (e.g. `workspace/foo/index.html` when
+ * `root` already ends with `/workspace`), while strictly enforcing `realpath` containment.
+ */
+async function resolveTargetInsideRoot(root: string, inputPath: string): Promise<string> {
+	const cleaned = inputPath
+		.trim()
+		.replace(/^file:\/\//i, "")
+		.replace(/#L?\d+(?:-L?\d+)?$/i, "")
+		.replace(/^\.\//, "");
+	if (!cleaned) throw new Error("文件路径为空");
+
+	const candidates: string[] = [resolve(root, cleaned)];
+	if (!isAbsolute(cleaned)) {
+		const rootBase = basename(root);
+		const normalizedRel = cleaned.replace(/\\/g, "/");
+		if (rootBase && normalizedRel.startsWith(`${rootBase}/`)) {
+			candidates.push(resolve(root, normalizedRel.slice(rootBase.length + 1)));
+		}
+	}
+
+	let lastErr: unknown;
+	for (const candidate of candidates) {
+		try {
+			const realTarget = await realpath(candidate);
+			if (realTarget !== root && !realTarget.startsWith(`${root}${sep}`)) {
+				throw new Error("workspace file path escapes the workspace");
+			}
+			return realTarget;
+		} catch (err) {
+			if (err instanceof Error && err.message.includes("escapes the workspace")) throw err;
+			lastErr = err;
+		}
+	}
+	if ((lastErr as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+		throw new Error(`未找到文件：${cleaned}`);
+	}
+	throw lastErr instanceof Error ? lastErr : new Error(`无法读取文件：${cleaned}`);
+}
+
 export async function readWorkspaceFile(cwd: string, inputPath: string): Promise<{ path: string; text: string }> {
 	const root = await realpath(resolve(cwd));
-	const target = await realpath(resolve(root, inputPath));
-	if (target !== root && !target.startsWith(`${root}/`)) throw new Error("workspace file path escapes the workspace");
+	const target = await resolveTargetInsideRoot(root, inputPath);
 	const info = await stat(target);
 	if (!info.isFile()) throw new Error("workspace path is not a file");
 	if (info.size > 8 * 1024 * 1024) throw new Error("workspace file exceeds the 8 MB read limit");

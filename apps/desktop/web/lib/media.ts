@@ -1,6 +1,6 @@
 import type { GeneratedMediaItem } from "../types";
 
-export const MEDIA_HISTORY_STORAGE_KEY = "openpi-media-history-v1";
+export const MEDIA_HISTORY_STORAGE_KEY = "aether-media-history-v1";
 
 export const IMAGE_SIZE_OPTIONS = ["1K", "2K", "3K", "4K"] as const;
 export const IMAGE_RATIO_OPTIONS = ["1:1", "3:4", "4:3", "16:9", "9:16", "2:3", "3:2", "21:9"] as const;

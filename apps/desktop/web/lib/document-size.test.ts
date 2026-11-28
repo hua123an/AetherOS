@@ -3,7 +3,7 @@ import { utf8ByteLength } from "./document-size";
 
 describe("utf8ByteLength", () => {
   it("counts ASCII as one byte per character", () => {
-    expect(utf8ByteLength("OpenPI".repeat(4))).toBe(24);
+    expect(utf8ByteLength("AetherOS".repeat(4))).toBe("AetherOS".length * 4);
   });
 
   it("counts Chinese characters by their UTF-8 byte length", () => {

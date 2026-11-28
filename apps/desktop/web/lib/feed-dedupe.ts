@@ -1,5 +1,5 @@
 import type { ConversationMessage } from "../types";
-import { contentText } from "./helpers";
+import { contentText, conversationContentMatches } from "./helpers";
 
 function userText(message: ConversationMessage): string {
 	return contentText(message.content).trim();
@@ -17,18 +17,13 @@ export function withOptimisticMessage(
 	optimistic?: ConversationMessage,
 ): ConversationMessage[] {
 	if (!optimistic) return messages;
-	const text = userText(optimistic);
 	const tail = messages.slice(-4);
 	// 纯附件消息（只有图片、没有文字）也要立刻显示：它没有文本可比对，
 	// 只能在日志里已经出现「同样没有文本的用户消息」时才让位给权威版本。
-	if (!text) {
-		const alreadyStored = tail.some(
-			(message) => message.role === "user" && userText(message) === "",
-		);
-		return alreadyStored ? messages : [...messages, optimistic];
-	}
 	const alreadyStored = tail.some(
-		(message) => message.role === "user" && userText(message) === text,
+		(message) => message.role === "user" &&
+			(optimistic.timestamp === undefined || message.timestamp === undefined || message.timestamp >= optimistic.timestamp) &&
+			conversationContentMatches(message.content, optimistic.content),
 	);
 	return alreadyStored ? messages : [...messages, optimistic];
 }
@@ -49,6 +44,7 @@ export function collapseDuplicateUserTurns(
 			previous &&
 			message.role === "user" &&
 			previous.role === "user" &&
+			message.timestamp === previous.timestamp &&
 			userText(message) === userText(previous) &&
 			userText(message) !== ""
 		) {

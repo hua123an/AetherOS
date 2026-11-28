@@ -1,0 +1,1126 @@
+/*
+ * Beautiful UI (Notchset) foundation.
+ *
+ * Source: https://beautiful-ui.dev — free components are MIT licensed and are
+ * copied into components/ui/notchset by the shadcn CLI; the palette below is the
+ * free "Notchset theme" (https://beautiful-ui.dev/r/notchset.json).
+ *
+ * Tailwind's preflight is intentionally not imported: this app already ships
+ * ~25k lines of hand-written CSS, and preflight would restyle it globally. The
+ * small reset Notchset needs is scoped to [data-notchset] at the bottom of this
+ * file (every Notchset root and portalled overlay carries that attribute).
+ *
+ * The palette uses a --nb-* prefix so it cannot collide with the app's own
+ * --bg / --text / --border / --radius tokens.
+ */
+
+@layer theme, base, components, utilities;
+
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+/*
+ * Explicit sources. The Vite root is web/, and Tailwind's automatic detection
+ * does not reach the component tree from web/styles/tailwind.css, so utilities
+ * used only inside components/ui/notchset were never generated.
+ */
+@source "../**/*.{ts,tsx}";
+@source "../*.html";
+
+/* The app toggles data-theme on <html>; map Tailwind's dark: variant to it. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root,
+:root[data-theme="light"] {
+	--nb-background: #ffffff;
+	--nb-foreground: #111827;
+	--nb-card: #ffffff;
+	--nb-card-foreground: #111827;
+	--nb-popover: #ffffff;
+	--nb-popover-foreground: #111827;
+	--nb-primary: #0f766e;
+	--nb-primary-foreground: #ffffff;
+	--nb-secondary: #f3f5f8;
+	--nb-secondary-foreground: #111827;
+	--nb-muted: #f3f5f8;
+	--nb-muted-foreground: #6b7280;
+	--nb-accent: #f1f3f6;
+	--nb-accent-foreground: #111827;
+	--nb-destructive: #dc2626;
+	--nb-destructive-foreground: #ffffff;
+	--nb-border: rgba(15, 23, 42, 0.08);
+	--nb-input: rgba(15, 23, 42, 0.15);
+	--nb-ring: #0f766e;
+	--nb-chart-1: #0f766e;
+	--nb-chart-2: #0369a1;
+	--nb-chart-3: #64748b;
+	--nb-chart-4: #14b8a6;
+	--nb-chart-5: #d97706;
+	--nb-sidebar: #f1f3f6;
+	--nb-sidebar-foreground: #111827;
+	--nb-sidebar-primary: #0f766e;
+	--nb-sidebar-primary-foreground: #ffffff;
+	--nb-sidebar-accent: rgba(15, 118, 110, 0.09);
+	--nb-sidebar-accent-foreground: #111827;
+	--nb-sidebar-border: rgba(15, 23, 42, 0.08);
+	--nb-sidebar-ring: #0f766e;
+
+	--nb-signal: #0f766e;
+	--nb-signal-hover: #0d635d;
+	--nb-signal-press: #115e59;
+	--nb-signal-text: #0f766e;
+	--nb-on-signal: #ffffff;
+	--nb-primary-hover: #0d635d;
+	--nb-primary-press: #115e59;
+	--nb-tint-press: #e2e8f0;
+	--nb-secondary-hover: #e9edf2;
+	--nb-secondary-press: #dfe5ec;
+	--nb-control-edge: rgba(15, 23, 42, 0.15);
+	--nb-rule: rgba(15, 23, 42, 0.08);
+	--nb-tick-on-primary: rgba(255, 255, 255, 0.34);
+	--nb-tick-on-paper: rgba(15, 23, 42, 0.22);
+	--nb-kbd-on-primary: rgba(255, 255, 255, 0.45);
+	--nb-kbd-on-paper: rgba(15, 23, 42, 0.28);
+	--nb-kbd-on-signal: rgba(255, 255, 255, 0.45);
+	--nb-received: #eef6fc;
+	--nb-received-hover: #e1effa;
+	--nb-tint: rgba(15, 118, 110, 0.09);
+	--nb-tint-hover: rgba(15, 118, 110, 0.14);
+	--nb-tool: #f7f9fb;
+	--nb-field: #ffffff;
+	--nb-frame: rgba(15, 23, 42, 0.10);
+	--nb-sheet: #ffffff;
+	--nb-on-ink-line: rgba(255, 255, 255, 0.3);
+	--nb-on-signal-line: rgba(255, 255, 255, 0.35);
+	--nb-faceplate: #f1f3f6;
+	--nb-grid-line: rgba(15, 23, 42, 0.07);
+	--nb-dot: rgba(15, 23, 42, 0.18);
+	--nb-scrim: rgba(15, 23, 42, 0.34);
+}
+
+:root[data-theme="dark"],
+[data-theme="dark"] {
+	--nb-background: #14171b;
+	--nb-foreground: #f3f5f8;
+	--nb-card: #1b1f25;
+	--nb-card-foreground: #f3f5f8;
+	--nb-popover: #1b1f25;
+	--nb-popover-foreground: #f3f5f8;
+	--nb-primary: #2dd4bf;
+	--nb-primary-foreground: #0a1414;
+	--nb-secondary: #21262e;
+	--nb-secondary-foreground: #f3f5f8;
+	--nb-muted: #21262e;
+	--nb-muted-foreground: #788290;
+	--nb-accent: #21262e;
+	--nb-accent-foreground: #f3f5f8;
+	--nb-destructive: #f87171;
+	--nb-destructive-foreground: #ffffff;
+	--nb-border: rgba(255, 255, 255, 0.085);
+	--nb-input: rgba(255, 255, 255, 0.16);
+	--nb-ring: #2dd4bf;
+	--nb-chart-1: #2dd4bf;
+	--nb-chart-2: #60a5fa;
+	--nb-chart-3: #64748b;
+	--nb-chart-4: #2dd4bf;
+	--nb-chart-5: #fbbf24;
+	--nb-sidebar: #0d0f12;
+	--nb-sidebar-foreground: #f3f5f8;
+	--nb-sidebar-primary: #2dd4bf;
+	--nb-sidebar-primary-foreground: #0a1414;
+	--nb-sidebar-accent: rgba(45, 212, 191, 0.12);
+	--nb-sidebar-accent-foreground: #f3f5f8;
+	--nb-sidebar-border: rgba(255, 255, 255, 0.085);
+	--nb-sidebar-ring: #2dd4bf;
+
+	--nb-signal: #2dd4bf;
+	--nb-signal-hover: #5eead4;
+	--nb-signal-press: #14b8a6;
+	--nb-signal-text: #5eead4;
+	--nb-on-signal: #0a1414;
+	--nb-primary-hover: #5eead4;
+	--nb-primary-press: #14b8a6;
+	--nb-tint-press: rgba(45, 212, 191, 0.16);
+	--nb-secondary-hover: #282e38;
+	--nb-secondary-press: #303744;
+	--nb-control-edge: rgba(255, 255, 255, 0.16);
+	--nb-rule: rgba(255, 255, 255, 0.085);
+	--nb-tick-on-primary: rgba(0, 0, 0, 0.32);
+	--nb-tick-on-paper: rgba(243, 245, 248, 0.28);
+	--nb-kbd-on-primary: rgba(0, 0, 0, 0.42);
+	--nb-kbd-on-paper: rgba(243, 245, 248, 0.30);
+	--nb-kbd-on-signal: rgba(0, 0, 0, 0.42);
+	--nb-received: #192634;
+	--nb-received-hover: #1f3042;
+	--nb-tint: rgba(45, 212, 191, 0.12);
+	--nb-tint-hover: rgba(45, 212, 191, 0.18);
+	--nb-tool: #171b21;
+	--nb-field: #14171b;
+	--nb-frame: rgba(255, 255, 255, 0.12);
+	--nb-sheet: #1b1f25;
+	--nb-on-ink-line: rgba(255, 255, 255, 0.24);
+	--nb-on-signal-line: rgba(255, 255, 255, 0.32);
+	--nb-faceplate: #0d0f12;
+	--nb-grid-line: rgba(255, 255, 255, 0.08);
+	--nb-dot: rgba(255, 255, 255, 0.20);
+	--nb-scrim: rgba(0, 0, 0, 0.56);
+}
+
+/*
+ * Tailwind theme mapping. Keeping the mapping "inline" means the generated
+ * utilities resolve --nb-* at runtime, so data-theme switches repaint without
+ * rebuilding the CSS.
+ */
+@theme inline {
+	--color-background: var(--nb-background);
+	--color-foreground: var(--nb-foreground);
+	--color-card: var(--nb-card);
+	--color-card-foreground: var(--nb-card-foreground);
+	--color-popover: var(--nb-popover);
+	--color-popover-foreground: var(--nb-popover-foreground);
+	--color-primary: var(--nb-primary);
+	--color-primary-foreground: var(--nb-primary-foreground);
+	--color-secondary: var(--nb-secondary);
+	--color-secondary-foreground: var(--nb-secondary-foreground);
+	--color-muted: var(--nb-muted);
+	--color-muted-foreground: var(--nb-muted-foreground);
+	--color-accent: var(--nb-accent);
+	--color-accent-foreground: var(--nb-accent-foreground);
+	--color-destructive: var(--nb-destructive);
+	--color-destructive-foreground: var(--nb-destructive-foreground);
+	--color-border: var(--nb-border);
+	--color-input: var(--nb-input);
+	--color-ring: var(--nb-ring);
+	--color-chart-1: var(--nb-chart-1);
+	--color-chart-2: var(--nb-chart-2);
+	--color-chart-3: var(--nb-chart-3);
+	--color-chart-4: var(--nb-chart-4);
+	--color-chart-5: var(--nb-chart-5);
+	--color-sidebar: var(--nb-sidebar);
+	--color-sidebar-foreground: var(--nb-sidebar-foreground);
+	--color-sidebar-primary: var(--nb-sidebar-primary);
+	--color-sidebar-primary-foreground: var(--nb-sidebar-primary-foreground);
+	--color-sidebar-accent: var(--nb-sidebar-accent);
+	--color-sidebar-accent-foreground: var(--nb-sidebar-accent-foreground);
+	--color-sidebar-border: var(--nb-sidebar-border);
+	--color-sidebar-ring: var(--nb-sidebar-ring);
+
+	--color-signal: var(--nb-signal);
+	--color-signal-hover: var(--nb-signal-hover);
+	--color-signal-press: var(--nb-signal-press);
+	--color-signal-text: var(--nb-signal-text);
+	--color-on-signal: var(--nb-on-signal);
+
+	--font-sans: "Archivo Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+	--font-mono: "Martian Mono Variable", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+	--radius-sm: 0rem;
+	--radius-md: 0rem;
+	--radius-lg: 0rem;
+	--radius-xl: 0rem;
+  @keyframes notchset-pulse-travel {
+  from {
+    left: var(--from);
+		}
+  to {
+    left: var(--to);
+		}
+	}
+  @keyframes notchset-trace-draw {
+  from {
+    scale: 0 1;
+		}
+  to {
+    scale: 1 1;
+		}
+	}
+  @keyframes notchset-step-in {
+  from {
+    opacity: 0;
+    translate: var(--from, 16px) 0;
+		}
+	}
+  @keyframes notchset-shake {
+  0%, 100% {
+    translate: 0;
+		}
+  20% {
+    translate: -4px 0;
+		}
+  40% {
+    translate: 4px 0;
+		}
+  60% {
+    translate: -3px 0;
+		}
+  80% {
+    translate: 2px 0;
+		}
+	}
+  @keyframes notchset-node-blink {
+  0%, 39% {
+    r: 3.25px;
+		}
+  50%, 89% {
+    r: 1.1px;
+		}
+  100% {
+    r: 3.25px;
+		}
+	}
+  @keyframes notchset-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+		}
+	}
+  @keyframes notchset-unfold {
+  from {
+    grid-template-rows: 0fr;
+		}
+	}
+  @keyframes notchset-leader-y {
+  from {
+    transform: scaleY(0);
+		}
+	}
+  @keyframes notchset-leader-x {
+  from {
+    transform: scaleX(0);
+		}
+	}
+  @keyframes notchset-fold {
+  to {
+    grid-template-rows: 0fr;
+		}
+	}
+  @keyframes notchset-fold-x {
+  to {
+    grid-template-columns: 0fr;
+		}
+	}
+  @keyframes notchset-unfold-x {
+  from {
+    grid-template-columns: 0fr;
+		}
+	}
+  @keyframes notchset-detent-stretch {
+  0% {
+    width: 7px;
+		}
+  32% {
+    width: 22px;
+    animation-timing-function: cubic-bezier(0.34, 1.6, 0.5, 1);
+		}
+  100% {
+    width: 7px;
+		}
+	}
+  @keyframes notchset-bloom {
+  from {
+    transform: scale(0);
+		}
+	}
+  @keyframes notchset-settle {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+		}
+	}
+  @keyframes notchset-accordion-down {
+  from {
+    height: 0;
+		}
+  to {
+    height: var(--radix-accordion-content-height);
+		}
+	}
+  @keyframes notchset-accordion-up {
+  from {
+    height: var(--radix-accordion-content-height);
+		}
+  to {
+    height: 0;
+		}
+	}
+  @keyframes notchset-unroll {
+  from {
+    clip-path: inset(0 0 100% 0);
+    translate: -50% calc(-50% - 8px);
+		}
+	}
+  @keyframes notchset-rollup {
+  to {
+    clip-path: inset(0 0 100% 0);
+		}
+	}
+  @keyframes notchset-fade-in {
+  from {
+    opacity: 0;
+		}
+	}
+  @keyframes notchset-fade-out {
+  to {
+    opacity: 0;
+		}
+	}
+  @keyframes notchset-reveal-up {
+  from {
+    clip-path: inset(100% -8px -14px -8px);
+		}
+  to {
+    clip-path: inset(-8px -8px -14px -8px);
+		}
+	}
+  @keyframes notchset-reveal-down {
+  from {
+    clip-path: inset(-14px -8px 100% -8px);
+		}
+  to {
+    clip-path: inset(-14px -8px -8px -8px);
+		}
+	}
+  @keyframes notchset-conceal-up {
+  from {
+    clip-path: inset(-8px -8px -14px -8px);
+		}
+  to {
+    clip-path: inset(100% -8px -14px -8px);
+		}
+	}
+  @keyframes notchset-conceal-down {
+  from {
+    clip-path: inset(-14px -8px -8px -8px);
+		}
+  to {
+    clip-path: inset(-14px -8px 100% -8px);
+		}
+	}
+  @keyframes notchset-rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+		}
+	}
+  @keyframes notchset-lift {
+  from {
+    transform: translateY(4px);
+		}
+	}
+  @keyframes notchset-lift-down {
+  from {
+    transform: translateY(-4px);
+		}
+	}
+  @keyframes notchset-drop {
+  from {
+    transform: translateY(-5px);
+		}
+	}
+  @keyframes notchset-head-rise {
+  from {
+    transform: translateY(var(--notchset-rise-from, 0px));
+		}
+	}
+  @keyframes notchset-corner-tl {
+  from {
+    clip-path: inset(0 100% 100% 0);
+		}
+  to {
+    clip-path: inset(0);
+		}
+	}
+  @keyframes notchset-corner-tr {
+  from {
+    clip-path: inset(0 0 100% 100%);
+		}
+  to {
+    clip-path: inset(0);
+		}
+	}
+  @keyframes notchset-corner-bl {
+  from {
+    clip-path: inset(100% 100% 0 0);
+		}
+  to {
+    clip-path: inset(0);
+		}
+	}
+  @keyframes notchset-corner-br {
+  from {
+    clip-path: inset(100% 0 0 100%);
+		}
+  to {
+    clip-path: inset(0);
+		}
+	}
+  @keyframes notchset-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.4);
+		}
+	}
+  @keyframes notchset-blink {
+  50% {
+    opacity: 0;
+		}
+	}
+  @keyframes notchset-pulse {
+  50% {
+    opacity: 0.35;
+		}
+	}
+  @keyframes notchset-scan-y {
+  to {
+    transform: translateY(var(--notchset-scan-to, 96px));
+		}
+	}
+  @keyframes notchset-ping {
+  from {
+    transform: scale(1);
+    opacity: 1;
+		}
+  to {
+    transform: scale(3.5);
+    opacity: 0;
+		}
+	}
+  @keyframes notchset-grow {
+  from {
+    max-height: 0;
+    opacity: 0;
+		}
+  to {
+    max-height: var(--notchset-grow-to, 48px);
+    opacity: 1;
+		}
+	}
+  @keyframes notchset-bar-in {
+  from {
+    scale: 0 1;
+		}
+	}
+  @keyframes notchset-bar-up {
+  from {
+    scale: 1 0;
+		}
+	}
+  @keyframes notchset-from-end {
+  from {
+    transform: translateX(24px);
+		}
+	}
+  @keyframes notchset-from-start {
+  from {
+    transform: translateX(-24px);
+		}
+	}
+  @keyframes notchset-draw {
+  from {
+    stroke-dashoffset: var(--notchset-draw-from, 100);
+		}
+  to {
+    stroke-dashoffset: 0;
+		}
+	}
+  @keyframes notchset-token-in {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+		}
+	}
+  @keyframes notchset-roll-out {
+  to {
+    transform: translateY(-100%);
+		}
+	}
+  @keyframes notchset-roll-in {
+  from {
+    transform: translateY(100%);
+		}
+	}
+  @keyframes notchset-settle-10 {
+  from {
+    transform: translateY(10px);
+		}
+	}
+  @keyframes notchset-toast-in {
+  from {
+    transform: translateY(20px);
+		}
+	}
+  @keyframes notchset-toast-out {
+  to {
+    opacity: 0;
+    transform: scale(0.96);
+		}
+	}
+  @keyframes notchset-life {
+  from {
+    transform: scaleX(var(--notchset-life-from, 1));
+		}
+  to {
+    transform: scaleX(0);
+		}
+	}
+  @keyframes notchset-scan-tick {
+  from {
+    opacity: 1;
+		}
+  to {
+    opacity: 0.18;
+		}
+	}
+  @keyframes notchset-check-draw {
+  from {
+    stroke-dashoffset: 1;
+		}
+  to {
+    stroke-dashoffset: 0;
+		}
+	}
+  @keyframes notchset-sweep-from-left {
+  from {
+    clip-path: inset(0 100% 0 0);
+		}
+  to {
+    clip-path: inset(0);
+		}
+	}
+  @keyframes notchset-sweep-from-right {
+  from {
+    clip-path: inset(0 0 0 100%);
+		}
+  to {
+    clip-path: inset(0);
+		}
+	}
+  @keyframes notchset-sweep-line {
+  0% {
+    transform: translateX(0);
+    opacity: 1;
+		}
+  83% {
+    opacity: 1;
+		}
+  100% {
+    transform: translateX(var(--notchset-sweep-to));
+    opacity: 0;
+		}
+	}
+  @keyframes notchset-sweep {
+  from {
+    left: 0%;
+		}
+  to {
+    left: 100%;
+		}
+	}
+  @keyframes notchset-ind-r {
+  from {
+    right: 100%;
+		}
+  to {
+    right: 0%;
+		}
+	}
+  @keyframes notchset-ind-l {
+  from {
+    left: 0%;
+		}
+  to {
+    left: 100%;
+		}
+	}
+  @keyframes notchset-stamp {
+  from {
+    opacity: 0;
+    transform: scale(1.18) rotate(-2deg);
+		}
+  30% {
+    opacity: 1;
+		}
+  to {
+    opacity: 1;
+    transform: scale(1) rotate(-2deg);
+		}
+	}
+  @keyframes notchset-wave {
+  0% {
+    color: var(--muted-foreground);
+		}
+  6% {
+    color: var(--foreground);
+		}
+  15%, 100% {
+    color: var(--muted-foreground);
+		}
+	}
+  @keyframes notchset-avatar-in {
+  from {
+    opacity: 0;
+    transform: scale(0.4);
+		}
+	}
+  @keyframes notchset-avatar-out {
+  to {
+    opacity: 0;
+    transform: scale(0.4);
+		}
+	}
+  @keyframes notchset-flow {
+  to {
+    offset-distance: 100%;
+		}
+	}
+  @keyframes notchset-scroll-a {
+  from {
+    transform: translateX(0);
+		}
+  to {
+    transform: translateX(var(--notchset-scroll));
+		}
+	}
+  @keyframes notchset-scroll-b {
+  from {
+    transform: translateX(0);
+		}
+  to {
+    transform: translateX(var(--notchset-scroll));
+		}
+	}
+  @keyframes notchset-word-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+		}
+	}
+}
+
+/*
+ * Notchset roots and their portalled overlays carry data-notchset. Everything
+ * below is scoped to that subtree so the existing app keeps its own reset.
+ * :where() keeps specificity at zero, and @layer base keeps the reset below
+ * Tailwind's utilities: an unlayered rule would beat every utility regardless
+ * of specificity, which silently stripped bg-*, px-* and border-* from the
+ * Notchset components.
+ */
+@layer base {
+:where([data-notchset]) *,
+:where([data-notchset]) *::before,
+:where([data-notchset]) *::after {
+	box-sizing: border-box;
+	/* Same as Tailwind's preflight: without width 0, every element grows a
+	   3px border the moment border-style becomes solid. */
+	border-width: 0;
+	border-style: solid;
+	border-color: var(--nb-border);
+}
+
+:where([data-notchset]) :where(h1, h2, h3, h4, h5, h6, p, blockquote, dl, dd, hr, figure, pre, ul, ol, fieldset) {
+	margin: 0;
+}
+
+:where([data-notchset]) :where(ul, ol) {
+	padding: 0;
+	list-style: none;
+}
+
+:where([data-notchset]) :where(button) {
+	padding: 0;
+	border: 0;
+	background-color: transparent;
+	background-image: none;
+	font: inherit;
+	color: inherit;
+}
+
+:where([data-notchset]) :where(input, textarea, select) {
+	margin: 0;
+	font: inherit;
+	color: inherit;
+	letter-spacing: 0;
+}
+
+:where([data-notchset]) :where(img, svg, video, canvas) {
+	display: block;
+	vertical-align: middle;
+}
+
+:where([data-notchset]) :where(img, video) {
+	max-width: 100%;
+	height: auto;
+}
+
+/* The app has a global button press (transform: scale(.965)); Notchset moved to
+   the `translate` property, so zeroing transform here only removes the legacy
+   press and leaves Notchset's own motion intact. */
+[data-notchset] button:not(:disabled):active {
+	transform: none;
+}
+}
+
+/*
+ * Notchset's copied source also reads the shadcn token names and the
+ * --notchset-* motif tokens directly (arbitrary values and inline styles), not
+ * only through Tailwind utilities. Define them on the Notchset root so they
+ * never collide with the app's own --border / --radius / --accent.
+ */
+[data-notchset] {
+	--background: var(--nb-background);
+	--foreground: var(--nb-foreground);
+	--card: var(--nb-card);
+	--card-foreground: var(--nb-card-foreground);
+	--popover: var(--nb-popover);
+	--popover-foreground: var(--nb-popover-foreground);
+	--primary: var(--nb-primary);
+	--primary-foreground: var(--nb-primary-foreground);
+	--secondary: var(--nb-secondary);
+	--secondary-foreground: var(--nb-secondary-foreground);
+	--muted: var(--nb-muted);
+	--muted-foreground: var(--nb-muted-foreground);
+	--accent: var(--nb-accent);
+	--accent-foreground: var(--nb-accent-foreground);
+	--destructive: var(--nb-destructive);
+	--destructive-foreground: var(--nb-destructive-foreground);
+	--border: var(--nb-border);
+	--input: var(--nb-input);
+	--ring: var(--nb-ring);
+	--radius: 0rem;
+	--chart-1: var(--nb-chart-1);
+	--chart-2: var(--nb-chart-2);
+	--chart-3: var(--nb-chart-3);
+	--chart-4: var(--nb-chart-4);
+	--chart-5: var(--nb-chart-5);
+
+	--notchset-signal: var(--nb-signal);
+	--notchset-signal-hover: var(--nb-signal-hover);
+	--notchset-signal-press: var(--nb-signal-press);
+	--notchset-signal-text: var(--nb-signal-text);
+	--notchset-on-signal: var(--nb-on-signal);
+	--notchset-primary-hover: var(--nb-primary-hover);
+	--notchset-primary-press: var(--nb-primary-press);
+	--notchset-tint-press: var(--nb-tint-press);
+	--notchset-secondary-hover: var(--nb-secondary-hover);
+	--notchset-secondary-press: var(--nb-secondary-press);
+	--notchset-control-edge: var(--nb-control-edge);
+	--notchset-rule: var(--nb-rule);
+	--notchset-tick-on-primary: var(--nb-tick-on-primary);
+	--notchset-tick-on-paper: var(--nb-tick-on-paper);
+	--notchset-kbd-on-primary: var(--nb-kbd-on-primary);
+	--notchset-kbd-on-paper: var(--nb-kbd-on-paper);
+	--notchset-kbd-on-signal: var(--nb-kbd-on-signal);
+	--notchset-received: var(--nb-received);
+	--notchset-received-hover: var(--nb-received-hover);
+	--notchset-tint: var(--nb-tint);
+	--notchset-tint-hover: var(--nb-tint-hover);
+	--notchset-tool: var(--nb-tool);
+	--notchset-field: var(--nb-field);
+	--notchset-frame: var(--nb-frame);
+	--notchset-sheet: var(--nb-sheet);
+	--notchset-on-ink-line: var(--nb-on-ink-line);
+	--notchset-on-signal-line: var(--nb-on-signal-line);
+	--notchset-faceplate: var(--nb-faceplate);
+	--notchset-grid-line: var(--nb-grid-line);
+	--notchset-dot: var(--nb-dot);
+	--notchset-scrim: var(--nb-scrim);
+	--notchset-plate-color: var(--nb-control-edge);
+	--notchset-focus-color: var(--nb-signal-text);
+	--notchset-focus-inset: -3px;
+}
+
+  :root {
+    --notchset-fade: 120ms;
+    --notchset-ease-fade: linear;
+    --notchset-key-down: 90ms;
+    --notchset-ease-key-down: linear;
+    --notchset-key-up: 220ms;
+    --notchset-ease-key-up: cubic-bezier(0.34, 1.5, 0.5, 1);
+    --notchset-travel: 300ms;
+    --notchset-ease-glide: cubic-bezier(0.65, 0, 0.35, 1);
+    --notchset-highlight-lag: 80ms;
+    --notchset-block: var(--notchset-travel);
+    --notchset-ease-block: var(--notchset-ease-glide);
+    --notchset-ease-travel: cubic-bezier(0.7, 0, 0.25, 1);
+    --notchset-ease-check: cubic-bezier(0.7, 0, 0.25, 1);
+    --notchset-ease-fold: cubic-bezier(0.7, 0, 0.25, 1);
+    --notchset-unfold: 360ms;
+    --notchset-ease-unfold: cubic-bezier(0.16, 1, 0.3, 1);
+    --notchset-unfold-delay: 80ms;
+    --notchset-fold: 200ms;
+    --notchset-row-settle: 380ms;
+    --notchset-row-exit: 200ms;
+    --notchset-row-delay: 140ms;
+    --notchset-row-stagger: 35ms;
+    --notchset-ease-settle: cubic-bezier(0.34, 1.3, 0.5, 1);
+    --notchset-check: 260ms;
+    --notchset-check-delay: 60ms;
+    --notchset-node-bloom: 360ms;
+    --notchset-ease-bloom: cubic-bezier(0.34, 1.9, 0.5, 1);
+    --notchset-node-retract: 200ms;
+    --notchset-node-blink: 840ms;
+    --notchset-leader: 120ms;
+    --notchset-roll: 620ms;
+    --notchset-ease-roll: cubic-bezier(0.34, 1.15, 0.5, 1);
+    --notchset-digit-stagger: 40ms;
+    --notchset-shake: 250ms;
+}
+  .notchset-press > :not([data-slot$="-fill"], [data-slot$="-meter"]) {
+    transition: translate var(--notchset-key-up) var(--notchset-ease-key-up);
+}
+  .notchset-press:not(:disabled, [aria-disabled="true"], [data-mode="hold"]):active > :not([data-slot$="-fill"], [data-slot$="-meter"]) {
+    translate: 0 1px;
+    transition-duration: var(--notchset-key-down);
+    transition-timing-function: var(--notchset-ease-key-down);
+}
+/*
+ ---break---
+ */
+@utility notchset-node {
+    flex: none;
+    overflow: visible;
+  & [data-slot="indicator-ring"] {
+    stroke: var(--notchset-control-edge, var(--input));
+    transition: stroke var(--notchset-fade) linear;
+	}
+  & [data-slot="indicator-dot"] {
+    r: 0px;
+    fill: var(--foreground);
+    transition: r 180ms var(--notchset-ease-travel), fill 80ms linear;
+	}
+  &:is([data-state="on"], [data-state="live"], [data-state="signal"]) [data-slot="indicator-ring"] {
+    stroke: var(--foreground);
+	}
+  &:is([data-state="on"], [data-state="signal"]) [data-slot="indicator-dot"] {
+    r: 3.25px;
+    transition: r var(--notchset-node-bloom) var(--notchset-ease-bloom) var(--notchset-node-delay, 0ms), fill 80ms linear var(--notchset-node-delay, 0ms);
+	}
+  &[data-state="live"] [data-slot="indicator-dot"] {
+    r: 3.25px;
+    animation: notchset-node-blink var(--notchset-node-blink) linear infinite;
+	}
+  &[data-state="signal"] [data-slot="indicator-ring"], &[data-state="signal"] [data-slot="indicator-dot"] {
+    stroke: var(--notchset-signal, var(--destructive));
+    fill: var(--notchset-signal, var(--destructive));
+	}
+  &[data-state="signal"] [data-slot="indicator-ring"] {
+    fill: none;
+	}
+}
+  [data-slot="toggle-latch"]:has([aria-pressed="true"]) > .notchset-node {}
+  [data-slot="toggle-latch"] [data-slot="indicator-ring"]:has([aria-pressed="true"]) > .notchset-node {
+    stroke: var(--foreground);
+}
+  [data-slot="toggle-latch"] [data-slot="indicator-dot"]:has([aria-pressed="true"]) > .notchset-node {
+    r: 3.25px;
+    transition: r var(--notchset-node-bloom) var(--notchset-ease-bloom) 60ms, fill 80ms linear 60ms;
+}
+/*
+ ---break---
+ */
+@utility notchset-focus {
+    position: relative;
+    outline: none;
+    -webkit-tap-highlight-color: transparent;
+  &:focus-visible::after {
+    content: "";
+    position: absolute;
+    inset: var(--notchset-focus-inset, -5px);
+    pointer-events: none;
+    --c: var(--notchset-focus-color, var(--ring));
+    background: linear-gradient(var(--c), var(--c)) top left / 8px 2px, linear-gradient(var(--c), var(--c)) top left / 2px 8px, linear-gradient(var(--c), var(--c)) top right / 8px 2px, linear-gradient(var(--c), var(--c)) top right / 2px 8px, linear-gradient(var(--c), var(--c)) bottom left / 8px 2px, linear-gradient(var(--c), var(--c)) bottom left / 2px 8px, linear-gradient(var(--c), var(--c)) bottom right / 8px 2px, linear-gradient(var(--c), var(--c)) bottom right / 2px 8px;
+    background-repeat: no-repeat;
+	}
+}
+/*
+ ---break---
+ */
+@media (forced-colors: active) {
+  .notchset-focus:focus-visible, .notchset-focus:has(> input:focus-visible) {
+    outline: 2px solid CanvasText;
+    outline-offset: 3px;
+	}
+}
+  .notchset-focus:has(> input:focus-visible)::after {
+    content: "";
+    position: absolute;
+    inset: var(--notchset-focus-inset, -5px);
+    pointer-events: none;
+    --c: var(--notchset-focus-color, var(--ring));
+    background: linear-gradient(var(--c), var(--c)) top left / 8px 2px, linear-gradient(var(--c), var(--c)) top left / 2px 8px, linear-gradient(var(--c), var(--c)) top right / 8px 2px, linear-gradient(var(--c), var(--c)) top right / 2px 8px, linear-gradient(var(--c), var(--c)) bottom left / 8px 2px, linear-gradient(var(--c), var(--c)) bottom left / 2px 8px, linear-gradient(var(--c), var(--c)) bottom right / 8px 2px, linear-gradient(var(--c), var(--c)) bottom right / 2px 8px;
+    background-repeat: no-repeat;
+}
+/*
+ ---break---
+ */
+@utility notchset-plate {
+    position: absolute;
+    inset: 0;
+    box-sizing: border-box;
+    border: 1px solid var(--notchset-plate-color, var(--notchset-control-edge, var(--input)));
+    transform: translate(2px, 2px);
+    pointer-events: none;
+    transition: border-color var(--notchset-fade) linear;
+}
+/*
+ ---break---
+ */
+@utility notchset-check-draw {
+    stroke-dashoffset: 0;
+    animation: notchset-check-draw var(--notchset-check) var(--notchset-ease-travel) both;
+}
+/*
+ ---break---
+ */
+@utility notchset-scanner {
+  & > span {
+    animation: notchset-scan-tick 700ms linear infinite;
+	}
+}
+/*
+ ---break---
+ */
+@utility notchset-link {
+    background-image: linear-gradient(currentColor, currentColor), linear-gradient(var(--notchset-rule, var(--border)), var(--notchset-rule, var(--border)));
+    background-repeat: no-repeat;
+    background-position: right bottom, left bottom;
+    background-size: 0 1px, 100% 1px;
+    transition: background-size 280ms var(--notchset-ease-travel), color 120ms linear;
+  & [data-slot="button-icon"], & > svg {
+    transition: transform 300ms cubic-bezier(0.34, 1.6, 0.5, 1);
+	}
+  &:is(:hover, :focus-visible, :active) {
+    background-position: left bottom, left bottom;
+    background-size: 100% 1px, 100% 1px;
+	}
+  & [data-slot="button-icon"], & > svg:is(:hover, :focus-visible, :active) {
+    transform: translateX(4px);
+	}
+}
+/*
+ ---break---
+ */
+@utility notchset-legend {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 400;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted-foreground);
+}
+  [data-notchset-sweep-line] {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    pointer-events: none;
+    background: var(--notchset-signal, var(--destructive));
+    view-transition-name: notchset-sweep-line;
+}
+  :root[data-notchset-sweep="to-dark"] {
+    --notchset-sweep-to: 100vw;
+    left: 0;
+}
+  :root[data-notchset-sweep="to-light"] {
+    --notchset-sweep-to: -100vw;
+    right: 0;
+}
+  :root[data-notchset-sweep]::view-transition-old(root), :root[data-notchset-sweep]::view-transition-new(root) {
+    animation: none;
+    mix-blend-mode: normal;
+}
+  :root[data-notchset-sweep="to-dark"]::view-transition-new(root) {
+    animation: notchset-sweep-from-left 580ms var(--notchset-ease-travel) both;
+}
+  :root[data-notchset-sweep="to-light"]::view-transition-new(root) {
+    animation: notchset-sweep-from-right 580ms var(--notchset-ease-travel) both;
+}
+  :root[data-notchset-sweep]::view-transition-group(notchset-sweep-line) {
+    animation: none;
+}
+  :root[data-notchset-sweep]::view-transition-new(notchset-sweep-line) {
+    animation: notchset-sweep-line 580ms var(--notchset-ease-travel) both;
+}
+/*
+ ---break---
+ */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --notchset-fade: 0ms;
+    --notchset-fold: 0ms;
+    --notchset-row-exit: 0ms;
+    --notchset-node-retract: 0ms;
+    --notchset-leader: 0ms;
+    --notchset-roll: 0ms;
+    --notchset-shake: 0ms;
+    --notchset-key-down: 0ms;
+    --notchset-key-up: 0ms;
+    --notchset-node-bloom: 0ms;
+    --notchset-travel: 0ms;
+    --notchset-block: 0ms;
+    --notchset-unfold: 0ms;
+    --notchset-row-settle: 0ms;
+    --notchset-row-stagger: 0ms;
+    --notchset-check: 0ms;
+	}
+  :root :is([data-notchset], [data-notchset] *) {
+    transition-duration: 0ms !important;
+    transition-delay: 0ms !important;
+    animation-duration: 0ms !important;
+    animation-delay: 0ms !important;
+	}
+  :root .notchset-node[data-state="live"] [data-slot="indicator-dot"],:root .notchset-scanner > span {
+    animation: none !important;
+	}
+  :root [data-notchset] .notchset-life {
+    animation-duration: var(--notchset-life-ms) !important;
+    visibility: hidden;
+	}
+  :root .notchset-scanner > span {
+    opacity: 0.45;
+	}
+  :root .notchset-scanner > span:nth-child(3) {
+    opacity: 1;
+	}
+}
+  [data-motion="off"] {
+    --notchset-fade: 0ms;
+    --notchset-fold: 0ms;
+    --notchset-row-exit: 0ms;
+    --notchset-node-retract: 0ms;
+    --notchset-leader: 0ms;
+    --notchset-roll: 0ms;
+    --notchset-shake: 0ms;
+    --notchset-key-down: 0ms;
+    --notchset-key-up: 0ms;
+    --notchset-node-bloom: 0ms;
+    --notchset-travel: 0ms;
+    --notchset-block: 0ms;
+    --notchset-unfold: 0ms;
+    --notchset-row-settle: 0ms;
+    --notchset-row-stagger: 0ms;
+    --notchset-check: 0ms;
+}
+  [data-motion="off"]:is([data-notchset]), & :is([data-notchset], [data-notchset] *), &[data-notchset] * {
+    transition-duration: 0ms !important;
+    transition-delay: 0ms !important;
+    animation-duration: 0ms !important;
+    animation-delay: 0ms !important;
+}
+  [data-motion="off"] .notchset-node[data-state="live"] [data-slot="indicator-dot"], & .notchset-scanner > span {
+    animation: none !important;
+}
+  [data-motion="off"] [data-notchset] .notchset-life, &[data-notchset] .notchset-life {
+    animation-duration: var(--notchset-life-ms) !important;
+    visibility: hidden;
+}
+  [data-motion="off"] .notchset-scanner > span {
+    opacity: 0.45;
+}
+  [data-motion="off"] .notchset-scanner > span:nth-child(3) {
+    opacity: 1;
+}

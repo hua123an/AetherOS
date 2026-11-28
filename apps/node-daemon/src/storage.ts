@@ -1,4 +1,5 @@
 import { recordMemoryRevision, normalizeMemoryAttribution, type MemoryAttribution } from "./memory-governance.js";
+import { indexMemoryVector } from "./semantic-memory.js";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { assertNodeWritesEnabled, databasePath } from "./paths.js";
@@ -165,6 +166,7 @@ export function upsertPersonalMemory(memory: Record<string, unknown>): { success
 			db.exec("COMMIT");
 		} catch(error) { db.exec("ROLLBACK"); throw error; }
 	});
+	void indexMemoryVector(id, content, { allowDownload: false }).catch(() => false);
 	return { success: true, id };
 }
 
@@ -253,6 +255,37 @@ export function updatePersonalGoalProgress(id: string, progress: number, status?
 
 export function dismissActionCard(id: string): boolean {
 	return write((db) => db.prepare("UPDATE action_cards SET status = 'dismissed' WHERE id = ? AND status = 'open'").run(id).changes > 0);
+}
+
+export function upsertProactiveActionCard(input: {
+	id: string;
+	title: string;
+	summary: string;
+	actionType: string;
+	payload: Record<string, unknown>;
+	cooldownMs?: number;
+}): boolean {
+	const now = new Date().toISOString();
+	const cooldownMs = input.cooldownMs ?? 6 * 60 * 60 * 1000;
+	return write((db) => {
+		const existing = db.prepare("SELECT status, created_at AS createdAt FROM action_cards WHERE id = ?").get(input.id) as { status?: string; createdAt?: string } | undefined;
+		if (existing) {
+			if (existing.status === "open" || existing.status === "running") {
+				db.prepare("UPDATE action_cards SET title = ?, summary = ?, payload = ? WHERE id = ? AND status = 'open'")
+					.run(input.title, input.summary, JSON.stringify(input.payload), input.id);
+				return false;
+			}
+			const ageMs = existing.createdAt ? Date.now() - Date.parse(existing.createdAt) : Number.POSITIVE_INFINITY;
+			if (Number.isFinite(ageMs) && ageMs < cooldownMs) return false;
+			db.prepare("DELETE FROM action_card_executions WHERE card_id = ?").run(input.id);
+			db.prepare("UPDATE action_cards SET title = ?, summary = ?, action_type = ?, payload = ?, status = 'open', created_at = ? WHERE id = ?")
+				.run(input.title, input.summary, input.actionType, JSON.stringify(input.payload), now, input.id);
+			return true;
+		}
+		db.prepare("INSERT OR IGNORE INTO action_cards(id, title, summary, action_type, payload, status, created_at) VALUES(?, ?, ?, ?, ?, 'open', ?)")
+			.run(input.id, input.title, input.summary, input.actionType, JSON.stringify(input.payload), now);
+		return true;
+	});
 }
 
 export function claimActionCardExecution(id: string, startedAt: string): boolean {

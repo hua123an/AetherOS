@@ -88,8 +88,8 @@ export function TodayTab({
 				style={{
 					padding: "20px 24px",
 					borderRadius: 14,
-					background: "linear-gradient(135deg, rgba(245, 158, 11, 0.12), rgba(168, 85, 247, 0.08))",
-					border: "1px solid rgba(245, 158, 11, 0.25)",
+					background: "var(--bg-elevated)",
+					border: "1px solid var(--border)",
 					display: "flex",
 					alignItems: "center",
 					justifyContent: "space-between",
@@ -102,7 +102,7 @@ export function TodayTab({
 							width: 48,
 							height: 48,
 							borderRadius: "50%",
-							background: "rgba(245, 158, 11, 0.2)",
+							background: "var(--accent-soft)",
 							display: "flex",
 							alignItems: "center",
 							justifyContent: "center",
@@ -114,7 +114,7 @@ export function TodayTab({
 					<div>
 						<h3 style={{ margin: "0 0 4px", fontSize: 17, fontWeight: 700 }}>{greeting}</h3>
 						<div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-							生成时间：{briefing?.date} · OpenPI Personal Agent OS 晨间态势自动聚合
+							生成时间：{briefing?.date} · AetherOS Personal Agent OS 晨间态势自动聚合
 						</div>
 					</div>
 				</div>
@@ -136,8 +136,8 @@ export function TodayTab({
 				style={{
 					padding: "16px 20px",
 					borderRadius: 12,
-					border: "1px solid rgba(99, 102, 241, 0.25)",
-					background: "linear-gradient(135deg, rgba(99, 102, 241, 0.08), rgba(245, 158, 11, 0.04))",
+					border: "1px solid var(--border)",
+					background: "var(--bg-elevated)",
 					display: "flex",
 					alignItems: "center",
 					justifyContent: "space-between",
@@ -208,7 +208,7 @@ export function TodayTab({
 							{card.summary}
 						</div>
 						{cardFeedback[card.id] && (
-							<div role="status" style={{ fontSize: 11.5, marginTop: 8, color: cardFeedback[card.id].kind === "success" ? "var(--success, #16a34a)" : "var(--danger, #dc2626)" }}>
+							<div role="status" style={{ fontSize: 11.5, marginTop: 8, color: cardFeedback[card.id].kind === "success" ? "var(--ok)" : "var(--danger, #dc2626)" }}>
 								{cardFeedback[card.id].message}
 							</div>
 						)}
@@ -317,7 +317,7 @@ export function TodayTab({
 												padding: "1px 6px",
 												borderRadius: 4,
 												background: "rgba(34, 197, 94, 0.12)",
-												color: "var(--success)",
+												color: "var(--ok)",
 												fontWeight: 600,
 											}}
 										>

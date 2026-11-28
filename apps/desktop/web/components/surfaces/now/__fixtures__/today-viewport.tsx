@@ -6,6 +6,7 @@ import type {
 	PersonalGoalRecord,
 } from "../../../../lib/app-types";
 import type { AgentInstance, TaskRun } from "../../../../types";
+import { setAgentOSRuntimeSnapshot } from "../../../../lib/agent-os";
 import "../../../../styles.css";
 
 const params = new URLSearchParams(location.search);
@@ -94,8 +95,9 @@ const runs: TaskRun[] = empty
 				result: "测试回执：已完成，仅用于布局回归。",
 			},
 		];
+setAgentOSRuntimeSnapshot({ daemonRunning: true, instances: empty ? [] : [instance], tasks: [], runs, health: {} });
 Object.assign(window, {
-	openpi: {
+	aether: {
 		invoke: async (channel: string, args?: Record<string, unknown>) => {
 			if (channel === "list_personal_goals") return { goals };
 			if (channel === "list_personal_memories") return { memories: [] };
@@ -140,8 +142,6 @@ function Fixture() {
 			<div className="fixture-frame">
 				<NowSurface
 					workspace={empty ? undefined : workspace}
-					instances={empty ? [] : [instance]}
-					taskRuns={runs}
 					userProfile={{ nickname: "测试用户" }}
 					gitStatus={
 						empty
@@ -154,7 +154,6 @@ function Fixture() {
 									behind: 0,
 								}
 					}
-					runningTools={[]}
 					onNavigate={(view) => {
 						document.body.dataset.navigation = view;
 					}}

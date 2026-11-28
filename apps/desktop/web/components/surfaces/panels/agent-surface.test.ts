@@ -15,16 +15,18 @@ vi.mock("react", async () => {
 		useEffect: () => undefined,
 	};
 });
-vi.mock("../../../api", () => ({ desktopApi: { getSafetyStatus: vi.fn() } }));
+vi.mock("../../../api", () => ({ desktopApi: { getSafetyStatus: vi.fn(), getSystemTelemetry: vi.fn(), setGlobalKillSwitch: vi.fn() } }));
 import { desktopApi } from "../../../api";
 import { AgentSurface } from "./agent-surface";
 
 const healthy: SafetyStatus = {
 	circuitState: { state: "healthy" }, autonomousActionAllowed: true,
 	budgetReport: { total_limit: 100000, personal_limit: 30000, personal_reserved: 0, personal_used: 123,
-		execution_limit: 70000, execution_reserved: 0, execution_used: 456, total_remaining: 99421, usage_ratio: 0.00579, is_warning: false },
-	constraints: { timeoutMs: 1234, memoryLimitMb: 0, retryBudget: 0, concurrencyLimit: 3,
-		outputLimitBytes: 0, toolCallLimit: 160, recursiveAgentDepth: 0, globalKillSwitch: false },
+		execution_limit: 70000, execution_reserved: 0, execution_used: 456, total_remaining: 99421, is_critical: false },
+	constraints: { timeoutMs: 1234, memoryLimitMb: 512, retryBudget: 0, concurrencyLimit: 3,
+		outputLimitBytes: 4 * 1024 * 1024, toolCallLimit: 160, recursiveAgentDepth: 2, globalKillSwitch: false },
+	workerMemoryBudget: { activeProcessTrees: 2, maxProcessTrees: 3, perTreeRssLimitBytes: 512 * 1024 * 1024,
+		reservedRssLimitBytes: 1024 * 1024 * 1024, maxReservedRssBytes: 1536 * 1024 * 1024 },
 };
 
 type Node = { type?: unknown; props?: { children?: unknown; onClick?: () => void } };
@@ -55,13 +57,25 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("AgentSurface honest safety telemetry", () => {
+	it("shows unlimited interactive usage after the old quota is exceeded", () => {
+		const markup = html({ ...healthy, budgetReport: { ...healthy.budgetReport, total_limit: 0, personal_limit: 0, personal_used: 40_000, total_remaining: 0 } });
+		expect(markup).toContain("40,000 / 不限 tok");
+		expect(markup).toContain("交互不限");
+	});
+	it("exposes the global emergency stop in the execution constraints", () => {
+		const markup = html(healthy);
+		expect(markup).toContain("立即停止所有 Agent");
+		expect(markup).toContain("512MB");
+		expect(markup).toContain("1,024 / 1,536 MiB · 2/3 树");
+		expect(markup).not.toContain("未限制");
+	});
 	it("starts without a fake healthy state, zero failures or default budget", () => {
 		const markup = html();
 		expect(markup).toContain("正在读取");
 		expect(markup).not.toContain("healthy");
 		expect(markup).not.toContain("30,000");
 		expect(markup).toContain("— / — tok");
-		expect(markup).toContain("未知（未提供队列遥测）");
+		expect(markup).toContain("未获取运行快照");
 		expect(markup).not.toContain("正常 (0 积压)");
 	});
 
@@ -89,8 +103,8 @@ describe("AgentSurface honest safety telemetry", () => {
 		expect(recovered).toContain("healthy");
 		expect(recovered).toContain("123 / 30,000 tok");
 		expect(recovered).not.toContain('role="alert"');
-		expect(recovered).toContain("超时 1234ms");
-		expect(recovered).toContain("工具轮次 160");
+		expect(recovered).toContain("1234ms");
+		expect(recovered).toContain(">160<");
 	});
 
 	it("does not present an old healthy reading while a refresh is pending", async () => {
@@ -104,6 +118,35 @@ describe("AgentSurface honest safety telemetry", () => {
 		resolve(healthy);
 		await vi.waitFor(() => expect(harness.states[1]).toBe(false));
 		expect(html(healthy)).toContain("healthy");
+	});
+
+	it("keeps rendering when an older runtime omits nested memory telemetry", async () => {
+		harness.states[5] = {
+			cpu: { model: "test CPU", cores: 8, loadAvg: [] },
+			memory: { usedGb: 5, totalGb: 16, freeGb: 11, usagePercent: 31.25 },
+		};
+		vi.mocked(desktopApi.getSystemTelemetry).mockResolvedValueOnce({
+			cpu: { model: "test CPU", cores: 8, loadAvg: [] },
+		} as never);
+
+		await refresh();
+
+		const markup = html();
+		expect(markup).toContain("Agent 控制中心");
+		expect(markup).toContain("未获取系统遥测");
+		expect(markup).not.toContain("5.0 / 16.0 GB");
+	});
+
+	it("renders the actual controls, not just telemetry", () => {
+		const markup = html(healthy);
+		for (const label of [
+			"重启 daemon",
+			"停止 daemon",
+			"启动 daemon",
+			"清理已停止会话",
+		]) {
+			expect(markup).toContain(label);
+		}
 	});
 
 	it.each([

@@ -149,7 +149,7 @@ export function ConversationSidebar({
 			<div className="sidebar-title">
 				<div className="brand-lockup">
 					<span className="brand-copy">
-						<strong>OpenPI</strong>
+						<strong>AetherOS</strong>
 					</span>
 				</div>
 				<button

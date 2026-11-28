@@ -150,7 +150,7 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 							<Shield size={18} />
 						</div>
 						<div className="settings-section-card-title">
-								<h3>关于 OpenPI</h3>
+								<h3>关于 AetherOS</h3>
 								<span>版本信息与项目主页</span>
 						</div>
 					</div>
@@ -160,7 +160,7 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 					<div className="setting-item-row">
 						<div className="setting-item-meta">
 								<strong>客户端版本</strong>
-								<span>OpenPI Desktop v1.0.0</span>
+								<span>AetherOS Desktop v1.0.0</span>
 						</div>
 						<span className="provider-badge active">正式版</span>
 					</div>
@@ -171,7 +171,7 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 								<span>在 GitHub 查看源码与更新</span>
 						</div>
 						<a
-							href="https://github.com/janehuaan/OpenPI"
+							href="https://github.com/janehuaan/AetherOS"
 							target="_blank"
 							rel="noreferrer"
 							className="button secondary"
@@ -267,7 +267,7 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 						<div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
 							{runtimeInfo?.isHotUpdated ? (
 								<span className="provider-badge active" title={runtimeInfo.runtimePath} style={{ background: "rgba(34, 197, 94, 0.15)", color: "#22c55e", borderColor: "rgba(34, 197, 94, 0.3)" }}>
-									🟢 独立热更版本 (~/.openpi/runtime)
+									🟢 独立热更版本 (~/.aether/runtime)
 								</span>
 							) : (
 								<span className="provider-badge" title={runtimeInfo?.builtInPath || "App Resources"}>
@@ -302,7 +302,7 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 								onClick={handleInstallLocalZip}
 								disabled={checking || installing || rollingBack}
 								style={{ padding: "6px 12px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "6px" }}
-								title="选择本地打包的 openpi-runtime-*.zip 安装测试"
+								title="选择本地打包的 aether-runtime-*.zip 安装测试"
 							>
 								<Download size={13} />
 								<span>本地离线包安装 (.zip)</span>
@@ -343,7 +343,7 @@ export const AboutTab: FC<AboutTabProps> = ({ capabilities }) => {
 									发现内核新版本: v{checkResult.latestVersion}
 								</strong>
 								<span style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>
-									{checkResult.assetName || "openpi-runtime.zip"}
+									{checkResult.assetName || "aether-runtime.zip"}
 									{checkResult.assetSize ? ` (${(checkResult.assetSize / (1024 * 1024)).toFixed(1)} MB)` : ""}
 									{checkResult.publishedAt ? ` · 发布于 ${new Date(checkResult.publishedAt).toLocaleDateString()}` : ""}
 								</span>

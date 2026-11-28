@@ -1,0 +1,16 @@
+{
+  "name": "@aetheros/pi-durable-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test worker.test.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-durable": "1.4.0",
+    "@modelcontextprotocol/sdk": "1.25.2"
+  }
+}

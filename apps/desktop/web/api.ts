@@ -1,16 +1,124 @@
 import { isMacOS } from "./lib/platform";
+import { shouldRetryIpcCall } from "./lib/ipc-retry-policy";
 import type { FollowUpReply } from "./lib/follow-up-queue";
+import type { SwarmActivitySnapshot, SwarmAdoption, SwarmSnapshot, SwarmWorktreeInfo } from "./lib/swarm-types";
 import type { SpeechInputEvent } from "./lib/speech-recognition";
 import type {
 	AppSettings,
 	ActionCardRecord,
 	PersonalMemoryRecord,
 	PersonalGoalRecord,
+	MemoryGraphSnapshot,
+	SleepConsolidationResult,
 	TodayBriefing,
 	SafetyStatus,
 	DecisionMetrics,
 	DiscreteDecisionAction,
 } from "./lib/app-types";
+
+export type CapabilitySecurityRecords = {
+	principals: Array<{ id: string; kind: "user" | "agent" | "system"; ownerId: string | null; createdAt: string; disabledAt: string | null; displayName?: string | null }>;
+	mandates: Array<{ id: string; principalId: string; ownerId: string; sessionId?: string; parentMandateId?: string | null; source: string; objectiveDigest: string; workspaceRoot: string; policyRevision: number; state: string; issuedAt: string; expiresAt: string; closedAt?: string }>;
+	grants: Array<{ id: string; principalId: string; mandateId: string; mandateSource: string; workspaceRoot: string; capability: string; scopePath: string; issuerId: string; issuedAt: string; expiresAt: string; revokedAt?: string; revokeReason?: string }>;
+	actions: Array<{ id: string; mandateId: string; capability: string; action: string; resource: string; argumentsDigest: string; policyRevision: number; state: string; decisionReason: string; requestedAt: string; decidedAt: string | null; completedAt: string | null }>;
+	approvals: Array<{ id: string; authorizationId: string; sessionId: string; toolName: string; riskScore: number; state: string; requestedAt: string; expiresAt: string; decidedAt?: string }>;
+	audit: Array<{ id: string; actorId: string; eventType: string; resourceId: string | null; details: Record<string, unknown>; createdAt: string }>;
+};
+
+export type GatewayExecutionHistoryRecord = {
+	id: string;
+	status: "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+	mandateId: string | null;
+	sessionId: string | null;
+	workspaceRoot: string | null;
+	createdAt: string;
+	updatedAt: string;
+	result: { success: boolean; message: string; result: string | null; tokensUsed: number; durationMs: number } | null;
+};
+
+export type WorldObservationInput = import("../../node-daemon/src/contracts").WorldObservationInputContract;
+
+export type WorldEntityRecord = {
+	id: string;
+	entityType: string;
+	displayName?: string | null;
+	lastObservedAt?: string;
+	attributes?: Array<{ attribute: string; value: unknown; observedAt?: string }>;
+};
+
+export type WorkspaceWorldSummary = {
+	workspace: string;
+	displayName: string;
+	observedAt: string;
+	comparedWith?: string;
+	attributes: Record<string, unknown>;
+	changes: Array<{ attribute: string; from: unknown; to: unknown }>;
+	relations?: Array<{ predicate: "has_active_session"; objectType: "agent_session"; count: number }>;
+};
+
+export type WorldRetentionPolicy = {
+	entityType: string;
+	authorizationScope: string;
+	retentionMs: number;
+	updatedAt: string;
+};
+
+export type WorldLiveSnapshot = {
+	memory: {
+		totalBytes: number;
+		freePercent: number;
+		sampleSource: string;
+		topProcesses: Array<{ name: string; pid: number; rssMb: number; processCount: number }>;
+		observedAt: string;
+	} | null;
+	disk: {
+		totalGb: number;
+		availableGb: number;
+		usedPercent: number;
+		mountPoint: string;
+		observedAt: string;
+	} | null;
+	battery: {
+		hasBattery: boolean;
+		percent: number | null;
+		charging: boolean;
+		powerSource: "ac" | "battery" | "unknown";
+		observedAt: string;
+	} | null;
+	frontmostApp: {
+		appName: string;
+		observedAt: string;
+	} | null;
+	recentDownloads: {
+		count: number;
+		files: Array<{ name: string; path: string; sizeBytes: number; modifiedAt: string }>;
+		observedAt: string;
+	} | null;
+	workspaces: WorkspaceWorldSummary[];
+	recentObservations: Array<{
+		id: string;
+		source: string;
+		entityId: string;
+		entityType: string;
+		displayName: string;
+		authorizationScope: string;
+		observedAt: string;
+	}>;
+	entityCount: number;
+	updatedAt: string;
+};
+
+export type RuntimeTriggerRule = {
+	id?: string;
+	name: string;
+	topic: string;
+	match?: Record<string, unknown>;
+	action?: Record<string, unknown>;
+	debounceMs?: number;
+	cooldownMs?: number;
+	enabled?: boolean;
+	revision?: number;
+};
 import type {
 	AgentInstance,
 	AgnesImageRequest,
@@ -29,28 +137,38 @@ import type {
 	ConversationUiResponse,
 	CreateConversationInput,
 	CreateTaskInput,
+	CustomMarketplaceRepoRecord,
 	DesktopSnapshot,
 	DocumentTextExtractionInput,
 	DocumentTextExtractionResult,
+	FetchedMarketplaceRepo,
 	GitBranch,
 	GitFileChange,
 	GitFileStatus,
 	GitStatusResult,
 	ImageContent,
+	ImportSkillResult,
+	McpServerFormConfig,
+	McpServerProbeResult,
 	MediaSaveInput,
 	ModelProbeResult,
 	ModelProviderConfig,
 	PortProcessInfo,
 	ProviderPingResult,
+	SkillContentDetail,
 	SystemTelemetryData,
 	TaskDefinition,
 	TaskRun,
+	TaskRunTraceEvent,
+	TaskStepRun,
 	ThinkingLevel,
 	TodoState,
 	VisionFallbackConfig,
 	VisionFallbackModel,
 	WorkspaceFileContent,
 	WorkspaceSummary,
+	ProjectPreviewDetection,
+	ProjectPreviewState,
 } from "./types";
 
 export type DaemonStatus = "connected" | "reconnecting" | "disconnected";
@@ -72,7 +190,7 @@ export interface UserProfile {
 	responseLanguage?: string;
 }
 
-type OpenPiBridge = {
+type AetherBridge = {
 	isNative: boolean;
 	invoke: (channel: string, args?: unknown) => Promise<unknown>;
 	onConversationEvent: (handler: (payload: { instanceId: string; event: unknown }) => void) => () => void;
@@ -93,33 +211,23 @@ type OpenPiBridge = {
 	onThemeSync?: (handler: (payload: { mode: string; flavor?: string }) => void) => () => void;
 };
 
-function bridge(): OpenPiBridge | undefined {
+function bridge(): AetherBridge | undefined {
 	if (typeof window === "undefined") return undefined;
-	return (window as unknown as { openpi?: OpenPiBridge }).openpi;
+	return (window as unknown as { aether?: AetherBridge }).aether;
 }
 
 const isNative = Boolean(bridge()?.isNative);
 
-const NON_RETRYABLE_CHANNELS = new Set([
-	"send_message",
-	"steer_conversation",
-	"follow_up_conversation",
-	"delete_conversation",
-	"delete_task",
-	"create_conversation",
-	"run_task",
-	"create_task",
-	"set_task_paused",
-		"cancel_run",
-		"execute_action_card",
-		"execute_through_gateway",
-	"spawn_subagent",
-	"save_media",
-]);
+function cleanIpcError(error: unknown): Error {
+	const raw = error instanceof Error ? error.message : String(error ?? "Unknown IPC error");
+	const cleaned = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
+	if (error instanceof Error && cleaned === error.message) return error;
+	return new Error(cleaned || raw);
+}
 
 async function call<T>(channel: string, args?: unknown, maxRetries = 4): Promise<T> {
 	const api = bridge();
-	if (!api) throw new Error("OpenPI desktop bridge unavailable. Launch with Electron.");
+	if (!api) throw new Error("AetherOS desktop bridge unavailable. Launch with Electron.");
 
 	let delay = 350;
 	for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -127,14 +235,12 @@ async function call<T>(channel: string, args?: unknown, maxRetries = 4): Promise
 			return (await api.invoke(channel, args)) as T;
 		} catch (error: any) {
 			const message = error?.message || String(error);
-			const isDisconnectError =
-				/daemon (connection closed|disconnected|unavailable)|not connected|timed out connecting/i.test(message);
-			if (isDisconnectError && attempt < maxRetries && !NON_RETRYABLE_CHANNELS.has(channel)) {
+			if (shouldRetryIpcCall(channel, args, message) && attempt < maxRetries) {
 				await new Promise((resolve) => setTimeout(resolve, delay));
 				delay *= 2;
 				continue;
 			}
-			throw error;
+			throw cleanIpcError(error);
 		}
 	}
 	throw new Error(`IPC call ${channel} failed after retries`);
@@ -146,9 +252,30 @@ export interface CloudSyncStatus {
 	authRequired: boolean;
 	lastSyncAt?: string | null;
 	lastError?: string | null;
+	partial?: string;
 	pushed: number;
 	pulled: number;
 	passphraseSet: boolean;
+}
+
+export interface ConversationWatchSnapshot {
+	pendingFollowUps?: number;
+	running?: boolean;
+	turnId?: string | number;
+	turnKey?: string;
+	step?: number;
+	maxSteps?: number;
+	streamingText?: string;
+	streamingReasoning?: string;
+	tools?: Array<{
+		toolCallId?: string;
+		toolName?: string;
+		args?: unknown;
+		status?: string;
+		partialResult?: unknown;
+		result?: unknown;
+		isError?: boolean;
+	}>;
 }
 
 export interface LanStatus {
@@ -160,53 +287,30 @@ export interface LanStatus {
 	code: string | null;
 }
 
-/**
- * Declarative limits of one agent backend, as reported by the daemon
- * (`agent_backend_status.capabilities`). These come from the engine's single
- * capability table, so the UI never promises what the backend will refuse.
- */
-export interface AgentBackendCapabilities {
-	/**
-	 * Accepts inline image content blocks. Documents always work: they are
-	 * inlined into the prompt as text before sending.
-	 */
-	imageAttachments: boolean;
-	/** Has a per-turn non-user channel (codex `thread/inject_items`). */
-	injectChannel: boolean;
-	/** Keeps its own session store, so a resume skips the journal replay. */
-	nativeResume: boolean;
-	/** Honours tool / time budgets mid-turn. */
-	budgetEnforced: boolean;
+export interface JevConfirmationResponse {
+	accepted: boolean;
 }
 
-export type AgentBackendId = "pi" | "codex" | "native";
-
-export interface AgentBackendStatus {
-	/** The saved choice (`pi` / `codex` / `native` / `auto`), or null when never set. */
-	configured: string | null;
-	/** `OPENPI_BACKEND`, when the environment pins the backend. */
-	envOverride: string | null;
-	/** True when the env override outranks the saved choice. */
-	envWins: boolean;
-	/** The backend that will actually run the next turn. */
-	effective: string;
-	available: { pi: boolean; codex: boolean; native: boolean };
-	/** Absent on daemons older than the capability channel — treat as "unknown". */
-	capabilities?: Partial<Record<AgentBackendId, AgentBackendCapabilities>>;
-	paths: {
-		bundledDir: string | null;
-		pi: string | null;
-		codex: string | null;
-		piHome: string;
-		codexHome: string;
-	};
+export interface RetryLastTurnReply {
+	type: "retry";
+	status: "started" | "duplicate" | "failed" | "cancelled" | "interrupted" | "restart_limited";
+	submissionId: string;
+	sessionId: string;
+	userEntryId: string;
+	removedEntryIds: string[];
+	error?: string;
 }
 
 export const desktopApi = {
+	restoreMemoryRevision: (memoryId:string,revisionId:string,cwd:string,version:string) => call<{ok:boolean}>("restore_memory_revision",{memoryId,revisionId,cwd,version}),
+	memoryGovernance: (cwd: string) => call<Array<{id:string;key:string;type:string;scope:string;version:string;ownerAgent:string|null;visibility:string|null;agents:string[];revisions:number}>>("memory_governance",{cwd}),
+	setMemoryAccess: (memoryId:string,ownerAgent:string,visibility:string,agents:string[]) => call<{ok:boolean}>("set_memory_access",{memoryId,ownerAgent,visibility,agents}),
+	memoryRevisionHistory: (memoryId:string,cwd:string) => call<Array<{id:string;value:string;body:string|null;confidence:number|null;recordedAt:string;revisionNumber:number;attributionType:string;attributionScope:string;attributionScopeId:string|null;evidenceJson:string}>>("memory_revision_history",{memoryId,cwd}),
 	isNative,
 	getSnapshot: (opts?: { includeStopped?: boolean }) =>
 		call<DesktopSnapshot>("get_snapshot", { includeStopped: Boolean(opts?.includeStopped) }),
-	getConversation: (instanceId: string) => call<ConversationSnapshot>("get_conversation", { instanceId }),
+	getConversation: (instanceId: string, sinceEntryId?: string) =>
+		call<ConversationSnapshot>("get_conversation", { instanceId, sinceEntryId }),
 	getConversationStats: (instanceId: string) => call<ConversationStats>("get_conversation_stats", { instanceId }),
 	getProviderBalance: (provider: string) =>
 		call<{ currency: string; totalBalance: number } | null>("get_provider_balance", { provider }),
@@ -216,18 +320,46 @@ export const desktopApi = {
 	getSessionEvents: (instanceId: string, limit = 20) => call<any[]>("get_session_events", { instanceId, limit }),
 	getConversationModels: (instanceId: string) =>
 		call<ConversationModelOption[]>("get_conversation_models", { instanceId }),
-	getConversationCapabilities: (instanceId: string) =>
-		call<ConversationCapabilities>("get_conversation_capabilities", { instanceId }),
-	reloadConversationCapabilities: (instanceId: string) =>
-		call<ConversationCapabilities>("reload_conversation_capabilities", { instanceId }),
-	installConversationPackage: (instanceId: string, source: string, local = false) =>
-		call<ConversationCapabilities>("install_conversation_package", { instanceId, source, local }),
-	removeConversationPackage: (instanceId: string, source: string, local = false) =>
-		call<ConversationCapabilities>("remove_conversation_package", { instanceId, source, local }),
+	getConversationCapabilities: (instanceId?: string) =>
+		call<ConversationCapabilities>("get_conversation_capabilities", instanceId ? { instanceId } : {}),
+	getMcpConfiguration: () => call<{ content: string }>("get_mcp_config"),
+	listMcpServers: () => call<{ servers: McpServerFormConfig[]; diagnostics: string[] }>("list_mcp_servers"),
+	saveMcpConfiguration: (content: string, instanceId?: string) =>
+		call<ConversationCapabilities>("save_mcp_config", { content, instanceId }),
+	upsertMcpServer: (server: McpServerFormConfig, previousName?: string, instanceId?: string) =>
+		call<ConversationCapabilities>("upsert_mcp_server", { server, previousName, instanceId }),
+	deleteMcpServer: (serverName: string, instanceId?: string) =>
+		call<ConversationCapabilities>("delete_mcp_server", { serverName, instanceId }),
+	toggleMcpServer: (serverName: string, enabled: boolean, instanceId?: string) =>
+		call<ConversationCapabilities>("toggle_mcp_server", { serverName, enabled, instanceId }),
+	testMcpServer: (serverName: string, instanceId?: string) =>
+		call<McpServerProbeResult>("test_mcp_server", { serverName, instanceId }, 1),
+	reloadConversationCapabilities: (instanceId?: string) =>
+		call<ConversationCapabilities>("reload_conversation_capabilities", instanceId ? { instanceId } : {}),
+	installConversationPackage: (instanceId: string | undefined, source: string, local = false) =>
+		call<ConversationCapabilities>("install_conversation_package", { instanceId, source, local }, 1),
+	removeConversationPackage: (instanceId: string | undefined, source: string, local = false) =>
+		call<ConversationCapabilities>("remove_conversation_package", { instanceId, source, local }, 1),
+	setPackageEnabled: (source: string, enabled: boolean, instanceId?: string) =>
+		call<ConversationCapabilities>("set_package_enabled", { source, enabled, instanceId }),
+	setExtensionEnabled: (target: string, enabled: boolean, instanceId?: string) =>
+		call<ConversationCapabilities>("set_extension_enabled", { target, enabled, instanceId }),
 	installSkill: (data: { id: string; name: string; description: string; content?: string; instanceId?: string }) =>
 		call<ConversationCapabilities>("install_skill", data),
 	removeSkill: (data: { id: string; instanceId?: string }) =>
 		call<ConversationCapabilities>("remove_skill", data),
+	readSkillContent: (data: { id?: string; filePath?: string; instanceId?: string }) =>
+		call<SkillContentDetail>("read_skill_content", data),
+	setSkillEnabled: (skillName: string, enabled: boolean, instanceId?: string) =>
+		call<ConversationCapabilities>("set_skill_enabled", { skillName, enabled, instanceId }),
+	importSkillFromUrl: (data: { source: string; id?: string; instanceId?: string }) =>
+		call<ImportSkillResult>("import_skill_from_url", data, 1),
+	fetchMarketplaceRepo: (url: string) =>
+		call<FetchedMarketplaceRepo>("fetch_marketplace_repo", { url }, 1),
+	getMarketplaceRepos: () =>
+		call<CustomMarketplaceRepoRecord[]>("get_marketplace_repos"),
+	saveMarketplaceRepos: (repos: CustomMarketplaceRepoRecord[]) =>
+		call<CustomMarketplaceRepoRecord[]>("save_marketplace_repos", { repos }),
 	setConversationModel: (instanceId: string, provider: string, modelId: string) =>
 		call<ConversationState>("set_conversation_model", { instanceId, provider, modelId }),
 	setConversationThinkingLevel: (instanceId: string, level: ThinkingLevel) =>
@@ -249,12 +381,36 @@ const res = isMacOS
 	},
 	getWorkspaceSummary: (cwd: string) => call<WorkspaceSummary>("get_workspace_summary", { cwd }),
 	readWorkspaceFile: (cwd: string, path: string) => call<WorkspaceFileContent>("read_workspace_file", { cwd, path }),
+	previewDetect: (cwd?: string) => call<ProjectPreviewDetection>("preview_detect", { cwd }),
+	previewStatus: (cwd?: string) => call<ProjectPreviewState>("preview_status", { cwd }),
+	previewStart: (input: {
+		cwd?: string;
+		mode?: "static" | "command";
+		command?: string;
+		staticRoot?: string;
+		entryFile?: string;
+		port?: number;
+	}) => call<ProjectPreviewState>("preview_start", input),
+	previewStop: (cwd?: string) => call<ProjectPreviewState>("preview_stop", { cwd }),
+	previewTunnelStart: (input: { cwd?: string; targetUrl?: string }) =>
+		call<ProjectPreviewState>("preview_tunnel_start", input),
+	previewTunnelStop: (cwd?: string) => call<ProjectPreviewState>("preview_tunnel_stop", { cwd }),
+	capturePreviewRegion: (rect: { x: number; y: number; width: number; height: number }) =>
+		call<{ mimeType: string; data: string; width: number; height: number }>("capture_preview_region", rect, 0),
 	openFileInEditor: (filePath: string, cwd?: string) =>
 		call<{ success: boolean; error?: string }>("open_file_in_editor", { filePath, cwd }),
 	extractDocumentText: (input: DocumentTextExtractionInput) =>
 		call<DocumentTextExtractionResult>("extract_document_text", input),
-	sendMessage: (instanceId: string, message: string, images: ImageContent[], sessionName?: string) =>
-		call<boolean>("send_message", { instanceId, message, images, sessionName }),
+	sendMessage: (instanceId: string, message: string, images: ImageContent[], submissionId: string, sessionName?: string) =>
+		call<boolean | { status?: string; code?: string; error?: string }>("send_message", {
+			instanceId,
+			message,
+			images,
+			submissionId,
+			sessionName,
+		}, 1),
+	retryLastTurn: (input: { instanceId: string; submissionId?: string; targetEntryId?: string }) =>
+		call<RetryLastTurnReply>("retry_last_turn", input, 1),
 	steerConversation: (instanceId: string, message: string, images: ImageContent[] = []) =>
 		call<boolean>("steer_conversation", { instanceId, message, images }),
 	followUpConversation: (instanceId: string, message: string, images: ImageContent[] = []) =>
@@ -267,10 +423,18 @@ const res = isMacOS
 		call<unknown>("compact_conversation", { instanceId, customInstructions }),
 	renameConversation: (instanceId: string, name: string) =>
 		call<AgentInstance>("rename_conversation", { instanceId, name }),
+	forkConversation: (input: {
+		sourceInstanceId: string;
+		upToEntryId?: string;
+		excludeTarget?: boolean;
+		name?: string;
+	}) => call<AgentInstance & { copiedEntries?: number }>("fork_conversation", input),
 	setConversationWorkspace: (instanceId: string, cwd?: string) =>
 		call<{ ok: boolean; cwd: string }>("set_conversation_workspace", { instanceId, cwd }),
 	deleteConversation: (instanceId: string) => call<boolean>("delete_conversation", { instanceId }),
 	watchConversation: (instanceId: string) => call<boolean>("watch_conversation_stream", { instanceId }),
+	getConversationWatchState: (instanceId: string) =>
+		call<{ snapshot?: ConversationWatchSnapshot }>("watch_conversation", { instanceId }),
 	stopWatchingConversation: (instanceId: string) => call<boolean>("stop_conversation_stream", { instanceId }),
 	stopConversationStream: (instanceId: string) => call<boolean>("stop_conversation_stream", { instanceId }),
 	respondConversationUi: (instanceId: string, response: ConversationUiResponse) =>
@@ -279,7 +443,11 @@ const res = isMacOS
 	setTaskPaused: (taskId: string, paused: boolean) => call<TaskDefinition>("set_task_paused", { taskId, paused }),
 	deleteTask: (taskId: string) => call<boolean>("delete_task", { taskId }),
 	runTask: (taskId: string) => call<TaskRun>("run_task", { taskId }),
+	resumeTaskRun: (runId: string) => call<TaskRun>("resume_task_run", { runId }),
 	cancelRun: (runId: string) => call<TaskRun>("cancel_run", { runId }),
+	listTaskStepRuns: (runId: string) => call<{ stepRuns: TaskStepRun[] }>("step_runs", { runId }),
+	listTaskRunTraceEvents: (runId: string) => call<{ events: TaskRunTraceEvent[] }>("task_run_events", { runId }),
+	resolveTaskStepReview: (stepRunId: string, resolution: "completed" | "retry", note = "") => call<{ stepRunId: string; status: string; resolution: string }>("resolve_task_step_review", { stepRunId, resolution, note }),
 	readRunLog: (runId: string, stream: "stdout" | "stderr") => call<string>("read_run_log", { runId, stream }),
 	startDaemon: () => call<boolean>("start_daemon"),
 	stopDaemon: () => call<boolean>("stop_daemon"),
@@ -305,6 +473,18 @@ const res = isMacOS
 		call<{ success: boolean; id: string }>("upsert_personal_memory", { memory }),
 	deletePersonalMemory: (id: string) =>
 		call<{ success: boolean }>("delete_personal_memory", { id }),
+	getMemoryGraph: (options?: { limitEntities?: number; limitEdges?: number; limitLog?: number }) =>
+		call<MemoryGraphSnapshot>("get_memory_graph", options ?? {}),
+	deleteMemoryEdge: (edgeId: string) =>
+		call<{ success: boolean }>("delete_memory_edge", { edgeId }),
+	runMemorySleepConsolidation: () =>
+		call<SleepConsolidationResult>("run_memory_sleep_consolidation", {}),
+	recordProactiveHabitMemory: (input: { content: string; category?: string; appName?: string; host?: string; tags?: string[] }) =>
+		call<{ added: number; updated: number; edgesUpserted: number; memoryIds: string[] }>("record_proactive_habit_memory", input),
+	pruneSynthesizedSkills: () =>
+		call<{ ok: boolean; removed: number; kept: number; removedNames: string[] }>("prune_synthesized_skills", {}),
+	deleteMemorySkill: (name: string) =>
+		call<{ ok: boolean; deleted: boolean }>("delete_memory_skill", { name }),
 
 	listPersonalGoals: (status?: string, limit = 50) =>
 		call<{ goals: PersonalGoalRecord[] }>("list_personal_goals", { status, limit }),
@@ -316,6 +496,8 @@ const res = isMacOS
 		call<{ success: boolean }>("delete_personal_goal", { id }),
 	getTodayBriefing: () =>
 		call<TodayBriefing>("get_today_briefing"),
+	getTechFeed: (params?: { topic?: "all" | "ai-agent" | "ai" | "tech"; forceRefresh?: boolean; limit?: number }) =>
+		call<TechFeedResponse>("get_tech_feed", params),
 	listActionCards: (status?: string, limit = 50) =>
 		call<{ cards: ActionCardRecord[] }>("list_action_cards", { status, limit }),
 	dismissActionCard: (id: string) =>
@@ -326,15 +508,59 @@ const res = isMacOS
 	// 对话内多 agent 调度：@ 单个 / @所有人，回答写回当前对话的日志
 	conversationDispatch: (conversationId: string, text: string, mentions: { model: string; label: string }[]) =>
 		call<{ accepted: boolean }>("conversation_dispatch", { conversationId, text, mentions }),
+	superagentSubmit: (conversationId: string, text: string, cwd: string, profileId: "coding" | "review" | "auto" = "auto") =>
+		call<{ accepted: boolean; ticket: { id: string; title: string }; profileId?: "coding" | "review"; routeReason?: string }>("superagent_submit", { conversationId, text, cwd, profileId }),
+	listSuperagentWorkerProfiles: () => call<{ profiles: Array<{ id: "coding" | "review"; label: string; instruction: string }> }>("list_superagent_worker_profiles"),
+	saveSuperagentWorkerProfiles: (profiles: Partial<Record<"coding" | "review", { label: string; instruction: string }>>) =>
+		call<{ profiles: Array<{ id: "coding" | "review"; label: string; instruction: string }> }>("save_superagent_worker_profiles", { profiles }),
+	ackSuperagentNotification: (sequence: number, threadId: string) => call<{ acknowledged: boolean }>("ack_superagent_notification", { sequence, threadId }),
+	listSuperagentNotifications: (after = 0) => call<{ notifications: Array<{ sequence: number; threadId: string; payload: string; acknowledged: boolean }> }>("list_superagent_notifications", { after }),
+	manageSuperagentInput: (ticketId: string, text: string, inputId: string) => call<{ accepted: boolean }>("superagent_manage_input", { ticketId, text, inputId }),
+	closeSuperagentTicket: (ticketId: string) => call<{ success: boolean }>("superagent_close_ticket", { ticketId }),
+	listSuperagentEvaluations: () => call<{ evaluations: Array<{ id: string; threadId: string; source: string; state: string; result?: string | null; policyRevision: number }> }>("list_superagent_evaluations"),
+	reviewSuperagentEvaluation: (evalId: string, dismiss = false) => call<{ success: boolean }>("superagent_review_evaluation", { evalId, dismiss }),
+	superagentFollowUp: (conversationId: string, ticketId: string, text: string, inputId: string) =>
+		call<{ accepted: boolean; inputId: string; duplicate: boolean; input?: { state: string; result?: string | null } }>("superagent_follow_up", { conversationId, ticketId, text, inputId }),
+	listSuperagentTickets: (state?: string) =>
+		call<{ tickets: Array<{
+			ticket: { id: string; title: string; threadId: string; source: string; state: string; assignmentState: string; cwd?: string };
+			assignment?: { id: string; state: string; cwd: string; report?: string; taskId?: string; taskRunId?: string };
+			error?: string | null;
+			inputs?: Array<{ id: string; body: string; state: string; result?: string | null }>;
+			revision?: number;
+			progress?: { phase: string; message: string; status: string; updatedAt?: string } | null;
+			report?: { status: string; summary: string; question?: string | null } | null;
+		}> }>("list_superagent_tickets", { state }),
+	stopSuperagentTicket: (ticketId: string) =>
+		call<{ success: boolean; ticketId: string }>("stop_superagent_ticket", { ticketId }),
+
+	// 原生 swarm：协调者会话即 coordinator，成员是各自独立的会话，板上协作 + park/wake
+	swarmSnapshot: (sessionId: string) => call<SwarmSnapshot>("swarm_snapshot", { sessionId }),
+	swarmActivity: (sessionId: string) => call<SwarmActivitySnapshot>("swarm_activity", { sessionId }),
+	swarmStatus: (sessionId: string) =>
+		call<{ title: string; head: number; self: string; members: Array<{ name: string; role: string; phase: string; wakeMode: string; model: string | null; channels: string[]; conversationId: string; lastReadSeq: number; unread: number }> }>("swarm_status", { sessionId }),
+	swarmAdd: (sessionId: string, member: string, brief: string, extra: { model?: string; channels?: string[] } = {}) =>
+		call<{ name: string; conversationId: string; channels: string[]; briefSeq: number }>("swarm_add", { sessionId, member, brief, ...extra }, 2),
+	swarmKill: (sessionId: string, member: string) => call<{ name: string; killed: true }>("swarm_kill", { sessionId, member }),
+	swarmWorktrees: (sessionId: string) => call<{ worktrees: Record<string, SwarmWorktreeInfo> }>("swarm_worktrees", { sessionId }),
+	listSwarmAdoptions: (limit = 20) => call<{ adoptions: SwarmAdoption[] }>("swarm_adoptions", { limit }),
+	swarmAdopt: (sessionId: string, member: string) => call<{ ok: boolean; message: string }>("swarm_adopt", { sessionId, member }, 2),
+	swarmDiscard: (sessionId: string, member: string) => call<{ ok: boolean; message: string }>("swarm_discard", { sessionId, member }, 2),
+	swarmPost: (sessionId: string, text: string, channel?: string) =>
+		call<{ seq: number; agent: string; channel: string }>("swarm_post", { sessionId, text, ...(channel ? { channel } : {}) }),
+	swarmRead: (sessionId: string, options: { since?: number; channel?: string; limit?: number } = {}) =>
+		call<{ head: number; posts: Array<{ seq: number; agent: string; text: string; at: string; kind: string; channel?: string }> }>("swarm_read", { sessionId, ...options }),
 
 	// 让「个人层主动执行」真正穿透统一网关（受权限 / 预算 / 熔断约束）
-	executeThroughGateway: (context: string, action = "proactive:card", isReadOnly = true) =>
-		call<{ success: boolean; message: string; tokensUsed: number; durationMs: number }>(
+	executeThroughGateway: (context: string, action = "proactive:card", isReadOnly = true, sessionId?: string, executionId = crypto.randomUUID()) =>
+		call<{ success: boolean; message: string; tokensUsed: number; durationMs: number; executionId?: string; status?: string; mandateId?: string | null; duplicate?: boolean }>(
 			"execute_through_gateway",
 			{
 				request: {
+					executionId,
 					goalId: null,
 					action,
+					...(sessionId ? { sessionId } : {}),
 					priority: "normal",
 					context,
 					permission: isReadOnly ? "read_only" : "write",
@@ -343,12 +569,12 @@ const res = isMacOS
 					estimatedTokens: 2000,
 					constraint: {
 						timeoutMs: 60000,
-						memoryLimitMb: 0,
+						memoryLimitMb: 512,
 						retryBudget: 0,
 						concurrencyLimit: 3,
-						outputLimitBytes: 0,
+						outputLimitBytes: 4 * 1024 * 1024,
 						toolCallLimit: 15,
-						recursiveAgentDepth: 0,
+						recursiveAgentDepth: 2,
 						globalKillSwitch: false,
 					},
 				},
@@ -358,10 +584,48 @@ const res = isMacOS
 	// v1.1 Safety, Reliability & Gateway APIs
 	getSafetyStatus: () =>
 		call<SafetyStatus>("get_safety_status"),
+	setGlobalKillSwitch: (enabled: boolean) =>
+		call<{ enabled: boolean; abortedActions: number }>("set_global_kill_switch", { enabled }),
+	getCapabilitySecurityRecords: (limit = 100) =>
+		call<CapabilitySecurityRecords>("security_records", { limit }),
+	listGatewayExecutions: (limit = 20) =>
+		call<{ executions: GatewayExecutionHistoryRecord[] }>("list_gateway_executions", { limit }),
+	revokeCapabilityGrant: (grantId: string, reason?: string) =>
+		call<{ revoked: boolean }>("revoke_capability_grant", { grantId, ...(reason ? { reason } : {}) }),
+	recordWorldObservation: (observation: WorldObservationInput) =>
+		call<{ observationId: string; entityId: string; duplicate: boolean; revision: number }>("world_record_observation", { observation }),
+	getWorldEntity: (entityId: string) =>
+		call<WorldEntityRecord | null>("world_get_entity", { entityId }),
+	getWorkspaceWorldState: (workspace: string) =>
+		call<WorldEntityRecord | null>("world_get_workspace_state", { workspace }),
+	listWorkspaceWorldSummaries: (limit = 50) =>
+		call<WorkspaceWorldSummary[]>("world_list_workspace_summaries", { limit }),
+	getWorldLiveSnapshot: (options?: { refresh?: boolean; limit?: number }) =>
+		call<WorldLiveSnapshot>("world_get_live_snapshot", options ?? {}),
+	listWorldObservations: (options?: { entityId?: string; limit?: number }) =>
+		call<Record<string, unknown>[]>("world_list_observations", options ?? {}),
+	listWorldRetentionPolicies: () =>
+		call<WorldRetentionPolicy[]>("world_retention_list_policies"),
+	upsertWorldRetentionPolicy: (policy: Omit<WorldRetentionPolicy, "updatedAt">) =>
+		call<WorldRetentionPolicy>("world_retention_upsert_policy", { policy }),
+	deleteWorldRetentionPolicy: (entityType: string, authorizationScope: string) =>
+		call<{ deleted: boolean }>("world_retention_delete_policy", { entityType, authorizationScope }),
+	linkWorldIdentity: (input: { sourceNamespace: string; sourceKey: string; entityId: string; confidence?: number; evidenceObservationId?: string }) =>
+		call<{ linkId: string }>("world_link_identity", input),
+	revokeWorldIdentityLink: (linkId: string, reason?: string) =>
+		call<{ revoked: boolean }>("world_revoke_identity_link", { linkId, ...(reason ? { reason } : {}) }),
+	listRuntimeEvents: (limit = 100) =>
+		call<Record<string, unknown>[]>("list_runtime_events", { limit }),
+	listRuntimeTriggerRules: () =>
+		call<RuntimeTriggerRule[]>("runtime_trigger_list_rules"),
+	upsertRuntimeTriggerRule: (rule: RuntimeTriggerRule) =>
+		call<RuntimeTriggerRule>("runtime_trigger_upsert_rule", { rule }),
+	deleteRuntimeTriggerRule: (ruleId: string) =>
+		call<{ deleted: boolean }>("runtime_trigger_delete_rule", { ruleId }),
 	evaluateDecision: (metrics: Partial<DecisionMetrics>) =>
-		call<{ action: DiscreteDecisionAction; discreteAction: any; metrics: DecisionMetrics }>("evaluate_decision", { metrics }),
-	rollbackPreference: (id: string) =>
-		call<{ success: boolean; rolledBackId: string }>("rollback_preference", { id }),
+		call<{ action: DiscreteDecisionAction; discreteAction: DiscreteDecisionAction; metrics: DecisionMetrics }>("evaluate_decision", { metrics }),
+	rollbackPreference: (id: string, revisionId:string, version:string) =>
+		call<{ success: boolean; rolledBackId: string }>("rollback_preference", { id, revisionId, version }),
 	classifyUserReaction: (feedback: string, isRepetitive = false) =>
 		call<{ category: string }>("classify_user_reaction", { feedback, isRepetitive }),
 
@@ -402,14 +666,59 @@ const res = isMacOS
 			summary: string;
 			handbook: string;
 			rolloutSummaries: Array<{ slug: string; fileName: string; date: string; content: string }>;
-			skills: Array<{ name: string; content: string }>;
+			skills: Array<{
+				name: string;
+				content: string;
+				description?: string;
+				origin?: "curated" | "synthesized" | "custom";
+				synthesized?: boolean;
+			}>;
 			stats: { pending: number; running: number; completed: number; failed: number; unconsolidatedStage1: number };
 			recentJobs: any[];
 		}>("get_memory_hub", { cwd }),
 	saveMemoryHandbook: (content: string, cwd?: string) =>
 		call<{ ok: boolean }>("save_memory_handbook", { content, cwd }),
 	triggerMemoryConsolidation: (force = true) =>
-		call<{ ok: boolean }>("trigger_memory_consolidation", { force }),
+		call<{ ok: boolean; summaries?: number; skillsSynthesized?: number; skillsPruned?: number }>("trigger_memory_consolidation", { force, synthesizeSkills: force }),
+	harnessEvolveReadonly: (
+		task: string,
+		cwd: string,
+		scope = "general",
+		taskLabel = "read-only task",
+		evaluationCriteria?: { must_contain: string[]; must_not_contain: string[] },
+	) =>
+		call<{
+			experimentId: string;
+			scope: string;
+			state: "selected";
+			selectedId: string;
+			selectionReason?: string;
+			durationMs: number;
+			adoptionRequired: boolean;
+		}>("harness_evolve_readonly", { task, cwd, scope, taskLabel, evaluationCriteria }),
+	listHarnessExperiments: (scope?: string) =>
+		call<{ experiments: Array<Record<string, unknown>> }>("harness_experiments", { scope }),
+	getHarnessExperiment: (experimentId: string) =>
+		call<Record<string, unknown>>("harness_experiment", { experimentId }),
+	acceptHarnessSkill: (experimentId: string) =>
+		call<{ accepted: boolean; filePath: string }>("harness_accept", { experimentId }),
+	runHarnessBenchmark: (experimentId: string, manifestPath: string, cwd: string) =>
+		call<{
+			report: {
+				benchmark_id: string;
+				baseline_score: number;
+				candidate_score: number;
+				score_delta: number;
+				baseline_pass_rate: number;
+				candidate_pass_rate: number;
+				task_results: Array<{ task_id: string; baseline_score?: number; candidate_score?: number; baseline_passed?: boolean; candidate_passed?: boolean }>;
+			};
+			reportPath: string;
+		}>("harness_benchmark_run", { experimentId, manifestPath, cwd }),
+	listOfficialHarnessTasks: (config: Record<string, unknown>) =>
+		call<{ tasks: Array<{ id: string; domain: string }> }>("harness_official_tasks", { config }),
+	runOfficialHarnessBenchmark: (experimentId: string, taskId: string, config: Record<string, unknown>) =>
+		call<{ report: { outcomes: Array<{ variant: string; status: string; error?: string; score?: { normalized: number }; reports?: Array<[string, { normalized: number }]> }> }; reportPath: string }>("harness_official_run", { experimentId, taskId, config }),
 	listIntelligenceRuns: (cwd: string) => call<string[]>("list_intelligence_runs", { cwd }),
 	readIntelligenceRun: (cwd: string, runId: string) => call<string>("read_intelligence_run", { cwd, runId }),
 	stopInstance: (instanceId: string) => call<boolean>("stop_instance", { instanceId }),
@@ -428,28 +737,29 @@ const res = isMacOS
 		call<{ provider: string; type: string }>("provider_login", { instanceId, provider, authType }),
 	providerLogout: (instanceId: string, provider: string) => call<boolean>("provider_logout", { instanceId, provider }),
 	openExternal: (url: string) => call<boolean>("open_external", { url }),
+	listenOAuthCallback: (state: string) => call<boolean>("listen_oauth_callback", { state }),
 	getUserProfile: () => call<UserProfile>("get_user_profile"),
 	saveUserProfile: (profile: Partial<UserProfile>) => call<UserProfile>("save_user_profile", profile),
 	getVisionFallback: () => call<VisionFallbackConfig>("get_vision_fallback"),
 	getVisionFallbackModels: () => call<VisionFallbackModel[]>("get_vision_fallback_models"),
 	configureVisionFallback: async (input: { apiKey?: string; enabled: boolean; model?: string }) => {
 		const result = await call<VisionFallbackConfig>("configure_vision_fallback", input);
-		window.dispatchEvent(new Event("openpi:model-providers-changed"));
+		window.dispatchEvent(new Event("aether:model-providers-changed"));
 		return result;
 	},
 	saveModelProvider: async (providerId: string, config: ModelProviderConfig) => {
 		const result = await call<boolean>("save_model_provider", { providerId, config });
-		window.dispatchEvent(new Event("openpi:model-providers-changed"));
+		window.dispatchEvent(new Event("aether:model-providers-changed"));
 		return result;
 	},
 	deleteModelProvider: async (providerId: string) => {
 		const result = await call<boolean>("delete_model_provider", { providerId });
-		window.dispatchEvent(new Event("openpi:model-providers-changed"));
+		window.dispatchEvent(new Event("aether:model-providers-changed"));
 		return result;
 	},
 	fetchProviderRemoteModels: async (input: { providerId?: string; baseUrl?: string; apiKey?: string }) => {
 		const result = await call<{ success: boolean; count: number; models: any[] }>("fetch_provider_remote_models", input);
-		window.dispatchEvent(new Event("openpi:model-providers-changed"));
+		window.dispatchEvent(new Event("aether:model-providers-changed"));
 		return result;
 	},
 	pingModelProvider: (
@@ -478,10 +788,13 @@ const res = isMacOS
 		call<boolean>("notify_task_completed", opts),
 	setNativeTheme: (theme: "system" | "dark" | "light", flavor?: string) =>
 		call<boolean>("set_native_theme", { theme, flavor }),
+	getPetWindowState: () => call<boolean>("get_pet_window_state").catch(() => false),
+	setPetWindowVisible: (visible: boolean) =>
+		call<boolean>(visible ? "show_pet_window" : "hide_pet_window"),
 	getAppSettings: () => call<AppSettings>("get_app_settings"),
 	updateAppSettings: async (patch: Partial<AppSettings>) => {
 		const result = await call<AppSettings>("update_app_settings", patch);
-		window.dispatchEvent(new Event("openpi:app-settings-changed"));
+		window.dispatchEvent(new Event("aether:app-settings-changed"));
 		return result;
 	},
 	// Git operations
@@ -655,10 +968,9 @@ const res = isMacOS
 	lanSetEnabled: (enabled: boolean) => call<LanStatus>("lan_set_enabled", { enabled }),
 	lanRevokeDevices: () => call<{ revoked: boolean }>("lan_revoke_devices"),
 
-	// ── Agent backend (pi / codex / native) ─────────────────────────────────
-	agentBackendStatus: () => call<AgentBackendStatus>("agent_backend_status"),
-	agentBackendSet: (backend: string) =>
-		call<AgentBackendStatus>("agent_backend_set", { backend }),
+	jevRespondConfirmation: (sessionId: string, requestId: string, approved: boolean, remember = false) =>
+		call<JevConfirmationResponse>("jev_respond_confirmation", { sessionId, requestId, approved, remember }),
+	clearRememberedToolApprovals: () => call<{ cleared: number }>("clear_remembered_tool_approvals"),
 
 	// ── Kernel Runtime Hot-Update & Diagnostics ──────────────────────────────
 	getRuntimeInfo: () => call<RuntimeInfo>("runtime_get_info"),
@@ -715,6 +1027,19 @@ export interface JevBlockRecord {
 	risk: number;
 }
 
+export interface JevAuditEvent {
+	eventId: string;
+	timestamp: number;
+	backend?: string;
+	sessionId?: string;
+	toolCallId?: string;
+	toolName?: string;
+	action: string;
+	subject: string;
+	reason: string;
+	risk: number;
+}
+
 export interface JevDreamRecord {
 	timestamp: number;
 	sessionsEvaluated: number;
@@ -732,17 +1057,26 @@ export interface JevDreamRecord {
 export interface JevTelemetry {
 	blockedCommands: number;
 	userConfirmedCommands: number;
+	confirmationRequests: number;
 	autoPatchedCommands: number;
 	secretsRedacted: number;
 	estimatedTokensSaved: number;
 	loopBreaks: number;
 	recentBlocks: JevBlockRecord[];
+	auditEvents: JevAuditEvent[];
 	recentDreams: JevDreamRecord[];
 }
 
 export interface JevDreamerResult {
 	status: "success" | "skipped";
+	reason?: string;
+	message?: string;
+	cooldown_remaining_secs?: number;
 	sessions_evaluated: number;
+	search_method?: "deterministic_grid";
+	tested_beta_candidates?: number;
+	search_resolution?: number;
+	reward_aggregation?: "equal_mean_per_session";
 	cache_hits?: number;
 	cache_misses?: number;
 	total_nodes_replayed: number;
@@ -762,6 +1096,10 @@ export interface JevDreamerResult {
 export interface JevDreamerStatus {
 	enabled: boolean;
 	optimal_beta: number;
+	last_dream_time_ms?: number | null;
+	search_method?: "deterministic_grid";
+	search_candidates?: number;
+	search_resolution?: number;
 	loop_breaker_threshold?: number;
 	contextual_betas?: Record<string, number>;
 	last_metrics?: {
@@ -779,6 +1117,23 @@ export interface JevStatus {
 	status: "Ready" | "WarmingUp" | "Degraded";
 	engine: string;
 	ready: boolean;
+	modelLoaded?: boolean;
+	policy?: {
+		defenseMode: "bypass" | "strict" | "confirm_all" | "token_saver";
+		safetyGate: boolean;
+		leakHunter: boolean;
+		tokenCompressor: boolean;
+		loopBreaker: boolean;
+		stopDecider: boolean;
+		source: string;
+		reload: "live";
+	};
+	coverage?: {
+		contractVersion: number;
+		native: boolean;
+		pi: boolean;
+		piDurable: boolean;
+	};
 	telemetry?: JevTelemetry;
 }
 
@@ -819,6 +1174,28 @@ export interface RuntimeUpdateCheckResult {
 	assetName?: string;
 	assetUrl?: string;
 	assetSize?: number;
+}
+
+export type TechFeedCategory = "ai-agent" | "ai" | "tech";
+export type TechFeedTopic = "all" | TechFeedCategory;
+
+export interface TechFeedItem {
+	id: string;
+	title: string;
+	url: string;
+	source: string;
+	category: TechFeedCategory;
+	publishedAt: string;
+	score?: number;
+	commentsCount?: number;
+	summary?: string;
+}
+
+export interface TechFeedResponse {
+	items: TechFeedItem[];
+	fetchedAt: string;
+	sources: string[];
+	partialError?: string;
 }
 
 export interface RuntimeUpdateProgress {
