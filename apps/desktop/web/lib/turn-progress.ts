@@ -110,6 +110,17 @@ export function isDuplicateTurnSettlement(turnKey: unknown, lastSettledTurnKey?:
 	return typeof turnKey === "string" && turnKey.length > 0 && turnKey === lastSettledTurnKey;
 }
 
+/**
+ * A settlement event can be lost, so a marked instance is reconciled against the
+ * daemon's own run state. Two consecutive "not streaming" snapshots settle it: a
+ * single one can be read before the daemon registers the turn.
+ */
+export function reconcileStaleTurnStreak(previousMisses: number | undefined, isStreaming: boolean): { misses: number; settle: boolean } {
+	if (isStreaming) return { misses: 0, settle: false };
+	const misses = (previousMisses ?? 0) + 1;
+	return { misses, settle: misses >= 2 };
+}
+
 export function reduceTurnProgress(
 	current: TurnProgress | undefined,
 	event: TurnProgressEvent,

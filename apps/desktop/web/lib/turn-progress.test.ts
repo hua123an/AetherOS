@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { initialTurnProgress, isDuplicateTurnSettlement, reduceTurnProgress, shouldDismissInterruptedStreamError, terminalTurnNotice, toolLabel, type TurnProgress } from "./turn-progress";
+import { initialTurnProgress, isDuplicateTurnSettlement, reconcileStaleTurnStreak, reduceTurnProgress, shouldDismissInterruptedStreamError, terminalTurnNotice, toolLabel, type TurnProgress } from "./turn-progress";
 
 describe("turn progress", () => {
 	it("keeps interrupted and failed turn reasons available after progress settles", () => {
@@ -196,5 +196,15 @@ describe("turn progress", () => {
 		progress = reduceTurnProgress(progress, { instanceId: "one", type: "turn_guard", toolCalls: 160, message: "已达工具调用预算（160），正在生成最终汇报" }, 2_000);
 		expect(progress?.guardMessage).toContain("最终汇报");
 		expect(reduceTurnProgress(progress, { instanceId: "one", type: "agent_settled" }, 3_000)).toBeUndefined();
+	});
+
+	it("settles a marked instance only after two missing-run snapshots", () => {
+		// A turn the daemon still runs resets the streak, so a first send is never settled early.
+		expect(reconcileStaleTurnStreak(undefined, true)).toEqual({ misses: 0, settle: false });
+		expect(reconcileStaleTurnStreak(3, true)).toEqual({ misses: 0, settle: false });
+		// One snapshot without a run is not proof; the second settles the turn.
+		expect(reconcileStaleTurnStreak(undefined, false)).toEqual({ misses: 1, settle: false });
+		expect(reconcileStaleTurnStreak(1, false)).toEqual({ misses: 2, settle: true });
+		expect(reconcileStaleTurnStreak(2, false)).toEqual({ misses: 3, settle: true });
 	});
 });

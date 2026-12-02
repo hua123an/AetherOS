@@ -7,7 +7,7 @@ function failedCall(guard, event) {
 }
 
 test("Pi run governance enforces tool, token, and repeated-action budgets", async () => {
-	const { createRunGovernance, interactiveRunBudget, enforceHardRunLimits } = await import("../dist/agent/run-governance.js");
+	const { createRunGovernance, interactiveRunBudget, enforceHardRunLimits, INTERACTIVE_RUN_MS } = await import("../dist/agent/run-governance.js");
 	const interactive = createRunGovernance(interactiveRunBudget({}));
 	assert.equal(interactive.observe({ type: "message_end", message: { role: "assistant", usage: { totalTokens: 32_993 } } }), undefined);
 	assert.equal(interactive.observe({ type: "tool_execution_start", toolName: "read", args: { path: "project" } }), undefined, "a long input context must allow the requested tool to execute");
@@ -15,9 +15,10 @@ test("Pi run governance enforces tool, token, and repeated-action budgets", asyn
 	assert.equal(interactiveRunBudget({ turnToolBudget: 0 }).maxToolCalls, 1000);
 	assert.equal(interactiveRunBudget({ turnToolBudget: 12, turnTimeBudgetSecs: 60 }).maxToolCalls, 12);
 	assert.equal(interactiveRunBudget({ turnTimeBudgetSecs: 60 }).maxDurationMs, 60_000);
-	assert.equal(interactiveRunBudget({ turnTimeBudgetSecs: 0 }).maxDurationMs, 600_000);
+	assert.equal(interactiveRunBudget({ turnTimeBudgetSecs: 0 }).maxDurationMs, INTERACTIVE_RUN_MS, "an unset interactive budget means the interactive ceiling, not the background default");
 	assert.equal(interactiveRunBudget({ turnToolBudget: 10000, turnTimeBudgetSecs: 3600 }).maxToolCalls, 1000);
-	assert.equal(interactiveRunBudget({ turnToolBudget: 100, turnTimeBudgetSecs: 3600 }).maxDurationMs, 600_000);
+	assert.equal(interactiveRunBudget({ turnToolBudget: 100, turnTimeBudgetSecs: 3600 }).maxDurationMs, 3_600_000, "a configured interactive budget above the old 10 minute cap is honoured");
+	assert.equal(interactiveRunBudget({ turnTimeBudgetSecs: 99_999_999 }).maxDurationMs, INTERACTIVE_RUN_MS, "and still stops at the interactive ceiling");
 	assert.deepEqual(enforceHardRunLimits({ maxToolCalls: 5000, maxDurationMs: 3_600_000, maxTotalTokens: 120_000 }, 160), { maxToolCalls: 160, maxDurationMs: 600_000, maxTotalTokens: 30_000 });
 	assert.deepEqual(enforceHardRunLimits({ maxToolCalls: undefined, maxDurationMs: undefined }, 15), { maxToolCalls: 15, maxDurationMs: 600_000 });
 	assert.throws(() => createRunGovernance({ maxToolCalls: 0 }), /positive finite number/);

@@ -51,7 +51,9 @@ export interface ReviewerSettings {
 }
 
 export const DEFAULT_TURN_TOOL_BUDGET = 160;
-export const DEFAULT_TURN_TIME_BUDGET_SECS = 600;
+/** Zero means "the interactive ceiling"; the daemon holds the actual cap. */
+export const DEFAULT_TURN_TIME_BUDGET_SECS = 0;
+export const MAX_TURN_TIME_BUDGET_SECS = 6 * 60 * 60;
 
 export interface AppSettings {
 	piPermissionMode?: "bypass" | "workspace";

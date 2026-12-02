@@ -13,7 +13,7 @@ import {
 	Sparkles,
 	Zap,
 } from "../../../../icons";
-import { DEFAULT_TURN_TIME_BUDGET_SECS, DEFAULT_TURN_TOOL_BUDGET, type AppSettings } from "../../../../../lib/app-types";
+import { DEFAULT_TURN_TIME_BUDGET_SECS, DEFAULT_TURN_TOOL_BUDGET, MAX_TURN_TIME_BUDGET_SECS, type AppSettings } from "../../../../../lib/app-types";
 
 interface SecurityTabProps {
 	instanceId?: string;
@@ -85,7 +85,7 @@ export const SecurityTab: FC<SecurityTabProps> = () => {
 			const effectivePolicy = status?.policy ?? s.jev;
 			setSettings({ ...s, jev: effectivePolicy });
 			setTurnToolBudget(Number.isSafeInteger(s.turnToolBudget) && (s.turnToolBudget ?? -1) >= 0 ? Math.min(s.turnToolBudget!, DEFAULT_TURN_TOOL_BUDGET) : DEFAULT_TURN_TOOL_BUDGET);
-			setTurnTimeBudgetSecs(Number.isSafeInteger(s.turnTimeBudgetSecs) && (s.turnTimeBudgetSecs ?? -1) >= 0 ? Math.min(s.turnTimeBudgetSecs!, 600) : DEFAULT_TURN_TIME_BUDGET_SECS);
+			setTurnTimeBudgetSecs(Number.isSafeInteger(s.turnTimeBudgetSecs) && (s.turnTimeBudgetSecs ?? -1) >= 0 ? Math.min(s.turnTimeBudgetSecs!, MAX_TURN_TIME_BUDGET_SECS) : DEFAULT_TURN_TIME_BUDGET_SECS);
 			if (dStatus) {
 				setDreamerStatus(dStatus);
 			}
@@ -354,19 +354,19 @@ export const SecurityTab: FC<SecurityTabProps> = () => {
 					<div className="setting-item-row">
 						<div className="setting-item-meta">
 							<strong>每轮最长运行时间（秒）</strong>
-							<span>0 使用系统上限（10 分钟）。达到时限后停止执行并显示原因；单轮始终有硬时限。保存后从下一轮生效。</span>
+							<span>0 使用系统上限（6 小时）。达到时限后停止执行并显示原因；单轮始终有硬时限。保存后从下一轮生效。</span>
 						</div>
 						<input
 							aria-label="每轮最长运行时间（秒）"
 							type="number"
 							min={0}
-							max={600}
+							max={MAX_TURN_TIME_BUDGET_SECS}
 							step={60}
 							value={turnTimeBudgetSecs}
 							disabled={loading || saving}
 							onChange={(event) => {
 								const value = event.currentTarget.valueAsNumber;
-								if (Number.isSafeInteger(value) && value >= 0 && value <= 600) setTurnTimeBudgetSecs(value);
+								if (Number.isSafeInteger(value) && value >= 0 && value <= MAX_TURN_TIME_BUDGET_SECS) setTurnTimeBudgetSecs(value);
 							}}
 							style={{ width: 112, flexShrink: 0, padding: "8px 10px", border: "1px solid var(--border-subtle)", borderRadius: 8, background: "var(--bg-subtle, transparent)", color: "var(--text-primary)" }}
 						/>
@@ -408,7 +408,7 @@ export const SecurityTab: FC<SecurityTabProps> = () => {
 							style={{ padding: "14px", textAlign: "left", borderRadius: "8px", border: "1px solid var(--border-subtle)" }}
 							onClick={() => { setDefenseMode("bypass"); void handleSave({ piPermissionMode: "bypass", jev: { defenseMode: "bypass", safetyGate, leakHunter, tokenCompressor, loopBreaker, stopDecider } }); }}>
 							<strong>按风险确认 · 默认</strong>
-							<p>项目内操作和评分 ≤ 0.6 的操作直接执行。磁盘、系统及项目外数据的破坏性操作弹窗确认。</p>
+							<p>仅可能损坏操作系统、磁盘或关键账户配置的操作需要本次确认。普通命令、项目修改、Git 推送和软件包操作直接执行。</p>
 						</button>
 						<button
 							type="button"

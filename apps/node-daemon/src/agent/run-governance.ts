@@ -38,12 +38,13 @@ export function enforceHardRunLimits(budget: PiRunBudget, maxToolCalls = DEFAULT
 	return { ...budget, maxToolCalls: Math.min(toolCap, requestedTools), maxDurationMs: Math.min(maxDurationMs, requestedMs), ...(requestedTokens === undefined ? {} : { maxTotalTokens: Math.min(maxTokens, requestedTokens) }) };
 }
 
-/** Interactive settings may lower these limits; zero restores the finite system defaults. */
+/** Interactive settings may lower these limits; zero restores the interactive ceiling. */
 export function interactiveRunBudget(settings: { turnToolBudget?: unknown; turnTimeBudgetSecs?: unknown }): PiRunBudget {
 	const configuredTools = typeof settings.turnToolBudget === "number" && Number.isFinite(settings.turnToolBudget) && settings.turnToolBudget >= 0 ? Math.trunc(settings.turnToolBudget) : MAX_INTERACTIVE_TOOL_CALLS;
 	const tools = configuredTools === 0 ? MAX_INTERACTIVE_TOOL_CALLS : Math.min(configuredTools, MAX_INTERACTIVE_TOOL_CALLS);
 	const configuredSeconds = typeof settings.turnTimeBudgetSecs === "number" && Number.isFinite(settings.turnTimeBudgetSecs) && settings.turnTimeBudgetSecs >= 0 ? settings.turnTimeBudgetSecs : 0;
-	const seconds = configuredSeconds === 0 ? DEFAULT_PI_RUN_BUDGET.maxDurationMs / 1000 : Math.min(configuredSeconds, DEFAULT_PI_RUN_BUDGET.maxDurationMs / 1000);
+	const ceilingSeconds = INTERACTIVE_RUN_MS / 1000;
+	const seconds = configuredSeconds === 0 ? ceilingSeconds : Math.min(configuredSeconds, ceilingSeconds);
 	return {
 		maxToolCalls: tools,
 		maxDurationMs: seconds * 1000,
