@@ -38,7 +38,7 @@ import {
 	EmptyConversationWorkbench,
 	TurnChangedFilesDrawer,
 } from "./message-workbench-controls";
-import { AgentActionChain } from "../workspace/action-chain";
+import { AgentActionChain, ExecutionGroupDetails } from "../workspace/action-chain";
 import { ReasoningBlock } from "../workspace/reasoning-block";
 import { TurnProgressRow } from "../workspace/turn-progress-row";
 
@@ -499,17 +499,21 @@ export function LivingStageView({
 			{/* 4. Behind-the-Scenes Actions & Changed Files */}
 			{(activeScene.hasActions || (isLatestScene && runningTools.length > 0)) && (
 				<div className="ls-backstage">
-					<details className="chat-execution-group">
-						<summary>
-							<Search size={13} />
-							<span>
-								{isSceneStreaming
-									? "幕后正在操作…"
-									: `幕后执行了 ${activeActions.length} 步操作`}
-								{activeActions.some((a) => a.isError) ? " · 有失败" : ""}
-							</span>
-							<ChevronDown size={12} />
-						</summary>
+					<ExecutionGroupDetails
+						isLive={isSceneStreaming}
+						summary={
+							<>
+								<Search size={13} />
+								<span>
+									{isSceneStreaming
+										? "幕后正在操作…"
+										: `幕后执行了 ${activeActions.length} 步操作`}
+									{activeActions.some((a) => a.isError) ? " · 有失败" : ""}
+								</span>
+								<ChevronDown size={12} />
+							</>
+						}
+					>
 						{activeScene.actionReasonings.length > 0 && (
 							<ReasoningBlock
 								reasoning={activeScene.actionReasonings.join("\n\n")}
@@ -523,7 +527,7 @@ export function LivingStageView({
 							isWorking={isSceneStreaming}
 							workspaceCwd={workspace}
 						/>
-					</details>
+					</ExecutionGroupDetails>
 					{activeActions.length > 0 && (
 						<TurnChangedFilesDrawer
 							actions={activeActions}

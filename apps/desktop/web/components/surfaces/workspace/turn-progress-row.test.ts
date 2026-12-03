@@ -36,6 +36,18 @@ describe("TurnProgressRow", () => {
 		expect(html).toContain("本轮已执行 40 次工具调用，Agent 正在收敛");
 	});
 
+	it("shows the concrete stage label on non-tool stages so users know what is happening", () => {
+		const progress = {
+			...initialTurnProgress("one", Date.now() - 15_000),
+			stage: "thinking" as const,
+			label: "结合执行结果深入思考中…",
+			lastEventAt: Date.now() - 1_000,
+		};
+		const html = renderToStaticMarkup(createElement(TurnProgressRow, { progress, isWorking: true }));
+		expect(html).toContain("Illuminating...");
+		expect(html).toContain("结合执行结果深入思考中…");
+	});
+
 	it("renders nothing when there is no turn in flight", () => {
 		expect(renderToStaticMarkup(createElement(TurnProgressRow, {}))).toBe("");
 	});

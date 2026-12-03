@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { ConversationSnapshot } from "../types";
-import { appendStreamingMessageTextDelta, restoreStreamingMessage, updateStreamingMessageText } from "./streaming-snapshot";
+import {
+	appendStreamingMessageTextDelta,
+	createEmptyConversationSnapshot,
+	restoreStreamingMessage,
+	shouldKeepLocalStreamingAssistant,
+	updateStreamingMessageText,
+} from "./streaming-snapshot";
 
 const baseConversation = {
 	instance: { id: "session-1" },
@@ -165,5 +171,43 @@ describe("updateStreamingMessageText", () => {
 		expect(continued?.messages[2].content).toEqual([
 			{ type: "text", text: "prefix from daemon next chunk only" },
 		]);
+	});
+});
+
+describe("createEmptyConversationSnapshot & shouldKeepLocalStreamingAssistant", () => {
+	it("accepts first-turn text deltas immediately on a freshly created conversation", () => {
+		const seeded = createEmptyConversationSnapshot(
+			{
+				id: "session-new",
+				status: "online",
+				mode: "code",
+				cwd: "/repo",
+				sessionId: "session-new",
+			},
+			{ isStreaming: true },
+		);
+
+		const streamed = appendStreamingMessageTextDelta(seeded, "session-new", "turn-1", "Hello", "Hello");
+		expect(streamed?.state.isStreaming).toBe(true);
+		expect(streamed?.messages).toHaveLength(1);
+		expect(streamed?.messages[0]).toMatchObject({
+			role: "assistant",
+			entryId: "aether-live:session-new:turn-1",
+			content: [{ type: "text", text: "Hello" }],
+		});
+	});
+
+	it("preserves in-flight toolCall blocks when a lagging poll has not persisted them yet", () => {
+		const localAssistant = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "ls -la" } }],
+		};
+		const laggingPollAssistant = {
+			role: "assistant",
+			content: [],
+		};
+
+		expect(shouldKeepLocalStreamingAssistant(localAssistant, laggingPollAssistant)).toBe(true);
+		expect(shouldKeepLocalStreamingAssistant(laggingPollAssistant, localAssistant)).toBe(false);
 	});
 });

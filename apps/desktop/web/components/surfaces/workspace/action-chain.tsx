@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { MiniDiffView } from "../../diff-viewer";
 import {
 	AlertCircle,
@@ -27,6 +27,38 @@ import {
 } from "../../../lib/helpers";
 import type { RunningTool } from "../../../types";
 
+/**
+ * Execution details stay expanded while the turn is actively thinking or
+ * running tools (Pi CLI parity), then fold back neatly once settled unless
+ * the user manually toggled them.
+ */
+export function ExecutionGroupDetails({
+	isLive = false,
+	summary,
+	children,
+}: {
+	isLive?: boolean;
+	summary: ReactNode;
+	children?: ReactNode;
+}) {
+	const [userOpen, setUserOpen] = useState<boolean | undefined>(undefined);
+	const isOpen = userOpen ?? isLive;
+	return (
+		<details className="chat-execution-group" open={isOpen}>
+			<summary
+				onClick={(event) => {
+					event.preventDefault();
+					const nextOpen = !isOpen;
+					setUserOpen(nextOpen === isLive ? undefined : nextOpen);
+				}}
+			>
+				{summary}
+			</summary>
+			{children}
+		</details>
+	);
+}
+
 export function AgentActionChain({
 	actions,
 	runningTools = [],
@@ -54,8 +86,8 @@ export function AgentActionChain({
 	}, [isWorking, runningTools.length]);
 
 
-	const toggleOutput = (id: string) => {
-		setExpandedOutputs((prev) => ({ ...prev, [id]: !prev[id] }));
+	const toggleOutput = (id: string, currentOpen: boolean) => {
+		setExpandedOutputs((prev) => ({ ...prev, [id]: !currentOpen }));
 	};
 
 	const copyText = async (key: string, text: string) => {
@@ -127,7 +159,7 @@ export function AgentActionChain({
 						const isCurrentlyRunning = Boolean(matchedTool && isWorking);
 						const liveOutput = matchedTool ? getRunningToolOutput(matchedTool) : undefined;
 						const effectiveOutput = liveOutput || item.output;
-						const isOutputOpen = Boolean(expandedOutputs[key]);
+						const isOutputOpen = expandedOutputs[key] ?? Boolean(isCurrentlyRunning && liveOutput);
 
 						const seconds = matchedTool
 							? Math.max(0, Math.floor((now - matchedTool.startedAt) / 1_000))
@@ -172,7 +204,7 @@ export function AgentActionChain({
 							<div className="trajectory-item" key={key}>
 								<div
 									className="trajectory-item-line"
-									onClick={() => effectiveOutput && toggleOutput(key)}
+									onClick={() => effectiveOutput && toggleOutput(key, isOutputOpen)}
 									style={{ cursor: effectiveOutput ? "pointer" : "default" }}
 								>
 									<span className="trajectory-verb">{item.verb || "Called"}</span>

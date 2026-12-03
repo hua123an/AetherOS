@@ -220,7 +220,7 @@ import { TextShimmer } from "@/components/ui/notchset/text-shimmer";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "../../ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "../../ui/popover";
 import type { DeleteProjectTarget } from "../dialogs/delete-project-dialog";
-import { AgentActionChain } from "./action-chain";
+import { AgentActionChain, ExecutionGroupDetails } from "./action-chain";
 import type { AppMode } from "./mode-tab-bar";
 import { ReasoningBlock } from "./reasoning-block";
 import { TurnProgressRow } from "./turn-progress-row";
@@ -3024,9 +3024,25 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 								return (
 									<div className="reference-message-row actions" key={item.id}>
 										<div className="reference-activity-chain-wrap">
-											<details className="chat-execution-group">
-											<summary><Search size={13} /><span>{isWorking && isLatestActions ? "正在处理" : item.actions.length > 0 ? `已${activityLabels}` : "思考过程"}{item.actions.some(action => action.isError) ? " · 有失败" : ""}</span><ChevronDown size={12} /></summary>
-											{item.reasoning.length > 0 && <ReasoningBlock reasoning={item.reasoning.join("\n\n")} />}
+											<ExecutionGroupDetails
+												isLive={isWorking && isLatestActions}
+												summary={
+													<>
+														<Search size={13} />
+														<span>
+															{isWorking && isLatestActions ? "正在处理" : item.actions.length > 0 ? `已${activityLabels}` : "思考过程"}
+															{item.actions.some(action => action.isError) ? " · 有失败" : ""}
+														</span>
+														<ChevronDown size={12} />
+													</>
+												}
+											>
+											{item.reasoning.length > 0 && (
+												<ReasoningBlock
+													reasoning={item.reasoning.join("\n\n")}
+													isWorking={isWorking && isLatestActions}
+												/>
+											)}
 											
 											{(item.actions.length > 0 || (isLatestActions && isWorking && runningTools.length > 0)) && (
 												<AgentActionChain
@@ -3037,7 +3053,7 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 													workspaceCwd={workspace}
 												/>
 											)}
-											</details>
+											</ExecutionGroupDetails>
 											{item.actions.length > 0 && (
 												<TurnChangedFilesDrawer
 													actions={item.actions}
@@ -3206,6 +3222,7 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 							!(feedItems.length > 0 && feedItems[feedItems.length - 1].kind === "actions") && (
 								<div className="reference-activity-chain-wrap">
 									<AgentActionChain
+										defaultOpen
 										actions={[]}
 										runningTools={runningTools}
 										isWorking={isWorking}
