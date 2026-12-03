@@ -7,7 +7,13 @@ const subscribe = (channel: string, handler: Handler): (() => void) => {
 	};
 	ipcRenderer.on("aether:event", wrapped);
 	ipcRenderer.send("aether:listen", channel);
-	return () => { ipcRenderer.removeListener("aether:event", wrapped); ipcRenderer.send("aether:unlisten", channel); };
+	let disposed = false;
+	return () => {
+		if (disposed) return;
+		disposed = true;
+		ipcRenderer.removeListener("aether:event", wrapped);
+		ipcRenderer.send("aether:unlisten", channel);
+	};
 };
 
 contextBridge.exposeInMainWorld("aether", {
