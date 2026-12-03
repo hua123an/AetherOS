@@ -12,6 +12,7 @@ import { statfs } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import mammoth from "mammoth";
 import { createDaemonSupervisor } from "./daemon-supervisor.js";
+import { WindowChannelRegistry } from "./ipc-listeners.js";
 import {
 	KERNEL_PROTOCOL_VERSION,
 	getKernelRuntimeInfo,
@@ -95,7 +96,8 @@ const eventChannels = new Set([
 	"aether:composer-prefill", "aether:send-message", "aether:autopilot-event", "aether:runtime-update-progress",
 	"aether:oauth-callback", "aether:island-state", "aether:pet-state", "aether:theme-sync",
 ]);
-const listeners = new Map<number, Set<string>>();
+const listeners = new WindowChannelRegistry();
+const registeredListenerSenders = new Set<number>();
 const conversationSockets = new Map<string, Socket>();
 const subscriptionAcks = new Map<string, Promise<boolean>>();
 let globalStreamTimer: NodeJS.Timeout | undefined;
@@ -954,13 +956,13 @@ function broadcast(channel: string, payload: unknown): void {
 	if (!eventChannels.has(channel)) return;
 	let delivered = 0;
 	for (const window of BrowserWindow.getAllWindows()) {
-		if (listeners.get(window.webContents.id)?.has(channel)) {
+		if (listeners.has(window.webContents.id, channel)) {
 			window.webContents.send("aether:event", { channel, payload });
 			delivered += 1;
 		}
 	}
 	if (channel === "aether:conversation-event") {
-		traceDaemonEvent("broadcast", "windows", BrowserWindow.getAllWindows().length, "delivered", delivered, "listeners", [...listeners.values()].map((set) => set.size).join(","));
+		traceDaemonEvent("broadcast", "windows", BrowserWindow.getAllWindows().length, "delivered", delivered, "listeners", listeners.summary());
 	}
 }
 
@@ -2984,7 +2986,15 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 });
 ipcMain.on("aether:listen", (event: IpcMainEvent, channel: string) => {
 	if (!eventChannels.has(channel)) return;
-	const set = listeners.get(event.sender.id) ?? new Set<string>(); set.add(channel); listeners.set(event.sender.id, set);
+	const senderId = event.sender.id;
+	if (!registeredListenerSenders.has(senderId)) {
+		registeredListenerSenders.add(senderId);
+		event.sender.once("destroyed", () => {
+			registeredListenerSenders.delete(senderId);
+			listeners.clearSender(senderId);
+		});
+	}
+	listeners.add(senderId, channel);
 	if (channel === "aether:conversation-event" && !IS_PET_COMPANION_PROCESS) {
 		// The daemon can deliver a pending approval before React has registered its
 		// listener. Keep it in the main process and replay it directly when the
@@ -3000,7 +3010,9 @@ ipcMain.on("aether:listen", (event: IpcMainEvent, channel: string) => {
 		event.sender.send("aether:event", { channel, payload: nativeTheme.shouldUseDarkColors ? "dark" : "light" });
 	}
 });
-ipcMain.on("aether:unlisten", (event: IpcMainEvent, channel: string) => listeners.get(event.sender.id)?.delete(channel));
+ipcMain.on("aether:unlisten", (event: IpcMainEvent, channel: string) => {
+	listeners.remove(event.sender.id, channel);
+});
 ipcMain.on("aether:emit", (_event, channel: string, payload: unknown) => {
 	if (channel === "aether:select-conversation") {
 		const selected = typeof payload === "string" ? payload : (payload as { instanceId?: string } | null)?.instanceId;
