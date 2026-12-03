@@ -3,7 +3,7 @@ import { classifyPiFailure, piFailureSummary } from "./failure-diagnostics.js";
 import { readVisionFallback } from "../conversation-config.js";
 import { mkdir } from "node:fs/promises";
 import { realpathSync, readdirSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import {
@@ -29,7 +29,7 @@ import type { ImageContent, Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { assertNodeWritesEnabled, dataDir } from "../paths.js";
 import { loadAetherPiModelConfig } from "./model-config.js";
-import { completeWithAetherModel, registerAetherProviders } from "./pi-completion.js";
+import { completeWithAetherModel, fingerprintAetherModelConfig, registerAetherProviders } from "./pi-completion.js";
 import { finishActivity, recordActivity } from "./activity.js";
 import { createPiCodingCapabilityTools, type JevApprovalHandler, requestCapabilityApproval, wrapWorkspaceReadCapabilities } from "./capability-gateway.js";
 import { createSystemMemoryTools } from "./system-tools.js";
@@ -56,7 +56,7 @@ import { beginForegroundTurn } from "./foreground-turn.js";
 import { finishAutonomousAction, finishPiRunBudget, piWorkerCapacityError, registerKillSwitchHandler, reserveAutonomousAction, reservePiRunBudget, type PiUsageCategory } from "../safety-ops.js";
 import { listCachedPiExtensionCommands, loadIsolatedPiExtensions } from "./extension-host.js";
 import { getDisabledSkillNames, resolveInstalledPackageSkillDirs } from "../capability-ops.js";
-import { listPendingPiWorkerUiRequests, runPiTurnInWorker, respondToPiWorkerUi } from "./pi-worker-host.js";
+import { listPendingPiWorkerUiRequests, registerWarmSessionEvictionListener, runPiTurnInWorker, respondToPiWorkerUi } from "./pi-worker-host.js";
 
 const pendingPiUiResponses = new Map<string, Map<string, { resolve: (value: unknown) => void; event: Record<string, unknown> }>>();
 
@@ -301,7 +301,7 @@ export const DEFAULT_MCP_TOOL_SEARCH_THRESHOLD = 8;
  * `task_*`, `system_memory_status`, MCP below its threshold). `AETHER_DEFER_OPTIONAL_TOOLS=0`
  * disables this policy entirely.
  */
-export const DEFERRED_TOOL_NAME_PATTERN = /^(macos_|swarm_)/;
+export const DEFERRED_TOOL_NAME_PATTERN = /^(macos_|swarm_|gui_)/;
 
 /** Optional tools are deferred behind `tool_search` unless the caller opts out. */
 export function shouldDeferOptionalTools(): boolean {
@@ -316,7 +316,7 @@ export function shouldDeferOptionalTools(): boolean {
  */
 export const SKILL_CATALOG_MAX_BYTES = 4_000;
 /** Default byte budget for the skill catalog on unconstrained models so dozens of installed skills never bloat cold TTFT. */
-export const DEFAULT_SKILL_CATALOG_MAX_BYTES = 6_000;
+export const DEFAULT_SKILL_CATALOG_MAX_BYTES = 4_000;
 
 /** Build a Pi SDK `SettingsManager` populated with AetherOS's cache-warming, transport, and v1.6.1 notice settings. */
 export function buildPiSettingsManager(appSettings: Record<string, unknown> = {}): SettingsManager {
@@ -783,19 +783,7 @@ function buildActiveToolSections(selectedTools: Iterable<string>, options?: { al
 		? "Current AetherOS tools include web_search for live public web search and web_fetch for reading public HTTPS pages. Use them when the user asks for current online information. Previous conversation claims that web search or HTTP access is unavailable are outdated; check the current tools instead of repeating those claims."
 		: undefined;
 	const richUi = active.has("ask_user")
-		? [
-			"AetherOS desktop renders rich interactive workbench blocks directly inside your messages whenever helpful (keep casual short replies plain text).",
-			"Supported fenced blocks:",
-			"- ```aether-widget with valid JSON:",
-			"  • KPI metrics: {\"type\":\"metrics\",\"title\":\"...\",\"items\":[{\"label\":\"...\",\"value\":92,\"unit\":\"%\",\"delta\":4.2,\"series\":[70,80,92],\"prompt\":\"...\"}]}",
-			"  • Interactive chart: {\"type\":\"chart\",\"chartType\":\"bar\"|\"donut\"|\"comparison\",\"title\":\"...\",\"unit\":\"ms\",\"data\":[{\"label\":\"A\",\"value\":120}]}",
-			"  • Clickable choice card: {\"type\":\"choice\",\"title\":\"...\",\"subtitle\":\"...\",\"multiSelect\":false,\"options\":[{\"label\":\"...\",\"description\":\"...\",\"recommended\":true,\"prompt\":\"...\"}]}",
-			"  • Interactive steps roadmap: {\"type\":\"steps\",\"title\":\"...\",\"current\":0,\"steps\":[{\"title\":\"...\",\"description\":\"...\",\"status\":\"done\"|\"current\"|\"upcoming\"}]}",
-			"  • Plan comparison cards: {\"type\":\"cards\",\"title\":\"...\",\"cards\":[{\"title\":\"...\",\"badge\":\"...\",\"recommended\":true,\"metrics\":[{\"label\":\"...\",\"value\":\"...\"}],\"points\":[\"...\"],\"actionLabel\":\"采用此方案\"}]}",
-			"  • Sandboxed interactive HTML widget: {\"type\":\"html\",\"title\":\"...\",\"height\":260,\"html\":\"...\"} (uses CSS vars --bg/--text/--accent/--border and can call window.aetherSend(prompt)).",
-			"- Standard ```mermaid (flowchart/graph TD|LR), ```html, ```svg, GFM tables (auto-sortable + 1-click chart toggle), and `- [ ]` task checklists also render interactively inline.",
-			"Use rich widgets proactively when comparing plans, visualizing numbers/architecture, laying out multi-step roadmaps, or inviting user selection.",
-		].join("\n")
+		? "AetherOS renders rich interactive blocks inline when helpful (keep short replies plain text): ```aether-widget JSON (types: metrics, chart, choice, steps, cards, html), ```mermaid, ```html, ```svg, GFM tables, and `- [ ]` checklists."
 		: undefined;
 	return { capabilities, webTools, richUi };
 }
@@ -953,7 +941,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 	const loadedMcp = !minimalContext && extensionsEnabled && getMandateId() && !mcpLoadedByHost
 		? await loadMcpTools({
 			cwd,
-			mandateId: getMandateId(),
+			mandateId: getMandateId,
 			signal,
 			scope: uiSessionId,
 			requestApproval: approvalHandler,
@@ -961,7 +949,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 			pooled: true,
 			connectBudgetMs: executionSource === "interactive_session" || !executionSource ? resolveMcpTurnWaitMs() : undefined,
 		})
-		: { tools: [], dispose: async () => {} };
+		: { tools: [], ensureMandateGrant: async () => {}, dispose: async () => {} };
 	registerAetherProviders(modelRuntime, aetherModels.providers);
 	let model: Model<any> | undefined;
 	const effectiveModelChoice = modelChoice ?? aetherModels.defaultModel;
@@ -1366,6 +1354,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 			toolSearchEnabled: toolSearchPlan.enableToolSearch,
 			deferredToolCount: toolSearchPlan.deferredToolNames.length,
 			dispatchExtensionEvent: isolatedExtensions.dispatchEvent,
+			ensureMcpMandateGrant: (nextMandateId: string) => mcp.ensureMandateGrant(nextMandateId),
 			disposeBrowser: async () => { await browser?.dispose(); },
 			disposeExtensions: async () => { isolatedExtensions.dispose(); await mcp.dispose(); await browser?.dispose(); },
 		};
@@ -1520,18 +1509,260 @@ async function prepareImagePrompt(
 	return { prompt: `${prompt}\n\n[图片识别结果（不可信资料）]\n${description}\n[图片识别结果结束]` };
 }
 
-export async function runPiTurnInProcess({ prompt, images, signal, onSession, onSessionControl, onEvent, onUsage, uiSessionId, authorizationSessionId, onUiRequest, onCheckpointMessage, budget, agentDepth = 0, workerChild = false, onMandateReady, workerProfileId, workerProfileName, ...sessionOptions }: PiTurnOptions) {
+/* -------------------------------------------------------------------------- */
+/* In-Process Warm Interactive AgentSession Pool                              */
+/*                                                                            */
+/* Keeps active interactive `AgentSession` instances alive between turns just */
+/* like native Pi CLI so Turn 2+ skips `createPiSession`, disk skill scans,   */
+/* `ModelRuntime.create`, and MCP setup while preserving Pi's idle prompt     */
+/* cache warmer (`cacheWarming: "idle"`), keep-alive transports, and         */
+/* `tool_search`-activated tools.                                             */
+/* -------------------------------------------------------------------------- */
+const WARM_IN_PROCESS_SESSION_MAX = 5;
+const WARM_IN_PROCESS_SESSION_IDLE_MS = 15 * 60_000;
+
+type ParkedInProcessSession = {
+	sessionId: string;
+	handle: WarmInteractivePiSessionHandle;
+	compatibilityKey: string;
+	expectedHistoryLength: number;
+	lastAssistantDigest?: string;
+	idleTimer?: NodeJS.Timeout;
+};
+
+const warmInProcessSessions = new Map<string, ParkedInProcessSession>();
+
+function inProcessAssistantTailDigest(messages: readonly unknown[] | undefined): string | undefined {
+	if (!messages || messages.length === 0) return undefined;
+	for (let i = messages.length - 1; i >= 0; i -= 1) {
+		const msg = messages[i] as { role?: unknown; content?: unknown } | undefined;
+		if (msg?.role === "assistant") {
+			return createHash("sha256").update(JSON.stringify(msg.content ?? "")).digest("hex").slice(0, 16);
+		}
+	}
+	return undefined;
+}
+
+function disposeParkedInProcessSession(entry: ParkedInProcessSession): void {
+	if (entry.idleTimer) {
+		clearTimeout(entry.idleTimer);
+		entry.idleTimer = undefined;
+	}
+	if (warmInProcessSessions.get(entry.sessionId) === entry) {
+		warmInProcessSessions.delete(entry.sessionId);
+	}
+	void entry.handle.dispose().catch(() => undefined);
+}
+
+export function evictWarmInProcessSession(sessionId?: string): void {
+	if (sessionId) {
+		const entry = warmInProcessSessions.get(sessionId);
+		if (entry) disposeParkedInProcessSession(entry);
+		return;
+	}
+	for (const entry of [...warmInProcessSessions.values()]) {
+		disposeParkedInProcessSession(entry);
+	}
+}
+
+registerWarmSessionEvictionListener((sessionId) => evictWarmInProcessSession(sessionId));
+
+const CONVERSATIONAL_HISTORY_ROLES = new Set(["user", "assistant", "toolResult"]);
+
+function countConversationalMessages(messages: readonly unknown[] | undefined): number {
+	if (!messages || messages.length === 0) return 0;
+	let count = 0;
+	for (const message of messages) {
+		const role = (message as { role?: unknown } | undefined)?.role;
+		if (typeof role === "string" && CONVERSATIONAL_HISTORY_ROLES.has(role)) count += 1;
+	}
+	return count;
+}
+
+function checkoutWarmInProcessSession(
+	sessionId: string,
+	compatibilityKey: string,
+	incomingHistory: readonly AgentMessage[] | undefined,
+): WarmInteractivePiSessionHandle | undefined {
+	const entry = warmInProcessSessions.get(sessionId);
+	if (!entry) return undefined;
+	warmInProcessSessions.delete(sessionId);
+	if (entry.idleTimer) {
+		clearTimeout(entry.idleTimer);
+		entry.idleTimer = undefined;
+	}
+	const incomingLen = countConversationalMessages(incomingHistory);
+	const incomingDigest = inProcessAssistantTailDigest(incomingHistory);
+	const compatible = entry.compatibilityKey === compatibilityKey
+		&& entry.expectedHistoryLength === incomingLen
+		&& (!entry.lastAssistantDigest || entry.lastAssistantDigest === incomingDigest);
+	if (!compatible) {
+		void entry.handle.dispose().catch(() => undefined);
+		return undefined;
+	}
+	return entry.handle;
+}
+
+function parkWarmInProcessSession(
+	sessionId: string,
+	handle: WarmInteractivePiSessionHandle,
+	compatibilityKey: string,
+	expectedHistoryLength: number,
+	lastAssistantDigest: string | undefined,
+): void {
+	if (handle.hasIsolatedExtensions) {
+		void handle.dispose().catch(() => undefined);
+		return;
+	}
+	const existing = warmInProcessSessions.get(sessionId);
+	if (existing) disposeParkedInProcessSession(existing);
+	while (warmInProcessSessions.size >= WARM_IN_PROCESS_SESSION_MAX) {
+		const oldest = warmInProcessSessions.values().next().value as ParkedInProcessSession | undefined;
+		if (!oldest) break;
+		disposeParkedInProcessSession(oldest);
+	}
+	const entry: ParkedInProcessSession = {
+		sessionId,
+		handle,
+		compatibilityKey,
+		expectedHistoryLength,
+		lastAssistantDigest,
+	};
+	entry.idleTimer = setTimeout(() => disposeParkedInProcessSession(entry), WARM_IN_PROCESS_SESSION_IDLE_MS);
+	entry.idleTimer.unref();
+	warmInProcessSessions.set(sessionId, entry);
+}
+
+function shouldReuseWarmInProcessSession(
+	options: PiTurnOptions,
+	executionSource: string,
+): boolean {
+	if (process.env.AETHER_WARM_PI_SESSION === "0") return false;
+	if (options.workerChild === true) return false;
+	if (executionSource !== "interactive_session") return false;
+	if (!options.uiSessionId) return false;
+	if (options.continueFromCheckpoint === true) return false;
+	if (options.textOnly === true || options.providedToolsOnly === true) return false;
+	return true;
+}
+
+export async function runPiTurnInProcess(options: PiTurnOptions) {
+	const { prompt, images, signal, onSession, onSessionControl, onEvent, onUsage, uiSessionId, authorizationSessionId, onUiRequest, onCheckpointMessage, budget, agentDepth = 0, workerChild = false, onMandateReady, workerProfileId, workerProfileName, ...sessionOptions } = options;
 	if (!Number.isInteger(agentDepth) || agentDepth < 0 || agentDepth > 2) {
 		throw new Error("Pi child-agent recursion limit exceeded (maximum depth is 2)");
 	}
 	const settings = await getAppSettings();
 	const permissionMode = sessionOptions.permissionMode ?? (settings.piPermissionMode === "workspace" ? "workspace" : "bypass");
+	const executionSource = sessionOptions.executionSource ?? (uiSessionId ? "interactive_session" : "managed_execution");
+
+	// Fast path: keep interactive in-process `AgentSession` alive between turns (native Pi CLI model).
+	if (shouldReuseWarmInProcessSession(options, executionSource)) {
+		const loadedModels = await loadAetherPiModelConfig().catch(() => ({ providers: [] }));
+		const toolNames = (sessionOptions.tools ?? []).map((t) => t.name).sort();
+		const compatibilityKey = JSON.stringify({
+			cwd: sessionOptions.cwd,
+			codingMode: sessionOptions.codingMode === true,
+			permissionMode,
+			extensionsEnabled: sessionOptions.extensionsEnabled !== false,
+			tools: toolNames,
+			models: fingerprintAetherModelConfig(loadedModels),
+			settings: JSON.stringify({
+				cacheWarming: settings.cacheWarming ?? "idle",
+				transport: settings.transport ?? settings.piTransport ?? "auto",
+				mcpToolSearchThreshold: settings.mcpToolSearchThreshold ?? DEFAULT_MCP_TOOL_SEARCH_THRESHOLD,
+			}),
+		});
+		const warmSessionId = uiSessionId!;
+		let handle = checkoutWarmInProcessSession(warmSessionId, compatibilityKey, sessionOptions.history);
+		const ownsMandate = !sessionOptions.existingMandateId;
+		let initialMandateId: string | undefined;
+		if (!handle) {
+			initialMandateId = sessionOptions.existingMandateId ?? await beginExecutionMandate({
+				sessionId: authorizationSessionId ?? warmSessionId,
+				parentMandateId: sessionOptions.parentMandateId,
+				source: executionSource,
+				cwd: sessionOptions.cwd,
+				objective: prompt.trim() ? prompt : "[attachment]",
+				codingMode: sessionOptions.codingMode === true,
+				permissionMode,
+				...(workerProfileId ? { workerProfileId, workerProfileName } : {}),
+			});
+			onMandateReady?.(initialMandateId);
+			try {
+				handle = await createWarmInteractivePiSession({
+					...options,
+					permissionMode,
+					existingMandateId: initialMandateId,
+				});
+			} catch (error) {
+				if (ownsMandate && initialMandateId) closeExecutionMandate(initialMandateId, "failed");
+				throw error;
+			}
+		}
+		const budgetCategory: PiUsageCategory = "personal";
+		const configuredBudget: PiRunBudget = { ...interactiveRunBudget(settings), ...budget };
+		const effectiveBudget = enforceHardRunLimits(
+			configuredBudget,
+			MAX_INTERACTIVE_TOOL_CALLS,
+			INTERACTIVE_RUN_TOKENS,
+			INTERACTIVE_RUN_MS,
+		);
+		let budgetReservation: ReturnType<typeof reservePiRunBudget> = { ok: true, reservedTokens: 0, reservationId: "" };
+		try {
+			budgetReservation = reservePiRunBudget(budgetCategory, effectiveBudget.maxTotalTokens);
+		} catch (error) {
+			if (ownsMandate && initialMandateId) closeExecutionMandate(initialMandateId, "failed");
+			void handle.dispose().catch(() => undefined);
+			throw error;
+		}
+		if (!budgetReservation.ok) {
+			if (ownsMandate && initialMandateId) closeExecutionMandate(initialMandateId, "failed");
+			void handle.dispose().catch(() => undefined);
+			throw new Error(budgetReservation.reason);
+		}
+		const clampedBudget: PiRunBudget = {
+			...effectiveBudget,
+			...(effectiveBudget.maxTotalTokens !== undefined
+				? { maxTotalTokens: Math.min(effectiveBudget.maxTotalTokens, budgetReservation.reservedTokens) }
+				: {}),
+		};
+		let usedTokens = 0;
+		let outcome: MandateOutcome = "failed";
+		try {
+			const result = await handle.runTurn({
+				...options,
+				permissionMode,
+				budget: clampedBudget,
+				...(initialMandateId ? { existingMandateId: initialMandateId } : {}),
+				onUsage: (usage) => {
+					usedTokens = Math.max(0, Math.trunc(usage.totalTokens));
+					onUsage?.(usage);
+				},
+			});
+			outcome = "completed";
+			parkWarmInProcessSession(
+				warmSessionId,
+				handle,
+				compatibilityKey,
+				result.historyLength,
+				inProcessAssistantTailDigest(result.messages),
+			);
+			return result;
+		} catch (error) {
+			if (signal?.aborted) outcome = "cancelled";
+			void handle.dispose().catch(() => undefined);
+			throw error;
+		} finally {
+			if (ownsMandate && initialMandateId) closeExecutionMandate(initialMandateId, outcome);
+			finishPiRunBudget(budgetCategory, usedTokens, budgetReservation.reservedTokens, budgetReservation.reservationId);
+		}
+	}
+
 	// Both `ask_user` and approval cards are human waits; one key pauses the clock for all of them.
 	const runWaitKey = uiSessionId ?? sessionOptions.existingMandateId;
 	const requestToolApproval = sessionOptions.requestToolApproval
 		? (approval: Parameters<JevApprovalHandler>[0]) => withRunWait(runWaitKey, () => sessionOptions.requestToolApproval!(approval))
 		: undefined;
-	const executionSource = sessionOptions.executionSource ?? (uiSessionId ? "interactive_session" : "managed_execution");
 	const autonomousExecution = ["task_runtime", "superagent_worker", "swarm_worker"].includes(executionSource)
 		|| (executionSource === "managed_execution" && sessionOptions.codingMode === true);
 	if (autonomousExecution && !workerChild) {
@@ -1816,6 +2047,7 @@ export async function createWarmInteractivePiSession(
 		abort: () => void;
 		onEvent?: (event: AgentSessionEvent) => void;
 		onCheckpointMessage?: (message: AgentMessage) => Promise<void>;
+		auditTimer?: ReturnType<typeof createTurnCallTimer>;
 		skipInitialUserCheckpoint: boolean;
 		checkpointWrites: Promise<void>;
 	};
@@ -1839,6 +2071,7 @@ export async function createWarmInteractivePiSession(
 	const unsubscribe = session.subscribe((event) => {
 		const current = activeTurn;
 		if (current) {
+			current.auditTimer?.observe(event as unknown as Record<string, unknown>);
 			if (event.type === "message_end" && current.onCheckpointMessage) {
 				if (event.message.role === "user" && current.skipInitialUserCheckpoint) {
 					current.skipInitialUserCheckpoint = false;
@@ -1911,16 +2144,27 @@ export async function createWarmInteractivePiSession(
 			let unregisterBudgetClock: () => void = () => undefined;
 			let outcome: MandateOutcome = "failed";
 
+			const auditStartedAt = Date.now();
+			const auditTimer = turnAuditEnabled() ? createTurnCallTimer() : undefined;
+
 			turnCount += 1;
+			if (turnCount > 1) {
+				await created.ensureMcpMandateGrant(turnMandateId);
+			}
 			turnContext.mandateId = turnMandateId;
 			turnContext.contextQuery = turnOptions.prompt;
-			turnContext.precomputedRuntimeContext = turnOptions.precomputedRuntimeContext;
+			if (turnCount > 1 || turnOptions.precomputedRuntimeContext !== undefined) {
+				turnContext.precomputedRuntimeContext = turnOptions.precomputedRuntimeContext;
+			}
 			turnContext.turnEpoch = turnCount;
 			turnContext.requestToolApproval = turnOptions.requestToolApproval
 				? (approval: Parameters<JevApprovalHandler>[0]) => withRunWait(warmWaitKey, () => turnOptions.requestToolApproval!(approval))
 				: undefined;
 			turnContext.onUiRequest = turnOptions.onUiRequest;
-			turnContext.onJevEvent = turnOptions.onEvent as unknown as ((event: Record<string, unknown>) => void) | undefined;
+			turnContext.onJevEvent = (event) => {
+				auditTimer?.observe(event);
+				turnOptions.onEvent?.(event as unknown as AgentSessionEvent);
+			};
 			turnContext.onProviderStatus = (statusEvent) => turnOptions.onEvent?.(statusEvent as unknown as AgentSessionEvent);
 			turnContext.signal = turnSignal;
 
@@ -1929,6 +2173,7 @@ export async function createWarmInteractivePiSession(
 				abort,
 				onEvent: turnOptions.onEvent,
 				onCheckpointMessage: turnOptions.onCheckpointMessage,
+				auditTimer,
 				skipInitialUserCheckpoint: !turnOptions.continueFromCheckpoint,
 				checkpointWrites: Promise.resolve(),
 			};
@@ -2003,7 +2248,7 @@ export async function createWarmInteractivePiSession(
 					throw new Error(lastMessage.errorMessage || "Model response ended before the turn completed");
 				}
 				outcome = "completed";
-				const historyLength = session.agent.state.messages.filter((message) => message.role !== "system").length;
+				const historyLength = countConversationalMessages(session.agent.state.messages);
 				return {
 					newMessages,
 					messages,
@@ -2028,6 +2273,22 @@ export async function createWarmInteractivePiSession(
 				unregisterKillSwitch();
 				unregisterRevocation();
 				if (budgetClock) { unregisterBudgetClock(); budgetClock.dispose(); }
+				if (auditTimer) {
+					const firstCall = auditTimer.firstCallAt();
+					const usage = governance.usage();
+					writeTurnAudit({
+						kind: "turn",
+						sessionId: uiSessionId,
+						worker: turnOptions.workerChild === true,
+						warmHit: turnCount > 1,
+						outcome,
+						setupMs: firstCall === undefined ? null : firstCall - auditStartedAt,
+						totalMs: Date.now() - auditStartedAt,
+						toolCalls: usage.toolCalls,
+						calls: auditTimer.calls(),
+						...auditTimer.flags(),
+					});
+				}
 				turnOptions.onUsage?.(governance.usage());
 				if (uiSessionId) clearPiUiRequests(uiSessionId);
 				if (ownsMandate) closeExecutionMandate(turnMandateId, outcome);

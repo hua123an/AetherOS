@@ -121,3 +121,103 @@ test("resolveMcpTurnWaitMs defaults to 1200ms and allows env override or disabli
 	assert.equal(resolveMcpTurnWaitMs({ AETHER_MCP_TURN_WAIT_MS: "500" }), 500);
 	assert.equal(resolveMcpTurnWaitMs({ AETHER_MCP_TURN_WAIT_MS: "0" }), undefined);
 });
+
+test("in-process interactive turns reuse the warm AgentSession across turns and evict cleanly", async () => {
+	const { createServer } = await import("node:http");
+	const isolated = await mkdtemp(join(tmpdir(), "aether-inproc-warm-test-"));
+	const workspace = join(isolated, "workspace");
+	process.env.AETHER_DIR = join(isolated, "data");
+	await mkdir(workspace, { recursive: true });
+	let requestCount = 0;
+	const server = createServer((req, res) => {
+		req.resume();
+		req.on("end", () => {
+			requestCount += 1;
+			res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" });
+			const base = { id: `chatcmpl-${requestCount}`, object: "chat.completion.chunk", created: requestCount, model: "mock-fast" };
+			const text = `reply-${requestCount}`;
+			res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] })}\n\n`);
+			res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 } })}\n\n`);
+			res.end("data: [DONE]\n\n");
+		});
+	});
+	await new Promise((r) => server.listen(0, "127.0.0.1", r));
+	const port = server.address().port;
+	try {
+		const [{ initializeNodeDatabase }, { saveModelProvider }, { runPiTurn, evictWarmInProcessSession }] = await Promise.all([
+			import("../dist/database.js"),
+			import("../dist/conversation-config.js"),
+			import("../dist/agent/pi.js"),
+		]);
+		await initializeNodeDatabase();
+		await saveModelProvider("mock-warm", {
+			name: "Mock Warm",
+			baseUrl: `http://127.0.0.1:${port}/v1`,
+			apiKey: "test-key",
+			api: "openai-completions",
+			models: [{ id: "mock-fast", name: "Mock Fast", api: "openai-completions", input: ["text"], reasoning: false, contextWindow: 64000, maxTokens: 4096 }],
+			setDefault: true,
+			defaultModel: "mock-fast",
+		});
+		const sessions = [];
+		const turn1 = await runPiTurn({
+			cwd: workspace,
+			prompt: "hello turn 1",
+			uiSessionId: "warm-inproc-session-1",
+			executionSource: "interactive_session",
+			codingMode: true,
+			extensionsEnabled: false,
+			model: { providerId: "mock-warm", modelId: "mock-fast" },
+			onSession: (s) => sessions.push(s),
+		});
+		assert.equal(turn1.text, "reply-1");
+
+		const history = [
+			{ role: "user", content: "hello turn 1", timestamp: Date.now() },
+			...turn1.newMessages.filter((m) => ["user", "assistant", "toolResult"].includes(m.role)),
+		];
+		const t2Start = Date.now();
+		const turn2 = await runPiTurn({
+			cwd: workspace,
+			prompt: "hello turn 2",
+			history,
+			uiSessionId: "warm-inproc-session-1",
+			executionSource: "interactive_session",
+			codingMode: true,
+			extensionsEnabled: false,
+			model: { providerId: "mock-warm", modelId: "mock-fast" },
+			onSession: (s) => sessions.push(s),
+		});
+		const turn2Ms = Date.now() - t2Start;
+		assert.equal(turn2.text, "reply-2");
+		assert.equal(sessions.length, 2);
+		assert.equal(sessions[0], sessions[1], "Turn 2 must reuse the exact same warm in-process AgentSession");
+		assert.ok(turn2Ms < 1_000, `Warm Turn 2 should complete rapidly against local mock (took ${turn2Ms}ms)`);
+
+		// Eviction forces a fresh AgentSession on Turn 3.
+		evictWarmInProcessSession("warm-inproc-session-1");
+		const history2 = [
+			...history,
+			{ role: "user", content: "hello turn 2", timestamp: Date.now() },
+			...turn2.newMessages,
+		];
+		await runPiTurn({
+			cwd: workspace,
+			prompt: "hello turn 3",
+			history: history2,
+			uiSessionId: "warm-inproc-session-1",
+			executionSource: "interactive_session",
+			codingMode: true,
+			extensionsEnabled: false,
+			model: { providerId: "mock-warm", modelId: "mock-fast" },
+			onSession: (s) => sessions.push(s),
+		});
+		assert.notEqual(sessions[2], sessions[1], "After eviction, a new AgentSession is created");
+		evictWarmInProcessSession();
+	} finally {
+		server.closeAllConnections?.();
+		await new Promise((r) => server.close(r));
+		delete process.env.AETHER_DIR;
+		await rm(isolated, { recursive: true, force: true });
+	}
+}, 25_000);

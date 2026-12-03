@@ -306,19 +306,22 @@ async function acquirePooledMcpServer(
 
 /** MCP supplies capabilities to the official Pi tool registry through an authorized SDK client. */
 export async function loadMcpTools(input: {
-	cwd: string; mandateId: string; scope?: string; signal?: AbortSignal; requestApproval?: JevApprovalHandler;
+	cwd: string; mandateId: string | (() => string); scope?: string; signal?: AbortSignal; requestApproval?: JevApprovalHandler;
 	/** Reuse warm daemon-side MCP clients across turns after per-turn authorization succeeds. */
 	pooled?: boolean;
 	/** Optional turn-startup wait budget (ms) for cold pooled servers; slow servers continue warming in background. */
 	connectBudgetMs?: number;
 	onServerState?: (state: { scope: string; digest: string; connectionId: string; state: McpServerState }) => void;
-}): Promise<{ tools: ToolDefinition[]; dispose(): Promise<void> }> {
+}): Promise<{ tools: ToolDefinition[]; ensureMandateGrant(mandateId: string): Promise<void>; dispose(): Promise<void> }> {
+	const activeMandateId = () => (typeof input.mandateId === "function" ? input.mandateId() : input.mandateId);
+	const initialMandateId = activeMandateId();
 	const configuration = await readMcpConfiguration();
 	const servers = configuration.servers.filter(({ config }) => config.enabled && !config.disabled);
 	const tools: ToolDefinition[] = [];
-	if (!servers.length) return { tools, dispose: async () => {} };
+	const grantedMandates = new Set<string>();
+	if (!servers.length) return { tools, ensureMandateGrant: async () => {}, dispose: async () => {} };
 	const cwd = await realpath(input.cwd);
-	const scope = input.scope ?? input.mandateId;
+	const scope = input.scope ?? initialMandateId;
 	const usePool = input.pooled === true;
 	const controller = new AbortController();
 	const signal = input.signal ? AbortSignal.any([input.signal, controller.signal]) : controller.signal;
@@ -326,7 +329,19 @@ export async function loadMcpTools(input: {
 	const pooledLeases: Array<{ entry: PooledMcpConnection; server: ConfiguredMcpServer; connectionId: string }> = [];
 	const statesByConnection = new Map<string, { server: ConfiguredMcpServer; connectionId: string; state: McpServerState }>();
 	let closing: Promise<void> | undefined;
-	const unregister = registerMandateRevocationHandler(input.mandateId, () => controller.abort(new Error("MCP capability revoked")));
+	const unregister = typeof input.mandateId === "function"
+		? () => {}
+		: registerMandateRevocationHandler(initialMandateId, () => controller.abort(new Error("MCP capability revoked")));
+	const ensureMandateGrant = async (mandateId: string): Promise<void> => {
+		if (!mandateId || grantedMandates.has(mandateId)) return;
+		await grantMandateCapability({
+			mandateId,
+			capability: "mcp.invoke",
+			scopePath: cwd,
+			constraints: { approvalRequired: true, serverDigests: servers.map((server) => server.digest) },
+		});
+		grantedMandates.add(mandateId);
+	};
 	const dispose = (): Promise<void> => {
 		closing ??= (async () => {
 			unregister();
@@ -359,7 +374,9 @@ export async function loadMcpTools(input: {
 	};
 	const authorize = async (server: ConfiguredMcpServer, operation: string, args: Record<string, unknown>, requestSignal: AbortSignal, riskScore = 0.6, systemRisk?: string): Promise<string | undefined> => {
 		requestSignal.throwIfAborted();
-		const authorization = authorizeAction({ mandateId: input.mandateId, capability: "mcp.invoke", action: `mcp:${server.digest}:${operation}`, resource: cwd, argumentsDigest: digestActionArguments(JSON.stringify(args)) });
+		const currentMandateId = activeMandateId();
+		await ensureMandateGrant(currentMandateId);
+		const authorization = authorizeAction({ mandateId: currentMandateId, capability: "mcp.invoke", action: `mcp:${server.digest}:${operation}`, resource: cwd, argumentsDigest: digestActionArguments(JSON.stringify(args)) });
 		if (!authorization.allowed) throw new Error(`MCP operation denied: ${authorization.reason}`);
 		try {
 			updateActionAuthorization(authorization.authorizationId, "authorized", "MCP configuration and scoped grant accepted");
@@ -384,7 +401,7 @@ export async function loadMcpTools(input: {
 	};
 	try {
 		signal.throwIfAborted();
-		await grantMandateCapability({ mandateId: input.mandateId, capability: "mcp.invoke", scopePath: cwd, constraints: { approvalRequired: true, serverDigests: servers.map((server) => server.digest) } });
+		await ensureMandateGrant(initialMandateId);
 		// Connect and discover tools across all configured MCP servers concurrently rather than serially.
 		const perServerTools = await Promise.all(servers.map(async (server): Promise<ToolDefinition[]> => {
 			const connectionId = randomUUID();
@@ -470,12 +487,12 @@ export async function loadMcpTools(input: {
 			}
 		}));
 		for (const serverTools of perServerTools) tools.push(...serverTools);
-		return { tools, dispose };
+		return { tools, ensureMandateGrant, dispose };
 	} catch (error) {
 		for (const server of servers) setState(server, randomUUID(), "error", [], describeMcpError(server.config, error));
 		await dispose();
 		signal.throwIfAborted();
-		return { tools: [], dispose };
+		return { tools: [], ensureMandateGrant, dispose };
 	}
 }
 

@@ -572,7 +572,12 @@ function checkoutWarmInteractiveWorker(
 	clearTimeout(entry.idleTimer);
 	warmInteractiveWorkers.delete(sessionId);
 	entry.host.setUnexpectedExitHandler(undefined);
-	const incomingLen = Array.isArray(history) ? history.length : 0;
+	const incomingLen = Array.isArray(history)
+		? history.filter((m) => {
+			const role = (m as { role?: unknown } | undefined)?.role;
+			return role === "user" || role === "assistant" || role === "toolResult";
+		}).length
+		: 0;
 	const incomingDigest = assistantTailDigest(history);
 	const compatible =
 		entry.host.isAliveForReuse()
@@ -586,8 +591,18 @@ function checkoutWarmInteractiveWorker(
 	return entry.host;
 }
 
+const warmSessionEvictionListeners = new Set<(sessionId?: string) => void>();
+
+export function registerWarmSessionEvictionListener(listener: (sessionId?: string) => void): () => void {
+	warmSessionEvictionListeners.add(listener);
+	return () => { warmSessionEvictionListeners.delete(listener); };
+}
+
 /** Evict one warm interactive session (by `sessionId`) or all warm interactive sessions when omitted. */
 export function evictWarmInteractiveWorker(sessionId?: string): void {
+	for (const listener of warmSessionEvictionListeners) {
+		try { listener(sessionId); } catch { /* ignore listener errors */ }
+	}
 	if (sessionId) {
 		const entry = warmInteractiveWorkers.get(sessionId);
 		if (entry) disposeWarmEntry(entry);
