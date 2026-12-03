@@ -4,7 +4,13 @@ import { setAgentOSLiveSession, setAgentOSRuntimeSnapshot } from "./lib/agent-os
 import { useGitStatus } from "./lib/use-git-status";
 import { desktopCapabilities } from "./lib/platform";
 import { beginConversationRead, claimConversationResync, isLatestConversationRead } from "./lib/conversation-read-version";
-import { appendStreamingMessageTextDelta, restoreStreamingMessage, updateStreamingMessageText } from "./lib/streaming-snapshot";
+import {
+	appendStreamingMessageTextDelta,
+	createEmptyConversationSnapshot,
+	restoreStreamingMessage,
+	shouldKeepLocalStreamingAssistant,
+	updateStreamingMessageText,
+} from "./lib/streaming-snapshot";
 import { applyTurnRetryingEvent, hasNewMatchingUserMessage, hasToolCallStateChanged, LIVE_STREAM_ENTRY_PREFIX, mergeConversationResyncMessages, mergeIncrementalConversationMessages, replaceConversationMessages, settleInterruptedToolCalls, shouldShowConversationStreaming, trimMessagesAfterLastUser } from "./lib/conversation-poll-state";
 import { shouldRetryIpcCall } from "./lib/ipc-retry-policy";
 import { formatAgentError } from "./lib/agent-error";
@@ -81,7 +87,6 @@ import {
 	isConversationMessage,
 	isRecord,
 	mergeConversationMessage,
-	messageReasoning,
 	modelSupportsReasoning,
 	normalizeConversationModels,
 	getHighestThinkingLevel,
@@ -1544,7 +1549,8 @@ export function App() {
 						if (!current || current.instance.id !== payload.instanceId) return current;
 						const messages = [...current.messages];
 						let last = messages[messages.length - 1];
-						if (!last || last.role !== "assistant") {
+						const isPersistedMessage = Boolean(last?.entryId && !last.entryId.startsWith(LIVE_STREAM_ENTRY_PREFIX));
+						if (!last || last.role !== "assistant" || isPersistedMessage) {
 							last = { role: "assistant", content: [] };
 							messages.push(last);
 						} else {
@@ -2073,20 +2079,14 @@ export function App() {
 							}
 							const lastCurrent = current.messages[current.messages.length - 1];
 							const lastNext = next.messages[next.messages.length - 1];
-							if (lastCurrent?.role === "assistant" && lastNext?.role === "assistant") {
-								const currentText = contentText(lastCurrent.content);
-								const nextText = contentText(lastNext.content);
-								const currentReasoning = messageReasoning(lastCurrent);
-								const nextReasoning = messageReasoning(lastNext);
-								if (currentText.length > nextText.length || currentReasoning.length > nextReasoning.length) {
-									const merged = [...next.messages];
-									merged[merged.length - 1] = lastCurrent;
-									return {
-										...next,
-										state: { ...next.state, isStreaming: true },
-										messages: merged,
-									};
-								}
+							if (shouldKeepLocalStreamingAssistant(lastCurrent, lastNext)) {
+								const merged = [...next.messages];
+								merged[merged.length - 1] = lastCurrent;
+								return {
+									...next,
+									state: { ...next.state, isStreaming: true },
+									messages: merged,
+								};
 							}
 							return {
 								...next,
@@ -2482,7 +2482,7 @@ export function App() {
 			// Pin selection before any refresh can race and wipe it
 			selectedInstanceIdRef.current = instance.id;
 			setSelectedInstanceId(instance.id);
-			setConversation(undefined);
+			setConversation(createEmptyConversationSnapshot(instance));
 			setOptimisticMessage(undefined);
 			setView("chat");
 			setSnapshot((current) => ({
@@ -2639,7 +2639,7 @@ export function App() {
 				setTurnProgress((current) =>
 					current?.instanceId === "pending" ? { ...current, instanceId: instance.id } : current,
 				);
-				setConversation(undefined);
+				setConversation(createEmptyConversationSnapshot(instance, { isStreaming: true }));
 				setOptimisticMessage((current) =>
 					current === pending ? { ...current, instanceId: instance.id } : current,
 				);

@@ -1,6 +1,49 @@
 import type { ConversationWatchSnapshot } from "../api";
-import type { ConversationMessage, ConversationSnapshot } from "../types";
+import type { AgentInstance, ConversationMessage, ConversationSnapshot } from "../types";
 import { LIVE_STREAM_ENTRY_PREFIX, mergeConversationResyncMessages } from "./conversation-poll-state";
+import { contentText, messageReasoning, toolCalls } from "./helpers";
+
+/**
+ * Seed a freshly created conversation immediately so live stream events
+ * (`text_delta`, `thinking_delta`, `toolcall_*`, `message_start`) that arrive
+ * before the first `getConversation` poll returns are never dropped.
+ */
+export function createEmptyConversationSnapshot(
+	instance: AgentInstance,
+	options?: { isStreaming?: boolean },
+): ConversationSnapshot {
+	return {
+		instance: {
+			...instance,
+			status: instance.status === "stopped" ? "online" : (instance.status ?? "online"),
+		},
+		state: {
+			thinkingLevel: "off",
+			isStreaming: Boolean(options?.isStreaming),
+			isCompacting: false,
+			sessionId: instance.sessionId ?? instance.id,
+			sessionName: instance.label,
+			messageCount: 0,
+			pendingMessageCount: 0,
+		},
+		messages: [],
+	};
+}
+
+/**
+ * Keep a volatile in-flight assistant message when it is ahead of a lagging
+ * journal poll in streamed text, reasoning, or tool calls.
+ */
+export function shouldKeepLocalStreamingAssistant(
+	current: ConversationMessage | undefined,
+	incoming: ConversationMessage | undefined,
+): boolean {
+	if (current?.role !== "assistant" || incoming?.role !== "assistant") return false;
+	if (contentText(current.content).length > contentText(incoming.content).length) return true;
+	if (messageReasoning(current).length > messageReasoning(incoming).length) return true;
+	if (toolCalls(current).length > toolCalls(incoming).length) return true;
+	return false;
+}
 
 /** Rebuild volatile assistant output that has not reached the journal yet. */
 export function restoreStreamingMessage(

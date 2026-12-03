@@ -54,6 +54,8 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 	const activeToolSeconds = progress?.toolStartedAt === undefined
 		? undefined
 		: Math.max(0, Math.floor((now - progress.toolStartedAt) / 1_000));
+	const showToolLabel = Boolean(progress?.stage === "tool" && progress.toolName && activeToolSeconds !== undefined);
+	const showStageLabel = Boolean(progress?.label && !showToolLabel && progress.stage !== "reviewing");
 
 	return (
 		<div className="agent-runtime-hud" role="status" aria-live="polite">
@@ -66,6 +68,13 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 				<div className="agent-runtime-meta-stream">
 					<span className="agent-runtime-time">{elapsedStr}</span>
 
+					{showStageLabel && (
+						<>
+							<span className="agent-runtime-bullet">•</span>
+							<span className="agent-runtime-stage-label">{progress?.label}</span>
+						</>
+					)}
+
 					{toolCount > 0 && (
 						<>
 							<span className="agent-runtime-bullet">•</span>
@@ -75,11 +84,11 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 						</>
 					)}
 
-					{progress?.stage === "tool" && progress.toolName && activeToolSeconds !== undefined && (
+					{showToolLabel && (
 						<>
 							<span className="agent-runtime-bullet">•</span>
 							<span className="agent-runtime-tools" title="当前工具从开始执行到现在的耗时">
-								{progress.label} · {formatElapsed(activeToolSeconds)}
+								{progress?.label} · {formatElapsed(activeToolSeconds!)}
 							</span>
 						</>
 					)}

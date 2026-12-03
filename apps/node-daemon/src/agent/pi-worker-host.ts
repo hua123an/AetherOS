@@ -13,7 +13,7 @@ import { buildRuntimeContextAsync } from "../context-builder.js";
 import { finishMcpServerState, setMcpServerState } from "../mcp-config.js";
 import { finishAutonomousAction, finishPiRunBudget, piWorkerCapacityError, recordPiRunBudgetUsage, registerKillSwitchHandler, reserveAutonomousAction, reservePiRunBudget, reservePiWorkerTree, type PiUsageCategory } from "../safety-ops.js";
 import { requestCapabilityApproval, type JevApprovalHandler } from "./capability-gateway.js";
-import { disposeMcpPool, loadMcpTools } from "./mcp-tools.js";
+import { disposeMcpPool, loadMcpTools, resolveMcpTurnWaitMs } from "./mcp-tools.js";
 import { loadAetherPiModelConfig } from "./model-config.js";
 import { fingerprintAetherModelConfig } from "./pi-completion.js";
 import { DEFAULT_PI_RUN_BUDGET, enforceHardRunLimits, INTERACTIVE_RUN_MS, INTERACTIVE_RUN_TOKENS, MAX_INTERACTIVE_TOOL_CALLS, interactiveRunBudget, type PiRunBudget } from "./run-governance.js";
@@ -572,7 +572,12 @@ function checkoutWarmInteractiveWorker(
 	clearTimeout(entry.idleTimer);
 	warmInteractiveWorkers.delete(sessionId);
 	entry.host.setUnexpectedExitHandler(undefined);
-	const incomingLen = Array.isArray(history) ? history.length : 0;
+	const incomingLen = Array.isArray(history)
+		? history.filter((m) => {
+			const role = (m as { role?: unknown } | undefined)?.role;
+			return role === "user" || role === "assistant" || role === "toolResult";
+		}).length
+		: 0;
 	const incomingDigest = assistantTailDigest(history);
 	const compatible =
 		entry.host.isAliveForReuse()
@@ -586,8 +591,18 @@ function checkoutWarmInteractiveWorker(
 	return entry.host;
 }
 
+const warmSessionEvictionListeners = new Set<(sessionId?: string) => void>();
+
+export function registerWarmSessionEvictionListener(listener: (sessionId?: string) => void): () => void {
+	warmSessionEvictionListeners.add(listener);
+	return () => { warmSessionEvictionListeners.delete(listener); };
+}
+
 /** Evict one warm interactive session (by `sessionId`) or all warm interactive sessions when omitted. */
 export function evictWarmInteractiveWorker(sessionId?: string): void {
+	for (const listener of warmSessionEvictionListeners) {
+		try { listener(sessionId); } catch { /* ignore listener errors */ }
+	}
 	if (sessionId) {
 		const entry = warmInteractiveWorkers.get(sessionId);
 		if (entry) disposeWarmEntry(entry);
@@ -877,6 +892,7 @@ async function runPiTurnWithReservedMemory(
 						signal: options.signal,
 						requestApproval: approvalHandler,
 						pooled: true,
+						connectBudgetMs: executionSource === "interactive_session" ? resolveMcpTurnWaitMs() : undefined,
 						onServerState: options.onMcpServerState,
 					})
 					: Promise.resolve({ tools: [], dispose: async () => {} }),

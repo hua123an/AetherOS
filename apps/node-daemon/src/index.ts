@@ -2742,6 +2742,8 @@ async function main(): Promise<void> {
 			}
 		})
 		.catch((error) => console.warn(`[swarm-retention] startup prune skipped: ${error instanceof Error ? error.message : String(error)}`));
+	// Pre-warm lightweight interactive session metadata caches in the background so Turn 1 does not stall on disk I/O.
+	void Promise.allSettled([getAppSettings(), loadAetherPiModelConfig(), getUserProfile()]);
 	// Self-heal MEMORY.md if legacy <ambient_desktop_context> tags were previously persisted
 	try {
 		const currentHandbook = readMemoryHandbook();

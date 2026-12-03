@@ -99,6 +99,10 @@ async function initialize(sessionEntries: FileEntry[] = []): Promise<AgentSessio
 			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
 		});
 		await resourceLoader.reload({ resolveProjectTrust: async () => false });
+		const extensionErrors = resourceLoader.getExtensions().errors;
+		if (extensionErrors.length > 0) {
+			throw new Error(extensionErrors.map((entry) => entry.error).join("; "));
+		}
 		const created = await createAgentSession({
 			cwd: workspace, agentDir, modelRuntime, settingsManager, resourceLoader,
 			 sessionManager: SessionManager.inMemory(workspace, undefined, sessionEntries), noTools: "all", customTools: [],
