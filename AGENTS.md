@@ -6,6 +6,15 @@
 - 验证使用 `yarn typecheck`、`yarn build`、`yarn test`。不要在用户当前会话里注入测试提示词；隔离真实 daemon 测试数据与 socket。
 - 命令输出默认截断到 4000 字节；路径已知时做针对性查询，不递归扫描 home 目录。
 - 修改服务端事件或 journal 前确认 Node daemon 与桌面消费者的 IPC 契约一致。
+- **每次修改验证通过后立即提交 git**：完成一项独立修改并验证通过后，按改动范围精准 `git add` 并创建清晰 commit，不要把多轮修改堆积在未提交的工作区里；提交前核对 `git status`，严禁误提交构建产物、本地工具目录或无关文件（如 `.workbuddy-ai/`、`package-lock.json`、`apps/desktop/main.cjs`、`apps/desktop/index.html`、`index-*.css`）。
+
+## 桌面壳与内核热更新边界
+
+- **只改内核严禁整包重打桌面端**：仅修改 `apps/node-daemon/**`、`packages/superagent/**`、`workers/bench/read_document.py` 且未变更桌面↔内核 IPC 契约时，不要运行 `./scripts/install-local.sh` 或 `electron-builder` 重打 `.app`；本地生效统一用 `yarn kernel:update`（回滚用 `yarn kernel:rollback`，独立内核包用 `yarn kernel:package` / `yarn kernel:package --light`）。
+- **需要重打桌面壳的场景**：修改了 `apps/desktop/web/**`、`apps/desktop/electron/**`，或新增/修改了 Electron 主进程 IPC channel 时，才需要更新桌面端壳子。
+- **解析与回滚红线**：`apps/desktop/electron/main.ts` 必须继续通过 `apps/desktop/electron/kernel-runtime.ts` 解析内核（优先级：`AETHER_DAEMON_RUNTIME_DIR`/`AETHER_KERNEL_DIR` → `~/.aether/runtime/current` → `.app` 内置兜底），并保留启动失败自动回滚逻辑；禁止把打包态入口重新写死为 `process.resourcesPath/node-daemon`。
+- **协议版本三处同步**：若桌面↔内核 wire 协议发生不兼容变更，必须同步递增 `PROTOCOL_VERSION`（`apps/node-daemon/src/protocol.ts`）与两处 `KERNEL_PROTOCOL_VERSION`（`apps/desktop/electron/kernel-runtime.ts`、`apps/desktop/scripts/kernel-staging.mjs`），确保旧壳子拒绝加载不兼容热更内核。
+- **依赖缓存隔离**：`~/.aether/runtime/deps/<depsHash>` 仅缓存第三方依赖；工作区包（如 `@aether/superagent`）必须每次新鲜写入 release 目录，禁止并入第三方共享缓存。
 
 ## 计数与判定口径
 
