@@ -102,18 +102,19 @@ jobs:
       - name: Publish or update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
           IS_DRAFT: ${{ github.event.inputs.draft == 'true' }}
           IS_PRERELEASE: ${{ github.event.inputs.prerelease == 'true' }}
         run: |
           set -euo pipefail
           cd all-assets
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" --clobber ./*.zip SHA256SUMS
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$GH_REPO" --clobber ./*.zip SHA256SUMS
           else
             flags=()
             if [[ "$IS_DRAFT" == true ]]; then flags+=(--draft); fi
             if [[ "$IS_PRERELEASE" == true ]]; then flags+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" ./*.zip SHA256SUMS \
+            gh release create "$RELEASE_TAG" --repo "$GH_REPO" ./*.zip SHA256SUMS \
               --verify-tag --title "AetherOS $RELEASE_TAG" --generate-notes "${flags[@]}"
           fi
