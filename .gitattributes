@@ -1,10 +1,6 @@
-# Ignore frontend and scripts for GitHub language statistics to highlight the Rust full-stack backend
-apps/desktop/web/** linguist-vendored
-apps/desktop/electron/** linguist-vendored
-packages/** linguist-vendored
-extensions/** linguist-vendored
-scripts/** linguist-vendored
-
+# Count the source trees so the GitHub language breakdown reflects the
+# TypeScript/JavaScript implementation.
+#
 # Also treat package-lock as generated
 package-lock.json linguist-generated
 pnpm-lock.yaml linguist-generated

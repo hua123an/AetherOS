@@ -1385,6 +1385,7 @@ export async function evaluateProactiveTrigger(args: Record<string, unknown>): P
 			providerId: selected.providerId,
 			modelId: selected.modelId,
 			config,
+			purpose: "background",
 			...(selected.apiKey ? { apiKey: selected.apiKey } : {}),
 			context: {
 				systemPrompt,

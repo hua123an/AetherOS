@@ -80,7 +80,7 @@ export const MandateIssueRequestSchema = z.object({
 	objective: z.string().min(1), codingMode: z.boolean(), permissionMode: z.enum(["bypass", "workspace"]).optional(),
 	workerProfileId: z.enum(["coding", "review"]).optional(), workerProfileName: z.string().trim().min(1).max(80).optional(),
 }).strict().refine((request) => request.workerProfileId !== undefined || request.workerProfileName === undefined, "Worker profile name requires a Worker Profile ID");
-export const CapabilitySchema = z.enum(["workspace.read", "memory.read", "system.memory.read", "web.read", "task.manage", "calendar.manage", "workspace.write", "shell.execute", "extension.invoke", "mcp.invoke"]);
+export const CapabilitySchema = z.enum(["workspace.read", "memory.read", "system.memory.read", "system.screen.capture", "system.ui.control", "web.read", "task.manage", "calendar.manage", "workspace.write", "shell.execute", "extension.invoke", "mcp.invoke"]);
 export const McpGrantConstraintsSchema = z.object({
 	approvalRequired: z.literal(true), serverDigests: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1),
 }).strict();

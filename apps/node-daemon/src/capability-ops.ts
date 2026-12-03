@@ -843,6 +843,58 @@ export async function importSkillFromSource(input: { source: string; id?: string
 }
 
 /** Fetch live discoverable skills, plugins, and MCP packages from a GitHub repository. */
+/**
+ * Read a package registry URL on behalf of an installed Pi extension.
+ *
+ * Third-party Pi extensions run in a network-denied process (see
+ * agent/extension-host-worker.ts: denyAmbientNetwork) and are expected to use an
+ * explicitly authorized OS capability instead. This is that capability, and it is
+ * deliberately narrower than a general HTTP proxy:
+ *   - HTTPS only, public hosts only (reuses assertSafePublicHttpsUrl, so all the
+ *     private/loopback/link-local rejections apply unchanged).
+ *   - GET only, no request headers or body from the caller.
+ *   - Capped at 2 MiB so a registry response cannot exhaust the daemon.
+ * Request body, status and content type are returned; redirects are not followed
+ * to a different host by the caller, it never sees anything but the payload.
+ */
+export async function fetchMarketplacePackageUrl(rawUrl: string, accept?: string): Promise<{
+	status: number;
+	contentType: string;
+	body: string;
+}> {
+	const url = assertSafePublicHttpsUrl(rawUrl);
+	const maxBytes = 2 * 1024 * 1024;
+	const response = await fetch(url, {
+		signal: AbortSignal.timeout(20_000),
+		headers: {
+			"User-Agent": "AetherOS-Marketplace/1.2",
+			Accept: typeof accept === "string" && accept.trim() ? accept.trim().slice(0, 200) : "*/*",
+		},
+		redirect: "follow",
+	});
+	const reader = response.body?.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	if (reader) {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => undefined);
+				throw new Error(`远程响应超过大小限制 (${Math.round(maxBytes / 1024)} KB)`);
+			}
+			chunks.push(value);
+		}
+	}
+	return {
+		status: response.status,
+		contentType: response.headers.get("content-type") ?? "",
+		body: Buffer.concat(chunks).toString("utf8"),
+	};
+}
+
 export async function fetchMarketplaceRepoCatalog(repoUrl: string): Promise<FetchedMarketplaceRepo> {
 	const gh = parseGitHubLocation(repoUrl);
 	if (!gh) {

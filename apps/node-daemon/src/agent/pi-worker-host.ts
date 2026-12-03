@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { getAppSettings } from "../conversation-config.js";
 import { tryAutomaticToolApproval } from "../approval-policy.js";
+import { turnAuditEnabled, writeTurnAudit } from "./turn-audit.js";
 import { assertActionAuthorizationExecutable, authorizeAction, beginExecutionMandate, closeExecutionMandate, digestActionArguments, registerMandateRevocationHandler, updateActionAuthorization } from "../authorization-ops.js";
 import { formatForegroundContext } from "../foreground-context.js";
 import { buildRuntimeContextAsync } from "../context-builder.js";
@@ -205,7 +206,10 @@ class PiWorkerHost {
 		this.unregisterSignalAbort = () => {};
 		if (this.sessionId) {
 			const requests = uiResponders.get(this.sessionId);
-			for (const id of this.uiIds) requests?.delete(id);
+			for (const id of this.uiIds) {
+				requests?.delete(id);
+				forgetWorkerUiRequest(this.sessionId, id);
+			}
 			this.uiIds.clear();
 			if (requests && !requests.size) uiResponders.delete(this.sessionId);
 		}
@@ -254,6 +258,7 @@ class PiWorkerHost {
 				const uiId = typeof event?.id === "string" ? event.id : message.requestId;
 				this.uiIds.add(uiId);
 				this.registerUiResponse(uiId, message.requestId);
+				rememberWorkerUiRequest(this.sessionId ?? "", uiId, event);
 				this.callbacks.onUiRequest?.(event);
 				return;
 			}
@@ -438,7 +443,37 @@ export function registerPiWorkerUiResponder(sessionId: string, requestId: string
 }
 export function respondToPiWorkerUi(sessionId: string, response: Record<string, unknown>): boolean {
 	const requests = uiResponders.get(sessionId); const id = typeof response.id === "string" ? response.id : ""; const respond = requests?.get(id);
-	if (!respond) return false; requests!.delete(id); if (!requests!.size) uiResponders.delete(sessionId); respond(response); return true;
+	if (!respond) return false; requests!.delete(id); if (!requests!.size) uiResponders.delete(sessionId);
+	forgetWorkerUiRequest(sessionId, id);
+	respond(response);
+	return true;
+}
+
+/**
+ * Blocking UI requests (`ask_user`, extension dialogs) are pushed as events, but an event
+ * can be missed while a window reloads or a stream reconnects. Keeping the open requests
+ * queryable lets the renderer poll them back instead of leaving the tool waiting invisible.
+ */
+const pendingWorkerUiRequests = new Map<string, Map<string, Record<string, unknown>>>();
+function rememberWorkerUiRequest(sessionId: string, id: string, event: Record<string, unknown>): void {
+	if (!sessionId) return;
+	const requests = pendingWorkerUiRequests.get(sessionId) ?? new Map<string, Record<string, unknown>>();
+	requests.set(id, event);
+	pendingWorkerUiRequests.set(sessionId, requests);
+}
+function forgetWorkerUiRequest(sessionId: string, id: string): void {
+	const requests = pendingWorkerUiRequests.get(sessionId);
+	if (!requests) return;
+	requests.delete(id);
+	if (!requests.size) pendingWorkerUiRequests.delete(sessionId);
+}
+export function listPendingPiWorkerUiRequests(sessionId?: string): Array<{ sessionId: string; event: Record<string, unknown> }> {
+	const rows: Array<{ sessionId: string; event: Record<string, unknown> }> = [];
+	for (const [owner, requests] of pendingWorkerUiRequests) {
+		if (sessionId && owner !== sessionId) continue;
+		for (const event of requests.values()) rows.push({ sessionId: owner, event });
+	}
+	return rows;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -784,6 +819,8 @@ async function runPiTurnWithReservedMemory(
 		throw new Error("Pi child-agent recursion limit exceeded (maximum depth is 2)");
 	}
 	const { executionSource, autonomous } = admitted;
+	const hostStartedAt = Date.now();
+	let hostPrepareMs: number | undefined;
 	const category: PiUsageCategory = ["interactive_session", "gateway_write", "gateway_read", "swarm_worker"].includes(executionSource) ? "personal" : "execution";
 	let budget: PiRunBudget;
 	let permissionMode: "bypass" | "workspace";
@@ -846,6 +883,7 @@ async function runPiTurnWithReservedMemory(
 				buildRuntimeContextAsync(options.cwd, options.contextQuery ?? options.prompt, hostMandateId, options.uiSessionId).catch(() => undefined),
 				keepWarm ? loadAetherPiModelConfig().catch(() => ({ providers: [] })) : Promise.resolve({ providers: [] }),
 			]);
+			hostPrepareMs = Date.now() - hostStartedAt;
 			mcpLease = loadedMcp;
 			precomputedRuntimeContext = preContext;
 			if (executionSource === "interactive_session" && !autonomous) {
@@ -982,5 +1020,16 @@ async function runPiTurnWithReservedMemory(
 		}
 		finishPiRunBudget(category, used, reservation.reservedTokens, reservation.reservationId);
 		if (autonomous) finishAutonomousAction(outcome === "completed" ? true : outcome === "cancelled" ? "cancelled" : false, failure);
+		if (turnAuditEnabled()) {
+			writeTurnAudit({
+				kind: "host",
+				sessionId: options.uiSessionId,
+				source: executionSource,
+				warmSession: keepWarm,
+				prepareMs: hostPrepareMs ?? null,
+				totalMs: Date.now() - hostStartedAt,
+				pool: getPiWorkerPoolStats(),
+			});
+		}
 	}
 }

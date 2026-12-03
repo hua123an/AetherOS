@@ -711,7 +711,6 @@ const TEXT_DOCUMENT_EXTENSIONS = new Set([
 	"mjs",
 	"py",
 	"rb",
-	"rs",
 	"sh",
 	"sql",
 	"svg",
@@ -1262,7 +1261,7 @@ export function analyzeCommandExecutionState(
 		return {
 			title: `网络依赖下载耗时较长 (已耗时 ${elapsedSeconds}s)`,
 			detail: "依赖下载受当前网络带宽与源延迟影响。若长时间无输出，可能遇到镜像源连接超时。",
-			suggestion: "可检查网络或国内镜像源配置（如 npm registry / crates.io 镜像）。",
+			suggestion: "可检查网络或国内镜像源配置（如 npm registry 镜像）。",
 		};
 	}
 

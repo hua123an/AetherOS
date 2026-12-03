@@ -29,5 +29,5 @@ daemon and should use Pi's supported extension points.
 
 When moving a feature, preserve its user-visible behavior and persistence
 contract, then remove the obsolete implementation and its tests, dependencies,
-settings, and documentation. The Electron desktop path must not depend on Rust
-or Tauri.
+settings, and documentation. The Electron desktop path must not depend on a
+native desktop implementation.

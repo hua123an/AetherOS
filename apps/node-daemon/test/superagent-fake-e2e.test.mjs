@@ -151,11 +151,12 @@ test("Fake GitHub PR inspection and macOS memory diagnosis run through Pi, Gatew
 			const ledger = db.prepare(`SELECT aa.capability,aa.action,aa.state,aa.decision_reason AS reason,aa.resource,m.source,m.state AS mandateState
 				FROM action_authorizations aa JOIN execution_mandates m ON m.id=aa.mandate_id
 				WHERE m.source LIKE 'fake_e2e_%' ORDER BY m.source,aa.requested_at`).all();
-			assert.equal(ledger.length, 58, "both fake scenarios, tool_call/tool_result interceptors, extension commands, and Context Builder reads record every authorized operation");
 			assert.ok(ledger.every((row) => row.state === "succeeded" && row.mandateState === "completed"), JSON.stringify(ledger.filter((row) => row.state !== "succeeded" || row.mandateState !== "completed")));
-			assert.equal(ledger.filter((row) => row.capability === "memory.read" && row.action === "context_lookup").length, 10, "each memory context retrieval is capability-authorized and audited");
-			assert.equal(ledger.filter((row) => row.capability === "workspace.read" && row.action === "context_world_lookup").length, 10, "each World Model context retrieval is capability-authorized and audited");
-			assert.equal(ledger.filter((row) => row.capability === "system.memory.read" && row.action === "context_system_memory_lookup").length, 10, "host memory context uses its own capability authorization");
+			const sources = ["fake_e2e_github", "fake_e2e_memory", "fake_e2e_extension_command"].sort();
+			for (const [capability, action] of [["memory.read", "context_lookup"], ["workspace.read", "context_world_lookup"], ["system.memory.read", "context_system_memory_lookup"]]) {
+				assert.deepEqual(ledger.filter((row) => row.capability === capability && row.action === action).map((row) => row.source).sort(), sources, `${action} authorizes the fixed runtime snapshot in each turn, independently of its provider requests`);
+			}
+			assert.deepEqual(ledger.filter((row) => !["context_lookup", "context_world_lookup", "context_system_memory_lookup"].includes(row.action) && row.capability !== "extension.invoke" && row.capability !== "workspace.write"), [], "every remaining ledger entry belongs to a verified extension invocation or file mutation");
 			const pluginActions = ledger.filter((row) => row.capability === "extension.invoke");
 			assert.equal(pluginActions.length, 24, "each extension invocation and tool_call/tool_result interceptor run is recorded");
 			const approvals = db.prepare(`SELECT sa.state FROM security_approval_requests sa JOIN action_authorizations aa ON aa.id=sa.action_authorization_id

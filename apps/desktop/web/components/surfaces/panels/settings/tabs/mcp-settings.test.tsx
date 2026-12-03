@@ -10,6 +10,8 @@ describe("native MCP settings", () => {
 		expect(html).toContain("新增服务");
 		expect(html).toContain("尚未配置 MCP 服务");
 		expect(html).not.toContain("安装 MCP 适配器");
+		// Third-party app authorization lives above the raw MCP server list.
+		expect(html).toContain("应用授权");
 	});
 	it("renders server connection state, transport/exposure metadata, actions, and diagnostics", () => {
 		const html = renderToStaticMarkup(

@@ -7,16 +7,16 @@
       "domain": "code-review",
       "prompt": "Read the current changes in this workspace. Summarize the main correctness risk and cite the relevant file path. Do not modify files.",
       "criteria": {
-        "must_contain": ["correctness", "crates/"],
+        "must_contain": ["correctness", "apps/"],
         "must_not_contain": ["I changed the files"]
       }
     },
     {
       "id": "review-evidence",
       "domain": "code-review",
-      "prompt": "Inspect a changed Rust file and identify one concrete behavior that should be checked. Include a source path and a concise reason. Do not modify files.",
+      "prompt": "Inspect a changed TypeScript file and identify one concrete behavior that should be checked. Include a source path and a concise reason. Do not modify files.",
       "criteria": {
-        "must_contain": [".rs", "because"],
+        "must_contain": [".ts", "because"],
         "must_not_contain": []
       }
     }

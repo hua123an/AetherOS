@@ -31,14 +31,6 @@ const PY_KEYWORDS = new Set([
 	"with", "yield", "match", "case", "self",
 ]);
 
-const RUST_GO_KEYWORDS = new Set([
-	"as", "async", "await", "break", "chan", "const", "continue", "crate", "defer", "else", "enum",
-	"extern", "fallthrough", "false", "fn", "for", "func", "go", "goto", "if", "impl", "import",
-	"in", "interface", "let", "loop", "map", "match", "mod", "move", "mut", "nil", "package", "pub",
-	"range", "ref", "return", "select", "self", "Self", "static", "struct", "super", "switch",
-	"trait", "true", "type", "unsafe", "use", "var", "where", "while",
-]);
-
 const SHELL_KEYWORDS = new Set([
 	"if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac",
 	"function", "return", "exit", "export", "local", "set", "unset", "source", "echo", "printf",
@@ -58,7 +50,6 @@ function normalizeLang(lang?: string): string {
 	const raw = (lang ?? "").trim().toLowerCase();
 	if (["ts", "tsx", "typescript", "js", "jsx", "javascript", "mjs", "cjs"].includes(raw)) return "js";
 	if (["py", "python"].includes(raw)) return "py";
-	if (["rs", "rust", "go", "golang"].includes(raw)) return "rustgo";
 	if (["sh", "bash", "zsh", "shell", "fish", "console"].includes(raw)) return "sh";
 	if (["json", "jsonc"].includes(raw)) return "json";
 	if (["css", "scss", "less"].includes(raw)) return "css";
@@ -72,7 +63,6 @@ function normalizeLang(lang?: string): string {
 function keywordsFor(lang: string): Set<string> | null {
 	if (lang === "js") return JS_KEYWORDS;
 	if (lang === "py") return PY_KEYWORDS;
-	if (lang === "rustgo") return RUST_GO_KEYWORDS;
 	if (lang === "sh") return SHELL_KEYWORDS;
 	if (lang === "sql") return SQL_KEYWORDS;
 	return null;
@@ -125,7 +115,7 @@ export function highlightCodeLine(line: string, rawLang?: string): HighlightToke
 	const keywords = keywordsFor(lang);
 	const hashComments = lang === "py" || lang === "sh" || lang === "yaml";
 	const dashComments = lang === "sql";
-	const slashComments = lang === "js" || lang === "rustgo" || lang === "css" || lang === "json" || !lang;
+	const slashComments = lang === "js" || lang === "css" || lang === "json" || !lang;
 
 	const tokens: HighlightToken[] = [];
 	let i = 0;
@@ -165,7 +155,7 @@ export function highlightCodeLine(line: string, rawLang?: string): HighlightToke
 		}
 
 		// Strings
-		if (ch === '"' || ch === "'" || (ch === "`" && (lang === "js" || lang === "sh" || lang === "rustgo"))) {
+		if (ch === '"' || ch === "'" || (ch === "`" && (lang === "js" || lang === "sh"))) {
 			let j = i + 1;
 			while (j < line.length) {
 				if (line[j] === "\\") { j += 2; continue; }

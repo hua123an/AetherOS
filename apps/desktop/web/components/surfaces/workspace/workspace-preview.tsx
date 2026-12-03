@@ -3591,7 +3591,7 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 							<input
 								ref={attachmentInput}
 								type="file"
-								accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.pdf,.docx,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.css,.js,.jsx,.mjs,.ts,.tsx,.py,.go,.rs,.java,.c,.cc,.cpp,.h,.sql,.sh,.toml,.svg"
+								accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.pdf,.docx,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.css,.js,.jsx,.mjs,.ts,.tsx,.py,.go,.java,.c,.cc,.cpp,.h,.sql,.sh,.toml,.svg"
 								multiple
 								hidden
 								onChange={(event) => {
@@ -4444,7 +4444,7 @@ function ReferenceContextCard({ title, children }: { title: string; children: Re
 
 function renderFileIcon(basename: string) {
 	const ext = basename.includes(".") ? `.${basename.split(".").pop()!.toLowerCase()}` : "";
-	if ([".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".go", ".c", ".cpp", ".swift", ".java", ".vue"].includes(ext)) {
+	if ([".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".c", ".cpp", ".swift", ".java", ".vue"].includes(ext)) {
 		return <FileCode size={13} className="ref-file-icon code" />;
 	}
 	if ([".json", ".yaml", ".yml", ".toml"].includes(ext)) {

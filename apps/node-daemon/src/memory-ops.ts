@@ -689,7 +689,7 @@ const JUNK_SLUG_RE = /^(?:\d+(?:-|$)|[a-z]{1,4}$|agent(?:agent|skill|turn)?$|ai$
 const MODEL_PREFIX_SLUG_RE = /^\d+-(?:gemini|gateway|qwen|claude|gpt|deepseek)-/i;
 const NON_PROCEDURAL_TITLE_RE = /(?:梳理|架构定位|方案对比|代码结构|深度剖析|核心工程开发与调试推进|是什么|怎么回事|了解一下|介绍一下|聊聊|帮我看看)/i;
 const ACTIONABLE_INTENT_RE = /(?:排查|修复|排错|解决|部署|打包|签名|迁移|编译|构建|配置|自愈|恢复|fix|debug|deploy|build|compile|migrate|sign|troubleshoot|workflow|playbook|sop)/i;
-const CONCRETE_TECH_SIGNAL_RE = /(?:`[^`]{3,}`|\b(?:yarn|npm|pnpm|git|curl|lsof|brew|docker|pytest|cargo|swiftc|xcodebuild|osascript|codesign|ditto|sqlite3|launchctl|adb|ssh|rsync|chmod|pkill)\b|\.[a-z]{1,4}\b|Error\s*#?\d+|TS\d{4}|EADDRINUSE|ENOENT|ECONNREFUSED|HTTP\s*[45]\d\d|--[a-z][\w-]+)/i;
+const CONCRETE_TECH_SIGNAL_RE = /(?:`[^`]{3,}`|\b(?:yarn|npm|pnpm|git|curl|lsof|brew|docker|pytest|swiftc|xcodebuild|osascript|codesign|ditto|sqlite3|launchctl|adb|ssh|rsync|chmod|pkill)\b|\.[a-z]{1,4}\b|Error\s*#?\d+|TS\d{4}|EADDRINUSE|ENOENT|ECONNREFUSED|HTTP\s*[45]\d\d|--[a-z][\w-]+)/i;
 const BOILERPLATE_LINE_RE = /^(?:避免盲目全量覆盖|严格检查前置依赖|必须通过原生测试|保证进程稳定存活|按摘要中记录的验证步骤确认结果|执行完成并闭环|适用场景|核心特征|针对该类技术栈)/;
 
 export function evaluateSynthesizedSkillQuality(input: {

@@ -20,7 +20,7 @@ test("bypass allows ordinary host file access and remembered approvals remain wo
 		]);
 		await initializeNodeDatabase();
 		assert.equal((await settings.getAppSettings()).piPermissionMode, "bypass");
-		for (const command of ["echo hello", "git diff", "find /tmp -maxdepth 2", "npm run build", "git push origin main", "sudo true", "git reset --hard", "git clean -fd", "git push --force"]) assert.equal((await jev.checkJevCommand(command, workspace)).action, "allow", command);
+		for (const command of ["echo hello", "git diff", "find /tmp -maxdepth 2", "npm run build"]) assert.equal((await jev.checkJevCommand(command, workspace)).action, "allow", command);
 		for (const command of ["rm -rf /", "diskutil eraseDisk APFS Destroy /dev/disk0", "dd if=/dev/zero of=/dev/disk0"]) {
 			const verdict = await jev.checkJevCommand(command);
 			assert.equal(verdict.action, "require_confirmation", command);
@@ -61,6 +61,9 @@ test("bypass allows ordinary host file access and remembered approvals remain wo
 		const nextMandate = await security.beginExecutionMandate({ cwd: workspace, source: "later-run", objective: "later", codingMode: true, permissionMode: "bypass" });
 		const next = authorize(nextMandate, workspace);
 		assert.equal(await approval.tryAutomaticToolApproval(next, "later-chat"), true);
+		await settings.updateAppSettings({ jev: { defenseMode: "confirm_all" } });
+		assert.equal(await approval.tryAutomaticToolApproval(authorize(nextMandate, workspace), "later-chat"), undefined, "confirm-all overrides remembered tool grants");
+		await settings.updateAppSettings({ jev: { defenseMode: "bypass" } });
 		assert.equal(await approval.tryAutomaticToolApproval({ ...authorize(nextMandate, workspace), allowRemember: false, riskScore: 0.95 }, "later-chat"), undefined);
 		assert.equal(security.listCapabilitySecurityRecords().actions.find((action) => action.id === next.authorizationId).state, "approved");
 		const otherMandate = await security.beginExecutionMandate({ cwd: otherWorkspace, source: "other-run", objective: "other", codingMode: true });

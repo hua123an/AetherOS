@@ -41,7 +41,7 @@ test('reopening a settled request ID returns its answer without another model ca
   } finally {await f.cleanup();}
 });
 
-test('Aether host tools execute through the Rust host request path',async()=>{
+test('Aether host tools execute through the host request path',async()=>{
   const f=await fixture();
   try {
     f.request.hostTools=[{name:'read',description:'Read a file through AetherOS',replay:'safe',

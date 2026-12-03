@@ -50,13 +50,80 @@ import { buildPersonaSection, createPersonaContextExtension } from "./persona-co
 import { tryAutomaticToolApproval } from "../approval-policy.js";
 import { recallContextMemory, type ContextMemoryRecord } from "../memory-ops.js";
 import { extractReferencedSessionIds, listReadableSessions, readCrossSession, searchCrossSessions } from "../session-recall.js";
-import { createRunGovernance, DEFAULT_PI_RUN_BUDGET, enforceHardRunLimits, INTERACTIVE_RUN_MS, INTERACTIVE_RUN_TOKENS, MAX_INTERACTIVE_TOOL_CALLS, interactiveRunBudget, type PiRunBudget } from "./run-governance.js";
+import { createBudgetClock, createRunGovernance, DEFAULT_PI_RUN_BUDGET, enforceHardRunLimits, INTERACTIVE_RUN_MS, INTERACTIVE_RUN_TOKENS, MAX_INTERACTIVE_TOOL_CALLS, interactiveRunBudget, type PiRunBudget } from "./run-governance.js";
+import { createTurnCallTimer, turnAuditEnabled, writeTurnAudit } from "./turn-audit.js";
+import { beginForegroundTurn } from "./foreground-turn.js";
 import { finishAutonomousAction, finishPiRunBudget, piWorkerCapacityError, registerKillSwitchHandler, reserveAutonomousAction, reservePiRunBudget, type PiUsageCategory } from "../safety-ops.js";
 import { listCachedPiExtensionCommands, loadIsolatedPiExtensions } from "./extension-host.js";
 import { getDisabledSkillNames, resolveInstalledPackageSkillDirs } from "../capability-ops.js";
-import { runPiTurnInWorker, respondToPiWorkerUi } from "./pi-worker-host.js";
+import { listPendingPiWorkerUiRequests, runPiTurnInWorker, respondToPiWorkerUi } from "./pi-worker-host.js";
 
-const pendingPiUiResponses = new Map<string, Map<string, (value: unknown) => void>>();
+const pendingPiUiResponses = new Map<string, Map<string, { resolve: (value: unknown) => void; event: Record<string, unknown> }>>();
+
+/**
+ * A run's budget clock, keyed by the session it belongs to. Human waits (`ask_user`,
+ * approval cards) pause the clock, so a question nobody answers in time costs the turn
+ * nothing and an answered question cannot silently eat the run's remaining budget.
+ */
+const runBudgetClocks = new Map<string, ReturnType<typeof createBudgetClock>>();
+/** Blocking UI requests currently open, per session, so each one releases exactly once. */
+const openUiWaits = new Map<string, Set<string>>();
+
+function registerRunBudgetClock(key: string | undefined, clock: ReturnType<typeof createBudgetClock>): () => void {
+	if (!key) return () => undefined;
+	runBudgetClocks.set(key, clock);
+	return () => { if (runBudgetClocks.get(key) === clock) runBudgetClocks.delete(key); };
+}
+
+function beginRunWait(key: string | undefined): void {
+	if (key) runBudgetClocks.get(key)?.beginWait();
+}
+
+function endRunWait(key: string | undefined): void {
+	if (key) runBudgetClocks.get(key)?.endWait();
+}
+
+function beginUiWait(sessionId: string, requestId: string): void {
+	const open = openUiWaits.get(sessionId) ?? new Set<string>();
+	open.add(requestId);
+	openUiWaits.set(sessionId, open);
+	beginRunWait(sessionId);
+}
+
+function endUiWait(sessionId: string, requestId: string): void {
+	const open = openUiWaits.get(sessionId);
+	if (!open?.delete(requestId)) return;
+	if (open.size === 0) openUiWaits.delete(sessionId);
+	endRunWait(sessionId);
+}
+
+function releaseUiWaits(sessionId: string): void {
+	const open = openUiWaits.get(sessionId);
+	if (!open) return;
+	openUiWaits.delete(sessionId);
+	for (let index = 0; index < open.size; index++) endRunWait(sessionId);
+}
+
+async function withRunWait<T>(key: string | undefined, work: () => Promise<T>): Promise<T> {
+	if (!key) return work();
+	beginRunWait(key);
+	try { return await work(); } finally { endRunWait(key); }
+}
+
+/**
+ * Open blocking UI requests for the whole daemon. The renderer polls this so a missed
+ * `extension_ui_request` event cannot leave `ask_user` (or an extension dialog) waiting
+ * invisibly until the tool times out.
+ */
+export function listPendingPiUiRequests(sessionId?: string): Array<{ sessionId: string; event: Record<string, unknown> }> {
+	const rows: Array<{ sessionId: string; event: Record<string, unknown> }> = [];
+	for (const [owner, requests] of pendingPiUiResponses) {
+		if (sessionId && owner !== sessionId) continue;
+		for (const { event } of requests.values()) rows.push({ sessionId: owner, event });
+	}
+	for (const row of listPendingPiWorkerUiRequests(sessionId)) rows.push(row);
+	return rows;
+}
 
 function globalSkillPaths(root: string): string[] {
 	try {
@@ -69,11 +136,12 @@ export function respondToPiUi(sessionId: string, response: Record<string, unknow
 	const pending = pendingPiUiResponses.get(sessionId)?.get(id);
 	if (!pending) return respondToPiWorkerUi(sessionId, response);
 	pendingPiUiResponses.get(sessionId)?.delete(id);
-	if (response.cancelled === true) pending(undefined);
-	else if (typeof response.confirmed === "boolean") pending(response.confirmed);
-	else if (typeof response.value === "boolean") pending(response.value);
-	else if (typeof response.value === "string") pending(response.value);
-	else pending(undefined);
+	endUiWait(sessionId, id);
+	if (response.cancelled === true) pending.resolve(undefined);
+	else if (typeof response.confirmed === "boolean") pending.resolve(response.confirmed);
+	else if (typeof response.value === "boolean") pending.resolve(response.value);
+	else if (typeof response.value === "string") pending.resolve(response.value);
+	else pending.resolve(undefined);
 	return true;
 }
 
@@ -85,19 +153,22 @@ function requestPiUi(
 	signal?: AbortSignal,
 ): Promise<unknown> {
 	if (signal?.aborted) return Promise.resolve(undefined);
-	const pending = pendingPiUiResponses.get(sessionId) ?? new Map<string, (value: unknown) => void>();
+	const pending = pendingPiUiResponses.get(sessionId) ?? new Map<string, { resolve: (value: unknown) => void; event: Record<string, unknown> }>();
 	pendingPiUiResponses.set(sessionId, pending);
 	return new Promise((resolve) => {
 		const id = randomUUID();
+		const event = { type: "extension_ui_request", id, method, ...fields };
 		const finish = (value: unknown) => {
 			pending.delete(id);
 			signal?.removeEventListener("abort", onAbort);
+			endUiWait(sessionId, id);
 			resolve(value);
 		};
 		const onAbort = () => finish(undefined);
-		pending.set(id, finish);
+		pending.set(id, { resolve: finish, event });
 		signal?.addEventListener("abort", onAbort, { once: true });
-		emit({ type: "extension_ui_request", id, method, ...fields });
+		beginUiWait(sessionId, id);
+		emit(event);
 	});
 }
 
@@ -133,8 +204,9 @@ function createPiUiContext(sessionId: string, emit: (event: unknown) => void): E
 function clearPiUiRequests(sessionId: string): void {
 	const pending = pendingPiUiResponses.get(sessionId);
 	if (!pending) return;
-	for (const resolve of pending.values()) resolve(undefined);
+	for (const [id, entry] of pending) { entry.resolve(undefined); endUiWait(sessionId, id); }
 	pendingPiUiResponses.delete(sessionId);
+	releaseUiWaits(sessionId);
 }
 
 export type PiSessionOptions = {
@@ -218,6 +290,32 @@ export type PiMutableTurnContext = {
 
 export const DEFAULT_MCP_TOOL_SEARCH_THRESHOLD = 8;
 
+/**
+ * Tool schemas are re-sent on every model call of a turn, so a declared tool costs its tokens on
+ * every step. This defers the namespaces a normal turn never touches — macOS integration helpers
+ * and the swarm coordination verbs — behind Pi's `tool_search`. They stay callable and discoverable;
+ * they just stop being declared on every request.
+ *
+ * The rest is deliberately left declared: the runtime's own prompt text refers to those tools by
+ * name, and the provider-contract tests pin them as visible (`web_*`, `browser`, `calendar`,
+ * `task_*`, `system_memory_status`, MCP below its threshold). `AETHER_DEFER_OPTIONAL_TOOLS=0`
+ * disables this policy entirely.
+ */
+export const DEFERRED_TOOL_NAME_PATTERN = /^(macos_|swarm_)/;
+
+/** Optional tools are deferred behind `tool_search` unless the caller opts out. */
+export function shouldDeferOptionalTools(): boolean {
+	return process.env.AETHER_DEFER_OPTIONAL_TOOLS !== "0";
+}
+
+/**
+ * Byte budget for the skill catalog section. Every callable skill keeps its name and path — the
+ * model needs an address to `read` the full SKILL.md — while the one-line discovery description
+ * is what gets trimmed. Descriptions beyond a few hundred bytes are not what decides whether a
+ * skill is worth opening.
+ */
+export const SKILL_CATALOG_MAX_BYTES = 4_000;
+
 /** Build a Pi SDK `SettingsManager` populated with AetherOS's cache-warming, transport, and v1.6.1 notice settings. */
 export function buildPiSettingsManager(appSettings: Record<string, unknown> = {}): SettingsManager {
 	const rawCacheWarming = appSettings.cacheWarming;
@@ -261,6 +359,7 @@ export function isMcpToolName(name: string): boolean {
 export function resolveToolSearchPlan<T extends ToolDefinition>(
 	tools: T[],
 	threshold = DEFAULT_MCP_TOOL_SEARCH_THRESHOLD,
+	options: { deferOptional?: boolean } = {},
 ): {
 	tools: T[];
 	enableToolSearch: boolean;
@@ -275,7 +374,8 @@ export function resolveToolSearchPlan<T extends ToolDefinition>(
 		const explicitExposure = (tool as ToolDefinition & { exposure?: string }).exposure;
 		const shouldDefer =
 			explicitExposure === "deferred"
-			|| (autoDeferMcp && isMcpToolName(tool.name) && explicitExposure !== "direct");
+			|| (autoDeferMcp && isMcpToolName(tool.name) && explicitExposure !== "direct")
+			|| (options.deferOptional === true && explicitExposure !== "direct" && DEFERRED_TOOL_NAME_PATTERN.test(tool.name));
 		if (shouldDefer) {
 			deferredToolNames.push(tool.name);
 			return { ...tool, exposure: "deferred" as const };
@@ -836,7 +936,9 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 			? loadIsolatedPiExtensions(agentDir, getMandateId(), approvalHandler, sessionEntries)
 			: Promise.resolve({ tools: [], commands: [], interceptors: [], dispatchEvent: async () => {}, dispose: () => {} }),
 		!minimalContext && extensionsEnabled && getMandateId() && !mcpLoadedByHost
-			? loadMcpTools({ cwd, mandateId: getMandateId(), signal, scope: uiSessionId, requestApproval: approvalHandler, onServerState: onMcpServerState })
+			// `pooled` reuses the daemon's warm MCP clients: an in-process turn no longer gets the
+			// host's pooled lease, and reconnecting every server each turn would undo the win.
+			? loadMcpTools({ cwd, mandateId: getMandateId(), signal, scope: uiSessionId, requestApproval: approvalHandler, onServerState: onMcpServerState, pooled: true })
 			: Promise.resolve({ tools: [], dispose: async () => {} }),
 		!minimalContext ? import("./browser-tools.js") : Promise.resolve(undefined),
 		getUserProfile(),
@@ -1106,7 +1208,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 			: DEFAULT_MCP_TOOL_SEARCH_THRESHOLD;
 		const toolSearchPlan = minimalContext
 			? { tools: cappedTools, enableToolSearch: false, activeToolNames: cappedTools.map((tool) => tool.name), deferredToolNames: [] as string[] }
-			: resolveToolSearchPlan(cappedTools, configuredThreshold);
+			: resolveToolSearchPlan(cappedTools, configuredThreshold, { deferOptional: shouldDeferOptionalTools() });
 		const guardedTools = toolSearchPlan.tools;
 		const commandFactories: ExtensionFactory[] = isolatedExtensions.commands.map((command) => (pi) => {
 			pi.registerCommand(command.name, {
@@ -1119,10 +1221,12 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 						activeTurnCtx.onUiRequest({ type: "extension_ui_request", id, ...request });
 						return;
 					}
-					const pending = pendingPiUiResponses.get(uiSessionId) ?? new Map<string, (value: unknown) => void>();
+					const pending = pendingPiUiResponses.get(uiSessionId) ?? new Map<string, { resolve: (value: unknown) => void; event: Record<string, unknown> }>();
 					pendingPiUiResponses.set(uiSessionId, pending);
-					pending.set(id, respond);
-					activeTurnCtx.onUiRequest({ type: "extension_ui_request", id, ...request });
+					const event = { type: "extension_ui_request", id, ...request };
+					pending.set(id, { resolve: (value) => respond(value), event });
+					beginUiWait(uiSessionId, id);
+					activeTurnCtx.onUiRequest(event);
 				}),
 			});
 		});
@@ -1148,7 +1252,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 						.find((provider) => provider.providerId === context.model?.provider)?.models
 						.find((entry) => entry.id === context.model?.id);
 					if (!configuredModel?.maxHistoryBytes) return;
-					const catalog = compactSkillCatalog(event.systemPromptOptions.skills);
+					const catalog = compactSkillCatalog(event.systemPromptOptions.skills, SKILL_CATALOG_MAX_BYTES);
 					if (catalog) event.systemPromptOptions.sections.skills = catalog;
 				});
 				pi.on("context_with_system", (event, context) => {
@@ -1156,7 +1260,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 						.find((provider) => provider.providerId === context.model?.provider)?.models
 						.find((entry) => entry.id === context.model?.id);
 					if (!configuredModel?.maxHistoryBytes) return;
-					return { messages: compactRelaySkillMessages(event.messages, compactSkillCatalog(resourceLoader.getSkills().skills)) };
+					return { messages: compactRelaySkillMessages(event.messages, compactSkillCatalog(resourceLoader.getSkills().skills, SKILL_CATALOG_MAX_BYTES)) };
 				});
 			},
 			...(minimalContext ? [] : [createRuntimeContextRefreshExtension(cwd, activeTurnCtx.contextQuery, getMandateId() || undefined, uiSessionId, activeTurnCtx.precomputedRuntimeContext, activeTurnCtx)]),
@@ -1284,6 +1388,28 @@ export type PiTurnOptions = PiSessionOptions & {
 	onMandateReady?: (mandateId: string) => void;
 };
 
+/**
+ * Where a turn's Pi session runs.
+ *
+ * Interactive turns run in the daemon process. The isolated worker costs a process round trip plus
+ * a fresh `createPiSession` per turn, which measured **+4.3s of first-token latency** against a mock
+ * provider that streamed in 6.2s: 4801ms to the first delta through the worker versus 521ms in
+ * process, with the provider's own duration identical in both. A user waiting on a reply cannot pay
+ * that; the isolation it buys (per-turn RSS/CPU budget, crash containment) still applies to the
+ * autonomous paths — task runs, swarm workers and gateway actions keep the worker.
+ *
+ * `AETHER_PI_INTERACTIVE_WORKER=1` restores worker isolation for interactive turns.
+ */
+export function resolveTurnExecution(
+	executionSource: string,
+	options: { workerChild?: boolean; env?: Pick<NodeJS.ProcessEnv, "AETHER_PI_WORKER_CHILD" | "AETHER_PI_INTERACTIVE_WORKER"> } = {},
+): "in-process" | "worker" {
+	const env = options.env ?? process.env;
+	if (options.workerChild || env.AETHER_PI_WORKER_CHILD === "1") return "in-process";
+	if (executionSource === "interactive_session") return env.AETHER_PI_INTERACTIVE_WORKER === "1" ? "worker" : "in-process";
+	return "worker";
+}
+
 /** Run one complete Pi agent turn and return its assistant messages and text. */
 export async function runPiTurn(options: PiTurnOptions) {
 	// Every turn (chat, task, swarm member) feeds the same per-conversation ring the swarm pane
@@ -1302,9 +1428,13 @@ export async function runPiTurn(options: PiTurnOptions) {
 	const finish = (outcome: "done" | "error") => {
 		if (activityKey) finishActivity(activityKey, outcome);
 	};
+	// Background model work (insights, predictions, consolidation) yields while this runs, so it
+	// cannot queue ahead of the reply the user is waiting on. Deeper tasks are not "foreground".
+	const executionSource = options.executionSource ?? (options.uiSessionId ? "interactive_session" : "managed_execution");
+	const endForeground = executionSource === "interactive_session" ? beginForegroundTurn() : () => undefined;
 	let settled = false;
 	try {
-		const result = process.env.AETHER_PI_WORKER_CHILD === "1" || observed.workerChild
+		const result = resolveTurnExecution(executionSource, { workerChild: observed.workerChild }) === "in-process"
 			? await runPiTurnInProcess(observed)
 			: await runPiTurnInWorker(observed);
 		settled = true;
@@ -1316,6 +1446,7 @@ export async function runPiTurn(options: PiTurnOptions) {
 		throw error;
 	} finally {
 		if (!settled && activityKey) finishActivity(activityKey, "error");
+		endForeground();
 	}
 }
 
@@ -1368,6 +1499,11 @@ export async function runPiTurnInProcess({ prompt, images, signal, onSession, on
 	}
 	const settings = await getAppSettings();
 	const permissionMode = sessionOptions.permissionMode ?? (settings.piPermissionMode === "workspace" ? "workspace" : "bypass");
+	// Both `ask_user` and approval cards are human waits; one key pauses the clock for all of them.
+	const runWaitKey = uiSessionId ?? sessionOptions.existingMandateId;
+	const requestToolApproval = sessionOptions.requestToolApproval
+		? (approval: Parameters<JevApprovalHandler>[0]) => withRunWait(runWaitKey, () => sessionOptions.requestToolApproval!(approval))
+		: undefined;
 	const executionSource = sessionOptions.executionSource ?? (uiSessionId ? "interactive_session" : "managed_execution");
 	const autonomousExecution = ["task_runtime", "superagent_worker", "swarm_worker"].includes(executionSource)
 		|| (executionSource === "managed_execution" && sessionOptions.codingMode === true);
@@ -1429,24 +1565,32 @@ export async function runPiTurnInProcess({ prompt, images, signal, onSession, on
 	const setupSignal = signal ? AbortSignal.any([signal, setupController.signal]) : setupController.signal;
 	const abort = () => { setupController.abort(signal?.reason ?? new Error("Pi turn cancelled")); void session?.abort(); };
 	const unregisterKillSwitch = registerKillSwitchHandler(abort);
-	let budgetTimer: NodeJS.Timeout | undefined;
 	const unregisterRevocation = registerMandateRevocationHandler(mandateId, abort);
 	signal?.addEventListener("abort", abort, { once: true });
+	let budgetClock: ReturnType<typeof createBudgetClock> | undefined;
+	let unregisterBudgetClock: () => void = () => undefined;
+	const auditStartedAt = Date.now();
+	const auditTimer = turnAuditEnabled() ? createTurnCallTimer() : undefined;
 	try {
 		if (signal?.aborted) throw signal.reason ?? new Error("Pi turn cancelled");
-		if (effectiveBudget.maxDurationMs !== undefined) {
-			if (!Number.isFinite(effectiveBudget.maxDurationMs) || effectiveBudget.maxDurationMs <= 0) throw new Error("Pi run time budget must be a positive finite number");
-			budgetTimer = setTimeout(() => { governance.expire(`Pi run exceeded the ${effectiveBudget.maxDurationMs}ms time budget`); abort(); }, effectiveBudget.maxDurationMs);
-			budgetTimer.unref();
+		if (effectiveBudget.maxDurationMs !== undefined && (!Number.isFinite(effectiveBudget.maxDurationMs) || effectiveBudget.maxDurationMs <= 0)) {
+			throw new Error("Pi run time budget must be a positive finite number");
 		}
+		// A blocking human wait does not consume the run's wall clock.
+		budgetClock = createBudgetClock(governance, effectiveBudget.maxDurationMs, abort);
+		unregisterBudgetClock = registerRunBudgetClock(runWaitKey ?? mandateId, budgetClock);
 		const created = await createPiSession({
 			...sessionOptions,
 			permissionMode,
 			signal: setupSignal,
 			contextQuery: prompt,
 			mandateId,
+			requestToolApproval,
 			jevSessionId: uiSessionId ?? randomUUID(),
-			onJevEvent: onEvent as unknown as ((event: Record<string, unknown>) => void) | undefined,
+			onJevEvent: (event) => {
+				if (auditTimer) auditTimer.observe(event);
+				onEvent?.(event as unknown as AgentSessionEvent);
+			},
 			onProviderStatus: (statusEvent) => onEvent?.(statusEvent as unknown as AgentSessionEvent),
 			uiSessionId,
 			onUiRequest,
@@ -1524,7 +1668,23 @@ export async function runPiTurnInProcess({ prompt, images, signal, onSession, on
 	} finally {
 		signal?.removeEventListener("abort", abort);
 		unregisterKillSwitch();
-		if (budgetTimer) clearTimeout(budgetTimer);
+		unregisterBudgetClock();
+		budgetClock?.dispose();
+		if (auditTimer) {
+			const firstCall = auditTimer.firstCallAt();
+			const usage = governance.usage();
+			writeTurnAudit({
+				kind: "turn",
+				sessionId: uiSessionId,
+				worker: workerChild,
+				outcome,
+				setupMs: firstCall === undefined ? null : firstCall - auditStartedAt,
+				totalMs: Date.now() - auditStartedAt,
+				toolCalls: usage.toolCalls,
+				calls: auditTimer.calls(),
+				...auditTimer.flags(),
+			});
+		}
 		const usage = governance.usage();
 		if (!workerChild) finishPiRunBudget(budgetCategory, usage.totalTokens, budgetReservation.reservedTokens, budgetReservation.reservationId);
 		if (autonomousExecution && !workerChild) finishAutonomousAction(outcome === "completed" ? true : outcome === "cancelled" ? "cancelled" : false, turnFailure);
@@ -1590,12 +1750,17 @@ export async function createWarmInteractivePiSession(
 	}
 	const settings = await getAppSettings();
 	const permissionMode = sessionOptions.permissionMode ?? (settings.piPermissionMode === "workspace" ? "workspace" : "bypass");
+	// Both `ask_user` and approval cards are human waits; one key makes them all pause the clock.
+	const runWaitKey = uiSessionId ?? sessionOptions.existingMandateId;
+	const requestToolApproval = sessionOptions.requestToolApproval
+		? (approval: Parameters<NonNullable<PiTurnOptions["requestToolApproval"]>>[0]) => withRunWait(runWaitKey, () => sessionOptions.requestToolApproval!(approval))
+		: undefined;
 	const turnContext: PiMutableTurnContext = {
 		mandateId: sessionOptions.existingMandateId ?? sessionOptions.mandateId,
 		contextQuery: prompt,
 		precomputedRuntimeContext: sessionOptions.precomputedRuntimeContext,
 		turnEpoch: 0,
-		requestToolApproval: sessionOptions.requestToolApproval,
+		requestToolApproval,
 		onUiRequest,
 		onJevEvent: onEvent as unknown as ((event: Record<string, unknown>) => void) | undefined,
 		onProviderStatus: (statusEvent) => onEvent?.(statusEvent as unknown as AgentSessionEvent),
@@ -1691,6 +1856,9 @@ export async function createWarmInteractivePiSession(
 			);
 			const governance = createRunGovernance(effectiveBudget);
 			const ownsMandate = !turnOptions.existingMandateId;
+			// `ask_user` and approval cards pause this run's clock; the key must match the
+			// session id the UI waits and the worker IPC report under.
+			const warmWaitKey = turnOptions.uiSessionId ?? turnOptions.existingMandateId;
 			const turnMandateId = turnOptions.existingMandateId ?? await beginExecutionMandate({
 				sessionId: turnOptions.authorizationSessionId ?? turnOptions.uiSessionId,
 				parentMandateId: turnOptions.parentMandateId,
@@ -1711,7 +1879,8 @@ export async function createWarmInteractivePiSession(
 			const unregisterKillSwitch = registerKillSwitchHandler(abort);
 			const unregisterRevocation = registerMandateRevocationHandler(turnMandateId, abort);
 			turnOptions.signal?.addEventListener("abort", abort, { once: true });
-			let budgetTimer: NodeJS.Timeout | undefined;
+			let budgetClock: ReturnType<typeof createBudgetClock> | undefined;
+			let unregisterBudgetClock: () => void = () => undefined;
 			let outcome: MandateOutcome = "failed";
 
 			turnCount += 1;
@@ -1719,7 +1888,9 @@ export async function createWarmInteractivePiSession(
 			turnContext.contextQuery = turnOptions.prompt;
 			turnContext.precomputedRuntimeContext = turnOptions.precomputedRuntimeContext;
 			turnContext.turnEpoch = turnCount;
-			turnContext.requestToolApproval = turnOptions.requestToolApproval;
+			turnContext.requestToolApproval = turnOptions.requestToolApproval
+				? (approval: Parameters<JevApprovalHandler>[0]) => withRunWait(warmWaitKey, () => turnOptions.requestToolApproval!(approval))
+				: undefined;
 			turnContext.onUiRequest = turnOptions.onUiRequest;
 			turnContext.onJevEvent = turnOptions.onEvent as unknown as ((event: Record<string, unknown>) => void) | undefined;
 			turnContext.onProviderStatus = (statusEvent) => turnOptions.onEvent?.(statusEvent as unknown as AgentSessionEvent);
@@ -1737,16 +1908,12 @@ export async function createWarmInteractivePiSession(
 
 			try {
 				if (turnOptions.signal?.aborted) throw turnOptions.signal.reason ?? new Error("Pi turn cancelled");
-				if (effectiveBudget.maxDurationMs !== undefined) {
-					if (!Number.isFinite(effectiveBudget.maxDurationMs) || effectiveBudget.maxDurationMs <= 0) {
-						throw new Error("Pi run time budget must be a positive finite number");
-					}
-					budgetTimer = setTimeout(() => {
-						governance.expire(`Pi run exceeded the ${effectiveBudget.maxDurationMs}ms time budget`);
-						abort();
-					}, effectiveBudget.maxDurationMs);
-					budgetTimer.unref();
+				if (effectiveBudget.maxDurationMs !== undefined && (!Number.isFinite(effectiveBudget.maxDurationMs) || effectiveBudget.maxDurationMs <= 0)) {
+					throw new Error("Pi run time budget must be a positive finite number");
 				}
+				// A blocking human wait does not consume the run's wall clock.
+				budgetClock = createBudgetClock(governance, effectiveBudget.maxDurationMs, abort);
+				unregisterBudgetClock = registerRunBudgetClock(warmWaitKey, budgetClock);
 
 				if (turnCount > 1 && turnOptions.model) {
 					let desiredModel: Model<any> | undefined;
@@ -1832,7 +1999,7 @@ export async function createWarmInteractivePiSession(
 				turnOptions.signal?.removeEventListener("abort", abort);
 				unregisterKillSwitch();
 				unregisterRevocation();
-				if (budgetTimer) clearTimeout(budgetTimer);
+				if (budgetClock) { unregisterBudgetClock(); budgetClock.dispose(); }
 				turnOptions.onUsage?.(governance.usage());
 				if (uiSessionId) clearPiUiRequests(uiSessionId);
 				if (ownsMandate) closeExecutionMandate(turnMandateId, outcome);

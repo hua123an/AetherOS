@@ -97,6 +97,7 @@ function stripQuotedHereDocuments(command: string): string {
 export function systemCommandRisk(command: string, cwd = process.cwd(), depth = 0): string | undefined {
 	cwd = targetPath(cwd, process.cwd());
 	if (depth > 5) return "嵌套命令超过可检查深度，无法确定是否会破坏系统。";
+	if (/\b(?:curl|wget)\b[^\n|]*\|\s*(?:\w+\s+)*\b(?:ba)?sh\b/i.test(stripQuotedHereDocuments(command))) return "此命令会把网络内容直接交给 Shell 执行，可能修改或损坏本机系统。";
 	let tokens;
 	try { tokens = parse(stripQuotedHereDocuments(command).replace(/\r?\n/g, " ; "), (key) => `\0env:${key}\0`); }
 	catch { return "命令语法无法解析，无法确定删除或系统修改的目标。"; }

@@ -292,7 +292,12 @@ export async function createPiCodingCapabilityTools(cwd: string, mandateId: stri
 		access: async (path) => { await fsAccess(await safePath(path), fsConstants.R_OK | fsConstants.W_OK); },
 		writeFile: async (path, content) => await guardedMutation(path, "edit_file", content, async (safe) => await fsWriteFile(safe, content, { encoding: "utf8", mode: 0o600 })),
 	} });
-	const bashTool = createBashTool(root, { operations: guardedBash });
+	const bashTool = {
+		...createBashTool(root, { operations: guardedBash }),
+		// The SDK's own text says "no default timeout"; the daemon always enforces one, so
+		// state the real numbers instead of letting the model guess.
+		description: `Execute a bash command in the current working directory. Default timeout: ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds; maximum: ${MAX_BASH_TIMEOUT_SECONDS} seconds. Long builds are allowed: pass a larger \`timeout\` rather than backgrounding the command and polling.`,
+	};
 	const grepTool = createGrepTool(root, { operations: {
 		isDirectory: async (path) => (await stat(await safePath(path))).isDirectory(),
 	} });
@@ -317,6 +322,16 @@ export async function createPiCodingCapabilityTools(cwd: string, mandateId: stri
 		readdir: async (path) => await readdir(await safePath(path)),
 	} });
 	return [readTool, writeTool, editTool, bashTool, grepTool, findTool, lsTool] as unknown as ToolDefinition[];
+}
+
+/** A command may not outlive a turn, but a build may outlive a minute. */
+export const MAX_BASH_TIMEOUT_SECONDS = 600;
+export const DEFAULT_BASH_TIMEOUT_SECONDS = 120;
+
+/** Honour the model's timeout up to the ceiling instead of silently clamping it to a minute. */
+export function clampBashTimeout(requested: number | undefined): number {
+	const seconds = typeof requested === "number" && Number.isFinite(requested) && requested > 0 ? requested : DEFAULT_BASH_TIMEOUT_SECONDS;
+	return Math.max(1, Math.min(seconds, MAX_BASH_TIMEOUT_SECONDS));
 }
 
 /** Execute a shell command only after the same policy check used by Pi's Bash tool. */
@@ -359,7 +374,7 @@ export async function executeGatedCommand(
 	const result = await localBashOperations.exec(command, workingDirectory, {
 		onData,
 		...(options.signal ? { signal: options.signal } : {}),
-		timeout: Math.max(1, Math.min(options.timeoutSeconds ?? 60, 60)),
+		timeout: clampBashTimeout(options.timeoutSeconds),
 	});
 	updateActionAuthorization(authorization.authorizationId, result.exitCode === 0 ? "succeeded" : "failed", `Command exited with code ${result.exitCode ?? "unknown"}`);
 	return { exitCode: result.exitCode, output: capture.result() };

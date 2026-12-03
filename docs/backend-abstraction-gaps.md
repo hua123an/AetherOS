@@ -1,6 +1,6 @@
 # 三底座抽象缺口清单（Gap Audit）
 
-> 2026-10-28 审计。范围：`crates/openpi-engine/src/backend/*`（3134 行）+ `agent_loop.rs` 的注入面。
+> 2026-10-28 审计。范围：引擎 `backend` 模块（3134 行）+ `agent_loop` 的注入面。
 > 配套设计稿：`docs/unified-abstraction-plan.md`。本文件只记录**已确认的缺口与证据**，
 > 不做方案争论；每条都带代码位置，便于直接排期。
 
@@ -31,13 +31,13 @@
 ## A. 输入面：喂给模型的东西
 
 ### A1. persona 契约曾完全缺失 —— ✅ 已修 2026-10-28
-- 证据：`TurnPolicy` 原无 persona 字段；`agent_loop.rs:441` 只在 native 局部组装。
+- 证据：`TurnPolicy` 原无 persona 字段；`agent_loop:441` 只在 native 局部组装。
 - 现状：`TurnPolicy.persona_directive` → `runtime_overlay()`（codex 走 `thread/inject_items`
   developer 通道）与 `prompt_for_backend()`（pi）双路注入。
 - 备注：早期判断"codex 走 prompt 拼接"是错的——`runtime_overlay()` 已存在且走非用户通道。
 
 ### A2. 个人上下文（记忆库 / 项目上下文）外部底座收不到 —— ✅ 已修 2026-10-28
-- 证据：`build_personal_context_directive()` 仅被 `agent_loop.rs:446` 调用，进 native system_prompt。
+- 证据：`build_personal_context_directive()` 仅被 `agent_loop:446` 调用，进 native system_prompt。
 - 影响：codex / pi 轮次拿不到记忆库检索结果与项目上下文，跨底座切换等于换了个"失忆"的助手。
 - 修复：`TurnPolicy.personal_directive` + `runtime_overlay()` / `pi_system_prompt()` 双注入（pi 走 spawn-time `--append-system-prompt`，不进用户轮）。
 - 钉住：`backend::tests::overlay_carries_runtime_facts_persona_personal_and_skills`。
@@ -45,8 +45,8 @@
   `Sakurana` 与 `[OpenPI Personal Memory Context]`，且不含用户原话。
 
 ### A3. journal 交接摘要：三套预算、三套通道、三套触发条件
-- codex：`CODEX_DIGEST_BUDGET` + `thread/start` 的 `developerInstructions`（`codex.rs:257-268`）
-- pi：`PI_DIGEST_BUDGET` + `--append-system-prompt`（`pi.rs:177-179`）
+- codex：`CODEX_DIGEST_BUDGET` + `thread/start` 的 `developerInstructions`（`codex:257-268`）
+- pi：`PI_DIGEST_BUDGET` + `--append-system-prompt`（`pi:177-179`）
 - native：`replay()` 全量回放
 - 影响：同一会话换底座，前情详略程度不一致；预算是魔法数字散落两处。
 
@@ -55,7 +55,7 @@
   复核更正：native **并没有**用它做压缩阈值（`context_window` 只到桌面端上下文百分比表），
   它的历史窗口按「用户轮数 + 字节」算；pi 早就同时发 `contextWindow` + `maxTokens`；
   codex 是真的整轮不用。
-- 现状：**唯一事实来源** `backend/mod.rs::ModelCapabilities::for_kind/table()`
+- 现状：**唯一事实来源** `backend/mod::ModelCapabilities::for_kind/table()`
   （`ModelFieldSupport::Honoured(通道) | Dropped(原因)`，一格一句人话，和
   `BackendCapabilities` 同款表）：
   | 底座 | context_window | max_tokens | reasoning |
@@ -100,7 +100,7 @@
 
 现在不再依赖“记得两边一起改”，而是把不变式写进代码：
 
-- `codex.rs::thread_developer_instructions(digest: Option<&str>)` 是 thread 级 developer
+- `codex::thread_developer_instructions(digest: Option<&str>)` 是 thread 级 developer
   载荷的**唯一**构造点，`start_thread()` **无条件**写 `developerInstructions`：
   - `None`（新开会话，没有可接力历史）→ 只有 `OPERATING_RULES`；
   - `Some(digest)`（中途切成 codex）→ `OPERATING_RULES` + `\n\n` + digest；
@@ -133,7 +133,7 @@
   带机器文本的消息。它只在协议不兼容时出现，且优于静默丢事实；本轮没有改动它。
 
 ### B2. native 的 5 条原则硬编码 → ✅ 已闭环 2026-10-29
-- `agent_loop.rs` 的 `format!` 内联文本，与 `backend/mod.rs:221` 的 `OPERATING_RULES` 内容重叠但不共享。
+- `agent_loop` 的 `format!` 内联文本，与 `backend/mod:221` 的 `OPERATING_RULES` 内容重叠但不共享。
 - 后果：改一处不影响另一处，文案漂移无人发现。
 - **修法（已落地）**：拼装点搬到 `backend::native_system_prompt(cwd, facts, ctx_label, beta, persona,
   skills, personal)`，它以 `OPERATING_RULES` 开头，native 独有内容放在
@@ -155,8 +155,8 @@
   不是预算数字问题，留给 C2/D2 一起做。
 
 ### B3. journal 三个写者，一个 schema，无校验 → ✅ 已闭环 2026-10-29
-- codex：`journal_turn_items()`（`codex.rs:517`）
-- pi：`journal_pi_assistant()`（`mod.rs:504`）
+- codex：`journal_turn_items()`（`codex:517`）
+- pi：`journal_pi_assistant()`（`mod:504`）
 - native：会话循环内另一条路径
 - 无 schema 校验：写歪了只能靠 `replay()` 时才发现。
 - **修法（已落地）**：三个写者最终都走 `append_entry` → `append_entry_as(writer, entry)`，
@@ -179,21 +179,21 @@
 ## C. 输出面：拿回来的东西
 
 ### C1. `TurnReport` 只带 text + aborted
-- 定义：`mod.rs:336`。
+- 定义：`mod:336`。
 - 丢失：token 用量、工具调用次数、缓存命中率、模型实际 id、耗时。
 - codex 的 `pump_turn` 内部统计了 `tool_calls`（仅用于预算判断），不外报。
 - 影响：用量/成本面板对三个底座的口径不可比。
 - **2026-10-29 实测新证据（比上面更刺眼）**：`turn_usage` 事件只在
-  `agent_loop.rs:596` 那条「路由到外部底座」的 `BackendRun::Completed` 分支里发；native 在
-  `backend/mod.rs:688` 是 `BackendRun::Unavailable`，它的轮次根本不进那条分支，**所以 native 从不发
+  `agent_loop:596` 那条「路由到外部底座」的 `BackendRun::Completed` 分支里发；native 在
+  `backend/mod:688` 是 `BackendRun::Unavailable`，它的轮次根本不进那条分支，**所以 native 从不发
   `turn_usage`** —— 而 native 是默认底座。用量并非没有：native 每步都写进 journal
-  （`append_assistant_message(..., in_tok, out_tok, cache_read, ...)`，`agent_loop.rs:842`），
+  （`append_assistant_message(..., in_tok, out_tok, cache_read, ...)`，`agent_loop:842`），
   只是没往事件通道上抬。证据是 `scripts/smoke-images.sh` 的隔离探针：一轮带图对话收齐了
   `rpc_ready / message_start / message_update / message_end / turn_end / agent_settled`，
   唯独没有 `turn_usage`（codex 冒烟能收到，因为 codex 走的是外部分支）。
   → 修法：native 侧按步累加后在收尾处发同一形状的 `turn_usage`，与外部底座共用一处构造。
 - **✅ 已闭环 2026-10-29**：`backend::turn_usage_event(kind, &TurnUsage)` 是唯一构造点，
-  外部路由分支与 native 都只经过它。native 侧用 `NativeUsageGuard`（`agent_loop.rs`）
+  外部路由分支与 native 都只经过它。native 侧用 `NativeUsageGuard`（`agent_loop`）
   在 `Drop` 里发一次事件 —— 之所以不是"循环末尾 send 一下"，是因为 native 有十来个出口
   （取消、工具/时间预算、空转中止、评审失败、上游报错），末尾 send 会漏掉每一条。
   守卫让"一轮 native 恰好一条 `turn_usage`"成为类型的性质。终稿合成那次 completion 也算
@@ -214,29 +214,29 @@
 ## D. 生命周期面
 
 ### D1. `Backend` trait 只有 3 个方法
-- `kind()` / `run_turn()` / `abort()`（`mod.rs:353`）。
+- `kind()` / `run_turn()` / `abort()`（`mod:353`）。
 - 缺：`health()`、`shutdown()`、`capabilities()`。
 - 后果：降级链只能靠 `Unavailable(String)` 一个自由文本猜原因；UI 无法声明式禁用不支持的输入（如图片）。
 - **现状（2026-10-28 已闭环）**：`capabilities()` 有了生产消费方 —— 引擎侧唯一事实来源
   `BackendCapabilities::for_kind/table()`（trait impl 全部委托它）→ daemon `agent_backend_status.capabilities`
-  （`agent_backend.rs::status_for`）→ 前端 `lib/backend-capabilities.ts` → ①设置卡的能力 chip 与「当前生效底座不支持 X」提示
+  （`agent_backend::status_for`）→ 前端 `lib/backend-capabilities.ts` → ①设置卡的能力 chip 与「当前生效底座不支持 X」提示
   ②composer 的图片闸门（`chat-surface.tsx::addImages` 与 `workspace-preview.tsx::addFiles` 共用
   `imageAttachmentGate`：底座不支持 → 一道闸；`models.json` 未声明 `input: image` 的模型 → 另一道闸，
   因为 D1b 之后图片真会作为 `image_url` 发给上游）。`health()` 仍缺。
 
 ### D1b. `images` 在 daemon 层被静默丢弃 → **已闭环（2026-10-29）**
-- 原症状：前端 → Tauri 会把图片塞进命令（`ipc_handlers.rs:1330-1363`：
+- 原症状：前端 → 桌面壳会把图片塞进命令（原桌面壳 IPC 处理：
   `{"type":"prompt","message":msg,"images":images}`），但 daemon 的 `"prompt"` 分支只读 `message`，
-  **全仓 Rust 里没有任何代码消费 `images`** —— 任何底座下附加的图片都到不了模型。
+  **全仓没有任何代码消费 `images`** —— 任何底座下附加的图片都到不了模型。
 - 现状（链路已通）：
-  - `crates/openpi-daemon/src/prompt_images.rs`（新）：`parse_images()` 纯函数解析
+  - daemon 的新 `prompt_images` 模块：`parse_images()` 纯函数解析
     `{type:"image",data,mimeType}` / agent-SDK 的 `source:{media_type,data}` / `{dataBase64,mediaType}`
     三种形状，剥掉 `data:` 前缀并以其 mime 为准；跳过 document、非 `image/*`、空载荷、超大（>8MB）
     与超出 8 张的部分（丢弃单张而不是整轮，文字仍要送达）。8 条单测钉住容错规则。
-  - `supervisor.rs` 的 `"prompt"` 与 `"steer"` 都解析 `images` → `Engine::prompt_with_images`。
+  - `supervisor` 的 `"prompt"` 与 `"steer"` 都解析 `images` → `Engine::prompt_with_images`。
   - 引擎契约：`TurnRequest` 增加 `images: Vec<TurnImage>`（`prompt` 仍是文本通道，pi/codex 的
     适配器、digest、journal 一行都不用改）；`TurnImage::data_url()` 产出 `data:<mime>;base64,…`。
-  - native 真实消费：`agent_loop.rs` 用 `ChatMessage::user_with_image_urls()` 把图片展开成
+  - native 真实消费：`agent_loop` 用 `ChatMessage::user_with_image_urls()` 把图片展开成
     `image_url` part 排在文本之前（文本留在最后，`mark_cache_breakpoint` 才能挂在文本上）；
     纯文本轮次序列化与改动前逐字节一致（`protocol::tests` 钉住）。
   - pi/codex 不再沉默：`backend::run_turn_routed` 在**真正被服务的那一步**发现
@@ -246,7 +246,7 @@
 - 仍然剩的半条（**新的 D1c**）：图片**没有进 journal**。`append_user_message` 只写 text 块，
   所以桌面重启后 replay 出来的是纯文本历史，模型和 UI 都看不到当时的图片。
   图片本身在会话里是有价值的（用户会回头问"我那张截图里第二行是什么"），要修得先给 journal
-  加 blob/引用列（`session_journal.rs` 正在重写，本轮没碰）。
+  加 blob/引用列（`session_journal` 正在重写，本轮没碰）。
 - **✅ D1c 已闭环 2026-10-29**：`SessionJournal::append_user_message_with_images(text, &[TurnImage])`
   把图片写进同一条 entry 的 `content` 数组（`{type:"image", mimeType, data}` 块，图在前、文本在最后，
   与实时请求同序）；`entry_to_message` 反向重建 `image_url` part，所以 `replay()` **和**
@@ -258,14 +258,14 @@
   图轮 → 纯文本轮 → 杀掉 daemon → 用同一个 DB/socket 重启 → 再追问一次，
   然后断言**重启后**模型收到的请求体里 `image_url` 在、base64 逐字节相同、只回放一次、
   且 user 消息形状是 `['image_url','text']`。实测 `REPLAY SMOKE PASS`。
-- 顺带发现（**D4**）：daemon 根本没有 `"follow_up"` 分支 —— `supervisor.rs` 的兜底是
-  `_ => Ok(true)`，所以 Tauri 的 `follow_up_conversation`（`ipc_handlers.rs:1423-1431`）
+- 顺带发现（**D4**）：daemon 根本没有 `"follow_up"` 分支 —— `supervisor` 的兜底是
+  `_ => Ok(true)`，所以 桌面壳 的 `follow_up_conversation`（原桌面壳 IPC 处理）
   每次都被"成功"应答却什么也不做。和 D1b 同族（`Ok(true)` 掩盖了没实现），
   但修它需要一个真正的排队语义（当前轮结束后再跑），不是透传级别的改动。
 
 ### D4. daemon 缺 `"follow_up"` 分支（假成功）→ **已闭环（2026-10-29）**
 
-原症状：Tauri 每发一次 `{"type":"follow_up","message":…,"images":…}`，daemon 的
+原症状：桌面壳 每发一次 `{"type":"follow_up","message":…,"images":…}`，daemon 的
 `send_rpc` 没有对应分支，落到 `_ => Ok(json!(true))` —— **回包说成功，追问被丢了**。
 这是 D1b 同族的"沉默失败"：一个 `true` 顶替了没实现的语义。
 
@@ -285,7 +285,7 @@
 - **诚实的回包**：`{"type":"follow_up","status":"started","images":N}` vs
   `{"type":"follow_up","status":"queued","position":N}`。`position` 取**队列实际分配**的
   那个（不是规划器的估算值，两者之间可能被并发帧插队）。
-- **排空点 = `agent_settled`**（`supervisor.rs::run_follow_up_drain_loop`）：
+- **排空点 = `agent_settled`**（`supervisor::run_follow_up_drain_loop`）：
   `Supervisor::new()` 起一个后台任务订阅 `event_tx`，收到 `turn_end` / `agent_settled`
   就尝试排空该会话。选它的理由：`session_manager::prompt_with` 对**三个底座**都在
   同一个地方补发权威的 `turn_end`/`agent_settled`，且这两条是在**持有 active-session 槽位
@@ -308,9 +308,9 @@
 
 仍然剩下的（**新的 D4b**，本轮没碰，要改 apps/desktop）：
 
-1. Tauri 侧 `follow_up_conversation`（`ipc_handlers.rs`）把 daemon 的回包**丢掉**并硬编码
+1. 桌面壳 侧 `follow_up_conversation`（原桌面壳 IPC 处理）把 daemon 的回包**丢掉**并硬编码
    `Ok(json!(true))`，所以 `status`/`position` 到不了前端。daemon 现在不再撒谎，
-   但"队列里排第几"用户还看不见；满队列的显式错误**会**变成 Tauri 的 `Err`（`client.request`
+   但"队列里排第几"用户还看不见；满队列的显式错误**会**变成 桌面壳 的 `Err`（`client.request`
    一路 `?` 上来），这条已经能报给用户。
 2. 排空只由 settle 事件驱动：若某个底座的回合在**发出 settle 之前**就死掉（进程崩溃、
    事件通道 `Lagged`），队列可能停到下一次 settle。已有兜底（`Lagged` 时全量 sweep），
@@ -322,7 +322,7 @@
    `status:"queued"` 显示了"排队中"，重启后需要自己收敛。
 
 **D4b ✅ 已闭环 2026-10-29**（第 1 条）：
-- `ipc_handlers.rs::follow_up_conversation` 不再 `Ok(json!(true))`，改为把 daemon 回包原样返回
+- `ipc_handlers::follow_up_conversation` 不再 `Ok(json!(true))`，改为把 daemon 回包原样返回
   （`status` / `position` / `images` 都到前端），满队列的错误仍经 `?` 变成真 `Err`。
 - `web/lib/follow-up-queue.ts` 一个解析器认三种形状（`started` / `queued` / 老版裸 `true`
   → `unconfirmed`），UI 不会凭空编一个没有被告知的排队位；`queued` 时 composer 出
@@ -350,7 +350,7 @@
 5. 有界：文件不能无限长，图片载荷超出可持久化上限时**整条降级为纯文本并 `warn!`**，
    不许截断 base64（半个 base64 解码等于没有）。
 
-**✅ 已闭环 2026-10-29**（`crates/openpi-daemon/src/follow_up_store.rs`）：
+**✅ 已闭环 2026-10-29**（daemon 的 `follow_up_store` 模块）：
 - sidecar 是数据库旁边的 `follow-ups.json`，解析顺序与 daemon 其它状态一致
   （`OPENPI_DB_PATH` 优先，否则 `OPENPI_DIR`/`~/.openpi`），所以隔离冒烟各写各的；
   入队即写（临时文件 + rename），只有启动时读。
@@ -395,7 +395,7 @@ base 进程和一份 state。
 跑一个没人连得上的端点。
 
 > **机制更正（2026-10-29 复核）**：上面那句"新进程 bind 前 unlink 了旧 socket 文件"是**错的**，
-> 别照着它改代码。`crates/openpi-transport/tests/local_security.rs::active_socket_refuses_second_bind`
+> 别照着它改代码。transport 的 `local_security` 用例 `active_socket_refuses_second_bind`
 > 证明 transport **拒绝**替换一个仍有 listener 的 socket（`AddrInUse`），只有"文件在、没人听"
 > 的 stale 情况才会换掉（`stale_socket_is_replaced_and_socket_is0600`）。所以这不是抢 socket：
 > 9391 能绑上、能答 health，说明 658 当时**已经不在听**那个 path 了（它的 fd 指向一个已被解绑的
@@ -416,7 +416,7 @@ base 进程和一份 state。
 2. `scripts/install-daemon.sh` 不再只停"回答 health 的那个"：它扫一遍进程表里剩下的
    `openpi-daemon`，用 fd 表判断归属（`ps -E` 在 Darwin 上根本不打印环境变量，所以"读不到环境"
    绝不能被当成"是我的"），只清同一个数据目录的那些，隔离实例不碰。
-3. 测试：`tests/single_instance_test.rs` 三个 —— 第二个实例带着持有者 pid 退出、不同数据目录
+3. 测试：`tests/single_instance_test` 三个 —— 第二个实例带着持有者 pid 退出、不同数据目录
    两个都能服务、`kill -9` 之后锁不残留。
 
 为什么算缺口：这和 B2/D4 是同一类 —— **失败不发声**。用户看到的是"app 好像有点慢/状态
@@ -424,7 +424,7 @@ base 进程和一份 state。
 
 
 - codex：app-server 常驻 + 断线重连
-- pi：`sessions` 缓存复用 or 重新 spawn（`pi.rs:80`）
+- pi：`sessions` 缓存复用 or 重新 spawn（`pi:80`）
 - native：进程内
 - 后果：内存/启动延迟/僵尸进程三种行为，无统一回收语义。
 
@@ -442,7 +442,7 @@ base 进程和一份 state。
 
 ## 复核（2026-10-28 18:2x，逐条对代码实况）
 
-> 本清单是 **17:36 的快照**，而 `backend/{mod,pi,codex}.rs` 在 **18:03** 又被改过一轮。
+> 本清单是 **17:36 的快照**，而 `backend` 的 mod / pi / codex 模块在 **18:03** 又被改过一轮。
 > 结果是：**行号整体偏移 48–76 行**（继续照抄会点名到错的地方），且有 4 条「待办」在
 > 那轮已经修掉了。下面按「已失效 / 证据错 / 仍然成立 / 清单漏了」四类重排。
 
@@ -450,10 +450,10 @@ base 进程和一份 state。
 
 | 清单条目 | 实况 | 证据（当前行号） |
 |---|---|---|
-| **B2** native 5 条原则硬编码（P1 首推） | **已修**：native 的 system prompt 直接引用 `OPERATING_RULES` | `agent_loop.rs:448-454`（`format!` 里 `crate::backend::OPERATING_RULES,`） |
-| **C1** `TurnReport` 只有 text + aborted（P2） | **已修**：新增 `TurnUsage`，并已在运行链路里消费 | `mod.rs:384-400`、`agent_loop.rs:568-574`（input/output/cacheRead/cacheWrite/toolCalls/durationMs/model） |
-| **D1** 缺 `capabilities()` | **已修（全）**：trait 默认方法 + `BackendCapabilities{image_attachments, inject_channel, native_resume, budget_enforced}`，且已有生产消费方（daemon → UI） | `mod.rs` `BackendCapabilities::for_kind/table`、`agent_backend.rs::status_for`、`lib/backend-capabilities.ts` |
-| **A3** 「三套预算、散落两处魔法数字」 | **预算已统一**：`TurnPolicy.digest_budget_chars`（默认 `DEFAULT_DIGEST_BUDGET = 8000`），两个底座共用 | `mod.rs:159/172/232`、`pi.rs:173`、`codex.rs:296` |
+| **B2** native 5 条原则硬编码（P1 首推） | **已修**：native 的 system prompt 直接引用 `OPERATING_RULES` | `agent_loop:448-454`（`format!` 里 `OPERATING_RULES,`） |
+| **C1** `TurnReport` 只有 text + aborted（P2） | **已修**：新增 `TurnUsage`，并已在运行链路里消费 | `mod:384-400`、`agent_loop:568-574`（input/output/cacheRead/cacheWrite/toolCalls/durationMs/model） |
+| **D1** 缺 `capabilities()` | **已修（全）**：trait 默认方法 + `BackendCapabilities{image_attachments, inject_channel, native_resume, budget_enforced}`，且已有生产消费方（daemon → UI） | `mod` `BackendCapabilities::for_kind/table`、`agent_backend::status_for`、`lib/backend-capabilities.ts` |
+| **A3** 「三套预算、散落两处魔法数字」 | **预算已统一**：`TurnPolicy.digest_budget_chars`（默认 `DEFAULT_DIGEST_BUDGET = 8000`），两个底座共用 | `mod:159/172/232`、`pi:173`、`codex:296` |
 
 **D1 的残留已解决**（2026-10-28）：上一轮 `capabilities()` 只有单测在调，现在接线到
 `agent_backend_status.capabilities` → 设置卡 chip + 「当前生效底座不支持 X」+ composer 图片闸门。
@@ -462,14 +462,14 @@ base 进程和一份 state。
 ### 证据本身是错的（别照着改）
 
 - **`CODEX_DIGEST_BUDGET` / `PI_DIGEST_BUDGET` 这两个常量不存在**（A3）。全文搜 `DIGEST`
-  只有 `DEFAULT_DIGEST_BUDGET` 和 `session_journal.rs` 里那套 `DIGEST_*`。
-- **`codex.rs:1128` 不是「测试硬编码」**（A4）：那一片是 `config.toml` 写入 + 权限 0600。
-  codex 真正无视 spec 元数据是对的，但**证据应引 `codex.rs:1191-1193`**（`context_window: 1_000_000` /
+  只有 `DEFAULT_DIGEST_BUDGET` 和 `session_journal` 里那套 `DIGEST_*`。
+- **`codex:1128` 不是「测试硬编码」**（A4）：那一片是 `config.toml` 写入 + 权限 0600。
+  codex 真正无视 spec 元数据是对的，但**证据应引 `codex:1191-1193`**（`context_window: 1_000_000` /
   `max_tokens: 8192` / `reasoning: true`，测试 fixture）。
-- **A4 的 pi 半边也过期了**：现在 `pi.rs:378-379` 同时发 `contextWindow` 和 `maxTokens`，
-  不是「只用 max_tokens（pi.rs:377）」。
+- **A4 的 pi 半边也过期了**：现在 `pi:378-379` 同时发 `contextWindow` 和 `maxTokens`，
+  不是「只用 max_tokens（pi:377）」。
 - **E1 的数字只对一半**：`6 次 / 120s` 现在是**查询类问题专属**
-  （`turn_guard.rs:37-39`），其余走 `60 次 / 480s`（`turn_guard.rs:33-35`）。语义分档本身
+  （`turn_guard:37-39`），其余走 `60 次 / 480s`（`turn_guard:33-35`）。语义分档本身
   是对的，但「外部底座 = 小硬顶」这句话会把维护者带偏。
 
 ### 仍然成立（原样保留）
@@ -477,19 +477,19 @@ base 进程和一份 state。
 - **B1** developer 通道两个写者（`config.toml` 的 `developer_instructions` vs `thread/start`
   的 `developerInstructions` 整体替换）—— 现状靠「覆盖时带 `OPERATING_RULES + digest`、
   persona 走 `inject_items`」缓解，顺序无保证。
-- **B3** journal 三个写者、无 schema 校验：`codex.rs:588 journal_turn_items`、
-  `mod.rs:618 journal_pi_assistant`（+ `pi.rs:589`）、native `agent_loop.rs:392` 起。
+- **B3** journal 三个写者、无 schema 校验：`codex:588 journal_turn_items`、
+  `mod:618 journal_pi_assistant`（+ `pi:589`）、native `agent_loop:392` 起。
 - **C2** 事件词汇表未归一：codex 发 `message_update` / `tool_execution_start`
-  （`codex.rs:445-478/561/645`），pi 一套自己的。
-- **D2** pi 会话常驻语义：`pi.rs:74-92` 缓存复用 / 失效重 spawn。
+  （`codex:445-478/561/645`），pi 一套自己的。
+- **D2** pi 会话常驻语义：`pi:74-92` 缓存复用 / 失效重 spawn。
 - **A5** 内置工具集不在抽象内（`TurnPolicy.mcp_servers` 只统一 MCP 一层）。
 - **A4（codex 半边）**：codex 整轮不消费 `context_window/max_tokens/reasoning`。
 
 ### 清单漏掉的（本轮新增，建议并入）
 
 1. **`prompt_for_backend()` 已成 pi 专用**：codex 上一轮改走 `inject_items`，
-   所以 `mod.rs:338` 的 `if kind != BackendKind::Codex` 现在**恒真**（仅有 pi 调用方，
-   `pi.rs:404`）。已加注释把它定位成「防未来 codex 调用方」的契约，但它确实是死分支。
+   所以 `mod:338` 的 `if kind != BackendKind::Codex` 现在**恒真**（仅有 pi 调用方，
+   `pi:404`）。已加注释把它定位成「防未来 codex 调用方」的契约，但它确实是死分支。
 2. **codex overlay 的降级路径**：`thread/inject_items` 失败时会把 overlay 拼回用户消息并
    `warn!` —— 这是「用户消息被污染」唯一残留的触发条件（协议变更 / 老版本 codex）。
    清单要求「用户消息干净」，却没记这条例外，排期时会误判成本。
@@ -497,11 +497,11 @@ base 进程和一份 state。
    `turn/start` 失败，items 留在内存里，下一轮会**重复注入**同一份 overlay（内容幂等性弱）。
    这条属于 B 类「结构性问题」，清单没收录。
 4. **`sessions.json` 不存在是正常的**：session ↔ thread 绑定只有
-   `~/.openpi/backends/codex/threads.json`（`codex.rs::bindings_path`）。曾按「文件缺失」排查过一轮。
+   `~/.openpi/backends/codex/threads.json`（`codex::bindings_path`）。曾按「文件缺失」排查过一轮。
 
 ### 复核时的验证
 
-`cargo test -p openpi-engine --lib` → **115 passed / 0 failed**（比上一轮 112 多 3 个，
+引擎侧单测 → **115 passed / 0 failed**（比上一轮 112 多 3 个，
 即 A2 新增的 overlay / capabilities / usage 用例），说明 18:03 那轮改动没有破坏既有行为。
 
 ### 追补：C1 的 codex 半边当时是**空的**（19:40 已修）
@@ -509,9 +509,9 @@ base 进程和一份 state。
 上面把 C1 记为「已修」只对了一半。`TurnReport.usage` 字段确实有了，但 codex 侧填不进去：
 
 - `pump_turn` 只在 `turn/completed` 上调 `usage.absorb(turn)`，而 **v2 的 `Turn` 结构体根本没有
-  `usage` 字段**（`app-server-protocol/src/protocol/v2/thread_data.rs:386`）；
+  `usage` 字段**（`app-server-protocol/src/protocol/v2/thread_data:386`）；
 - codex 的真实用量走**独立通知** `thread/tokenUsage/updated`
-  （`thread.rs:1940`，camelCase：`tokenUsage.last.{inputTokens,cachedInputTokens,cacheWriteInputTokens,outputTokens}`）；
+  （`thread:1940`，camelCase：`tokenUsage.last.{inputTokens,cachedInputTokens,cacheWriteInputTokens,outputTokens}`）；
 - 而 `usage_counts()` 只认 pi 的 `input`/`cacheRead` 键 → 两条路都不通，**codex 每轮恒定 0 token**，
   且 `journal_turn_items` 还把 `0,0,0,0` 硬写进 journal，用量面板/成本统计对 codex 完全失效。
 
@@ -519,10 +519,10 @@ base 进程和一份 state。
 
 | 改动 | 位置 |
 |---|---|
-| `TurnUsage::absorb_codex_token_usage()`（读 `tokenUsage.last`，`total` 仅兜底；camel/snake 双键） | `mod.rs:430-451` |
-| `pump_turn` 处理 `thread/tokenUsage/updated` | `codex.rs:421-424` |
-| journal 不再写死 0：turn 级用量挂在**收尾那条** assistant 消息上（多 `agentMessage` 不重复计费） | `codex.rs:598-657` |
-| 单测：`last` 优先于 `total`、未知形状不 panic | `mod.rs:1065` |
+| `TurnUsage::absorb_codex_token_usage()`（读 `tokenUsage.last`，`total` 仅兜底；camel/snake 双键） | `mod:430-451` |
+| `pump_turn` 处理 `thread/tokenUsage/updated` | `codex:421-424` |
+| journal 不再写死 0：turn 级用量挂在**收尾那条** assistant 消息上（多 `agentMessage` 不重复计费） | `codex:598-657` |
+| 单测：`last` 优先于 `total`、未知形状不 panic | `mod:1065` |
 
 验证：fake peer 测试断言 `(1200, 30, 200)` 且 journal 落地 `input = 1000`（1200 − 200 cached）；
 **真 codex** 跑出 `input_tokens: 11482 / output: 552 / cache_read: 11044`（修前为 0）。
@@ -542,21 +542,21 @@ base 进程和一份 state。
 | 优先级 | 缺口 | 理由 | 改动面 |
 |---|---|---|---|
 | ~~P0~~ | ~~B1 codex developer 通道合并~~ | 已修：唯一构造点 `thread_developer_instructions()`，`OPERATING_RULES` 无条件；顺序由集成测试钉住 | — |
-| ~~P1~~ | ~~A2 个人上下文进 TurnPolicy~~ | ✅ 2026-10-28 完成 | `mod.rs` + `agent_loop.rs` |
-| ~~P1~~ | ~~B2 native 原则与 OPERATING_RULES 同源~~ | ✅ 2026-10-29 完成：`backend::native_system_prompt` 以 `OPERATING_RULES` 开头，native 独有内容独立成块 | `agent_loop.rs` + `backend/mod.rs` |
-| ~~P2~~ | ~~C1 TurnReport 扩用量字段~~ | ✅ 2026-10-29 完成：`turn_usage_event()` 唯一构造；native 用 `NativeUsageGuard` 在 `Drop` 里发一次（覆盖十来个出口） | `agent_loop.rs` + `backend/mod.rs` |
-| ~~P2~~ | ~~D5 重复 daemon 静默抢 socket~~ | ✅ 2026-10-29 完成：`single_instance` flock（键=DB 路径）+ install 脚本扫残留；实测第二个进程 `DUPLICATE_EXIT=1`。**机制推测已更正**：不是抢 socket | `main.rs` + `single_instance.rs` + `install-daemon.sh` |
-| ~~P2~~ | ~~A3 digest 预算收敛~~ | ✅ 2026-10-29 完成（预算部分）：`DIGEST_*` 具名常量；通道/触发条件三套留给 C2/D2 | `backend/mod.rs` |
-| ~~P3~~ | ~~C2 实时进度/流事件归一~~ | ✅ 2026-11-05 复核：Pi/Pi Durable/Codex 与 Native 使用同形进度事件；主窗口/灵动岛共用 reducer | `backend/pi.rs`、`backend/pi_durable.rs`、`backend/codex_embed.rs`、`lib/turn-progress.ts` |
-| ~~P1~~ | ~~D1b `images` 透传（daemon 丢弃 images）~~ | ✅ 2026-10-29 完成：daemon 解析 + native 真有图片 part + pi/codex 显式上报丢弃 | `prompt_images.rs` + `TurnRequest` + `agent_loop.rs` |
-| ~~P1~~ | ~~D1c 图片进 journal（replay 后图片丢失）~~ | ✅ 2026-10-29 完成：entry 存 image 块，`replay()`/`load_history_messages()` 都重建；`smoke:images` 加了「杀 daemon → 重启 → 追问」的回放断言 | `session_journal.rs` + `agent_loop.rs` |
-| ~~P2~~ | ~~D4 daemon 缺 `follow_up` 分支（`_ => Ok(true)` 假成功）~~ | ✅ 2026-10-29 完成：空闲→立即起、忙→有界 FIFO(8) 排空于 `agent_settled`、回包 `started`/`queued(position)`、满队列显式报错 | `supervisor.rs` + `follow_up_queue.rs` |
-| ~~P1~~ | ~~D4b Tauri 丢掉 `follow_up` 回包（`Ok(json!(true))`）~~ | ✅ 2026-10-29 完成：回包透传 + composer 出「排队中 #N」 | `ipc_handlers.rs` + `apps/desktop/web/**` |
-| ~~P1~~ | ~~D4c 排队的追问不落盘（重启即丢，而 RPC 已答过 queued）~~ | ✅ 2026-10-29 完成：`follow_up_store` sidecar（入队即写、交接即删、启动恢复并真跑、坏文件隔离、有界） | `follow_up_store.rs` + `supervisor.rs` |
+| ~~P1~~ | ~~A2 个人上下文进 TurnPolicy~~ | ✅ 2026-10-28 完成 | `mod` + `agent_loop` |
+| ~~P1~~ | ~~B2 native 原则与 OPERATING_RULES 同源~~ | ✅ 2026-10-29 完成：`backend::native_system_prompt` 以 `OPERATING_RULES` 开头，native 独有内容独立成块 | `agent_loop` + `backend/mod` |
+| ~~P2~~ | ~~C1 TurnReport 扩用量字段~~ | ✅ 2026-10-29 完成：`turn_usage_event()` 唯一构造；native 用 `NativeUsageGuard` 在 `Drop` 里发一次（覆盖十来个出口） | `agent_loop` + `backend/mod` |
+| ~~P2~~ | ~~D5 重复 daemon 静默抢 socket~~ | ✅ 2026-10-29 完成：`single_instance` flock（键=DB 路径）+ install 脚本扫残留；实测第二个进程 `DUPLICATE_EXIT=1`。**机制推测已更正**：不是抢 socket | `main` + `single_instance` + `install-daemon.sh` |
+| ~~P2~~ | ~~A3 digest 预算收敛~~ | ✅ 2026-10-29 完成（预算部分）：`DIGEST_*` 具名常量；通道/触发条件三套留给 C2/D2 | `backend/mod` |
+| ~~P3~~ | ~~C2 实时进度/流事件归一~~ | ✅ 2026-11-05 复核：Pi/Pi Durable/Codex 与 Native 使用同形进度事件；主窗口/灵动岛共用 reducer | `backend/pi`、`backend/pi_durable`、`backend/codex_embed`、`lib/turn-progress.ts` |
+| ~~P1~~ | ~~D1b `images` 透传（daemon 丢弃 images）~~ | ✅ 2026-10-29 完成：daemon 解析 + native 真有图片 part + pi/codex 显式上报丢弃 | `prompt_images` + `TurnRequest` + `agent_loop` |
+| ~~P1~~ | ~~D1c 图片进 journal（replay 后图片丢失）~~ | ✅ 2026-10-29 完成：entry 存 image 块，`replay()`/`load_history_messages()` 都重建；`smoke:images` 加了「杀 daemon → 重启 → 追问」的回放断言 | `session_journal` + `agent_loop` |
+| ~~P2~~ | ~~D4 daemon 缺 `follow_up` 分支（`_ => Ok(true)` 假成功）~~ | ✅ 2026-10-29 完成：空闲→立即起、忙→有界 FIFO(8) 排空于 `agent_settled`、回包 `started`/`queued(position)`、满队列显式报错 | `supervisor` + `follow_up_queue` |
+| ~~P1~~ | ~~D4b 桌面壳 丢掉 `follow_up` 回包（`Ok(json!(true))`）~~ | ✅ 2026-10-29 完成：回包透传 + composer 出「排队中 #N」 | 原桌面壳 IPC 处理 + `apps/desktop/web/**` |
+| ~~P1~~ | ~~D4c 排队的追问不落盘（重启即丢，而 RPC 已答过 queued）~~ | ✅ 2026-10-29 完成：`follow_up_store` sidecar（入队即写、交接即删、启动恢复并真跑、坏文件隔离、有界） | `follow_up_store` + `supervisor` |
 | **P3** | D2 生命周期 | 架构级，需设计 | 新建 trait 方法 |
-| ~~P4~~ | ~~A4 模型能力元数据三底座不一致~~ | ✅ 2026-10-29 完成：`max_tokens`/reasoning 真的进请求、`context_window` 参与压缩决策、做不到的字段显式告警 | `backend/{pi,codex,mod}.rs` |
-| ~~P2~~ | ~~B3 journal 三个写者无校验~~ | ✅ 2026-10-29 完成：`append_entry_as` 一处校验，规则从读者反推，坏行拒写而不是写进去 | `session_journal.rs` |
-| ~~P2~~ | ~~D4 residual #2 队列只由 settle 驱动~~ | ✅ 2026-10-29 完成：30s sweep 走同一条 drain，卡住只报一次、5s 内可停 | `supervisor.rs` |
+| ~~P4~~ | ~~A4 模型能力元数据三底座不一致~~ | ✅ 2026-10-29 完成：`max_tokens`/reasoning 真的进请求、`context_window` 参与压缩决策、做不到的字段显式告警 | `backend` 的 pi / codex / mod 模块 |
+| ~~P2~~ | ~~B3 journal 三个写者无校验~~ | ✅ 2026-10-29 完成：`append_entry_as` 一处校验，规则从读者反推，坏行拒写而不是写进去 | `session_journal` |
+| ~~P2~~ | ~~D4 residual #2 队列只由 settle 驱动~~ | ✅ 2026-10-29 完成：30s sweep 走同一条 drain，卡住只报一次、5s 内可停 | `supervisor` |
 | **P4** | A5/E1 内置工具集与预算语义统一 | 依赖上层设计 | 大 |
 
 ## 验证纪律（针对本类缺口）
@@ -565,7 +565,7 @@ B1 这类「分支覆盖盲区」必须用**故障注入式测试**钉住：
 构造"续接已有会话"的路径（存在 digest），断言 `developerInstructions` 同时包含
 OPERATING_RULES 与 persona —— 而不是只测"新开会话"那条常见路径。
 
-> **已落地（2026-10-28 20:00）**：`tests/codex_backend_ws_test.rs` 末尾的 "B1 blind spot" 段
+> **已落地（2026-10-28 20:00）**：`tests/codex_backend_ws_test` 末尾的 "B1 blind spot" 段
 > 复制一份已有历史的 journal（含真实 user 轮 + assistant 轮）到新 session id，制造出
 > 「用户中途切到 codex」这一唯一会走 `thread/start` 的路径，然后断言 fake peer 记下的
 > `developerInstructions` 里 **同时** 有 OPERATING_RULES 与 digest（且 digest 带着上一条用户指令）。
@@ -576,7 +576,7 @@ OPERATING_RULES 与 persona —— 而不是只测"新开会话"那条常见路�
 
 | 层 | 入口 | 能发现什么 |
 |---|---|---|
-| 单元 | `cargo test -p openpi-engine --lib` | 解析逻辑错（键名、`last`/`total` 选择） |
+| 单元 | 引擎侧单测 | 解析逻辑错（键名、`last`/`total` 选择） |
 | 引擎集成 | `codex_backend_ws_test`（fake peer）/ `codex_real_handoff_test`（真 codex 子进程 + 真网关） | 协议接线错、事件漏监听 |
 | **产品冒烟** | `scripts/smoke-codex-daemon.sh`（真 daemon 二进制 → IPC → codex → journal） | daemon 层没接、事件没转发、journal 写死值 |
 

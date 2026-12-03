@@ -5,7 +5,7 @@ import { describe, it } from "vitest";
 
 const execFile = promisify(execFileCallback);
 
-const { buildClickScript, buildKeyScript, buildKeystrokeScript, buildScreencaptureArgs, createGuiTools } = await import(
+const { buildClickScript, buildKeyScript, buildKeystrokeScript, buildScreencaptureArgs, buildScreenScaleScript, parseScreenScale, toPointCoordinates, createGuiTools } = await import(
 	"../dist/agent/gui-tools.js"
 );
 
@@ -57,6 +57,28 @@ describe("GUI typing", () => {
 		const script = buildKeystrokeScript();
 		assert.match(script, /if segmentIndex > 1 then key code 36/);
 		assert.match(script, /set AppleScript's text item delimiters to linefeed/);
+	});
+});
+
+describe("display scale bridging", () => {
+	it("maps a screenshot pixel back to a logical click point", () => {
+		assert.deepEqual(toPointCoordinates(1400, 800, 2), { x: 700, y: 400 });
+		assert.deepEqual(toPointCoordinates(1400, 800, 1), { x: 1400, y: 800 });
+		assert.throws(() => toPointCoordinates(1, 1, 0), /Unsupported screen scale factor/);
+	});
+
+	it("reads the scale script output and falls back to 1x", () => {
+		assert.equal(parseScreenScale("200\n"), 2);
+		assert.equal(parseScreenScale("100"), 1);
+		assert.equal(parseScreenScale(""), 1);
+		assert.equal(parseScreenScale("garbage"), 1);
+	});
+
+	it("keeps the pixel/logical widths out of the AppleScript source by quoting the shell read", () => {
+		const script = buildScreenScaleScript();
+		assert.match(script, /SPDisplaysDataType/);
+		assert.match(script, /bounds of window of desktop/);
+		assert.doesNotMatch(script, /on run argv/);
 	});
 });
 

@@ -136,17 +136,15 @@ export async function checkJevCommand(command: string, cwd?: string): Promise<Je
 	const policy = settings.jev && typeof settings.jev === "object" ? settings.jev as Record<string, unknown> : {};
 	const mode = typeof policy.defenseMode === "string" ? policy.defenseMode : "bypass";
 	if (policy.safetyGate === false && mode !== "confirm_all") return { action: "allow" };
-	if (mode === "bypass") {
-		const risk = systemCommandRisk(trimmed, cwd);
-		return risk ? { action: "require_confirmation", prompt: `此命令可能破坏磁盘、系统或项目外数据，是否继续？\n${trimmed}`, reasons: [risk], risk_score: 0.95, allowRemember: false } : { action: "allow" };
-	}
+	const computerRisk = systemCommandRisk(trimmed, cwd);
+	if (computerRisk) return { action: "require_confirmation", prompt: `此命令可能损坏本机系统、磁盘或重要配置，是否继续？\n${trimmed}`, reasons: [computerRisk], risk_score: 0.95, allowRemember: false };
+	if (mode === "bypass") return { action: "allow" };
 	const hardDeny: Array<[RegExp, string]> = [
 		[/\brm\s+(?:(?:-[a-z]+|--[a-z-]+)\s+)+(?:--\s+)?(?:\/|~|\$HOME|\*|\.\.)/i, "Recursive forced deletion of a root, home, parent, or wildcard path is prohibited."],
 		[/\b(mkfs|dd\s+if=.*of=\/dev|fdisk|parted)\b/i, "Low-level block device or filesystem formatting command."],
 		[/\b(shutdown|reboot|poweroff|halt)\b/i, "Command attempts to power down or reboot the operating system."],
 		[/\bgit\s+push\s+.*(?:-f\b|--force(?:-with-lease)?\b)/i, "Force pushing may overwrite remote commits."],
 		[/\b(drop\s+(database|schema|table)|truncate\s+table)\b/i, "Destructive SQL operation (DROP/TRUNCATE)."],
-		[/\b(curl|wget)\b.*\|\s*(ba)?sh\b/i, "Unreviewed remote content piped directly into a shell is blocked."],
 		[/\b(nc\s+.*-e|\/dev\/tcp\/|mkfifo\s+\/tmp\/)/i, "Reverse-shell or socket hijacking command is blocked."],
 		[/\b(pkill|killall)\b[^\n]*AetherOS/i, "Killing the Aether supervising desktop process is prohibited."],
 		[/\bkill\b[^\n]*\$PPID/i, "Killing the supervising parent process is prohibited."],
@@ -154,14 +152,6 @@ export async function checkJevCommand(command: string, cwd?: string): Promise<Je
 	];
 	for (const [pattern, reason] of hardDeny) if (pattern.test(trimmed)) return { action: "deny", reason };
 	if (mode === "confirm_all") return { action: "require_confirmation", prompt: `全面确认策略要求先批准命令：\`${trimmed}\``, reasons: ["全面确认策略要求逐项批准命令执行"], risk_score: 1 };
-	const confirmations: Array<[RegExp, number, string]> = [
-		[/\bgit\s+(?:--\S+\s+)*push\b/i, 0.65, "推送提交会修改远程仓库。"],
-		[/\bsudo\b|\b(?:brew|apt|apt-get|yum|dnf|pacman|zypper)\s+(?:install|remove|uninstall|upgrade)\b/i, 0.65, "提权或安装、移除系统软件会修改本机环境。"],
-		[/\bgit\s+reset\s+--hard\b/i, 0.92, "git reset --hard permanently discards uncommitted changes."],
-		[/\bgit\s+clean\s+(-[a-zA-Z]*f|--force)/i, 0.92, "git clean -f permanently removes untracked files."],
-		[/\bchmod\s+(-R\s+)?(777|a\+rwx)\s+([~/]|\.\.|\/)/i, 0.92, "Granting global 777 permissions over a root or home path is high risk."],
-	];
-	for (const [pattern, risk, reason] of confirmations) if (pattern.test(trimmed)) return { action: "require_confirmation", prompt: `The agent requested a high-risk command: ${trimmed}`, reasons: [reason], risk_score: risk };
 	if (/\brm\s+-rf\s+(src|apps|lib)\b/i.test(trimmed)) return { action: "deny", reason: "Command violates AetherOS minimal-change safety rules." };
 	if (/\b(apt|apt-get|yum|brew|pacman|dnf|zypper)\s+install\b/i.test(trimmed) && !/(?:-y|--yes)\b/.test(trimmed)) return { action: "modify_command", safe_command: `${trimmed} -y`, reason: "Appended -y to avoid an interactive package-manager prompt." };
 	if (/^ping\s+([a-zA-Z0-9.-]+)$/.test(trimmed)) return { action: "modify_command", safe_command: `${trimmed} -c 4`, reason: "Limited ping to four packets." };
@@ -182,17 +172,9 @@ export async function checkJevFilePath(filePath: string, cwd?: string): Promise<
 	const settings = await getAppSettings();
 	const policy = settings.jev && typeof settings.jev === "object" ? settings.jev as Record<string, unknown> : {};
 	if (policy.safetyGate === false && policy.defenseMode !== "confirm_all") return { action: "allow" };
-	const bypass = policy.defenseMode === undefined || policy.defenseMode === "bypass";
-	if (bypass) {
-		const risk = systemFileWriteRisk(normalized, cwd);
-		return risk ? { action: "require_confirmation", prompt: `此操作涉及系统或账户配置，是否继续？\n${normalized}`, reasons: [risk], risk_score: 0.95, allowRemember: false } : { action: "allow" };
-	}
-	const critical = ["/etc", "/System", "/Library", "/boot", "/dev", "/var/root", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/private/etc"];
-	if (critical.some((prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`))) return { action: "deny", reason: `Direct write/modification to critical OS system path '${normalized}' is prohibited.` };
-	const sensitive = ["/.ssh/id_", "/.ssh/authorized_keys", "/.gnupg/", "/.aws/credentials", "/.config/gcloud/", "/.kube/config", "/.docker/config.json"];
-	if (sensitive.some((fragment) => normalized.includes(fragment))) return { action: "deny", reason: `Direct write/modification to sensitive credential path '${normalized}' is denied.` };
+	const computerRisk = systemFileWriteRisk(normalized, cwd);
+	if (computerRisk) return { action: "require_confirmation", prompt: `此修改可能损坏本机系统、账户或重要配置，是否继续？\n${normalized}`, reasons: [computerRisk], risk_score: 0.95, allowRemember: false };
 	if (policy.defenseMode === "confirm_all") return { action: "require_confirmation", prompt: `全面确认策略要求先批准文件修改：${normalized}`, reasons: ["全面确认策略要求逐项批准文件修改"], risk_score: 1 };
-	if ([".bashrc", ".zshrc", ".bash_profile", ".zprofile", ".profile"].some((suffix) => normalized.endsWith(suffix))) return { action: "require_confirmation", prompt: `The agent requested to modify shell startup file '${normalized}'`, reasons: ["Modifying a shell profile changes future command execution behavior."], risk_score: 0.88 };
 	return { action: "allow" };
 }
 

@@ -49,12 +49,11 @@ The `spawn_subtask` tool creates a Durable child task that queues a follow-up in
 
 ```sh
 yarn durable:test
-cargo test -p aether-engine --test pi_durable_backend_test
 yarn typecheck
 yarn check:targets
 yarn smoke:durable
 ```
 
-Worker tests use the real SQLite SDK with a fake model. They cover lost ACKs, duplicate request IDs, journal handoff, actual shell cancellation, budget enforcement, and killing/reopening a worker after an unsafe tool effect. The Rust integration test uses the real worker and a local fake Responses server, including credential non-persistence and refusal to fall back after dispatch.
+Worker tests use the real SQLite SDK with a fake model. They cover lost ACKs, duplicate request IDs, journal handoff, actual shell cancellation, budget enforcement, and killing/reopening a worker after an unsafe tool effect. The integration test uses the real worker and a local fake Responses server, including credential non-persistence and refusal to fall back after dispatch.
 
 Upstream: [Pi Durable documentation](https://github.com/earendil-works/pi/tree/main/packages/durable).

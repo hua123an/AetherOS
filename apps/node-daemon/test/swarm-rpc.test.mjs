@@ -84,7 +84,7 @@ test("swarm RPC creates a member, keeps its brief public, and does not wake it b
 		assert.equal(empty.self, "coordinator");
 		assert.deepEqual(empty.members, []);
 
-		const added = await request(socketPath, { type: "app", op: { name: "swarm_add", sessionId, member: "parser", brief: "You own src/parser.rs. Post the test output.", model: "missing-fixture-model" } });
+		const added = await request(socketPath, { type: "app", op: { name: "swarm_add", sessionId, member: "parser", brief: "You own src/parser.ts. Post the test output.", model: "missing-fixture-model" } });
 		assert.equal(added.name, "parser");
 		assert.equal(added.briefSeq, 1);
 		assert.ok(added.conversationId && added.conversationId !== sessionId, "member runs in its own conversation");
@@ -104,7 +104,7 @@ test("swarm RPC creates a member, keeps its brief public, and does not wake it b
 		}, "initial brief worker to park");
 
 		// An unnamed post is readable but is not a doorbell: the worker stays parked.
-		await request(socketPath, { type: "app", op: { name: "swarm_post", sessionId, text: "the API moved to src/api.rs:40"  } });
+		await request(socketPath, { type: "app", op: { name: "swarm_post", sessionId, text: "the API moved to src/api.ts:40"  } });
 		await new Promise((resolve) => setTimeout(resolve, 80));
 		const status = await request(socketPath, { type: "app", op: { name: "swarm_status", sessionId  } });
 		const parser = status.members.find((member) => member.name === "parser");

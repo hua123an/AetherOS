@@ -27,7 +27,7 @@ export function useFilePreview(): FilePreviewContextValue | null {
 const KNOWN_FILE_EXTENSIONS = new Set([
 	"ts", "tsx", "js", "jsx", "mjs", "cjs",
 	"json", "css", "scss", "sass", "less", "html", "htm",
-	"py", "pyw", "rs", "go", "c", "h", "cpp", "hpp", "cc",
+	"py", "pyw", "go", "c", "h", "cpp", "hpp", "cc",
 	"java", "kt", "kts", "rb", "sh", "bash", "zsh", "fish",
 	"md", "markdown", "yaml", "yml", "toml", "sql", "graphql",
 	"txt", "log", "lock", "env", "gitignore", "dockerignore", "xml", "svg"

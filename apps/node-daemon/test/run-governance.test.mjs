@@ -110,3 +110,52 @@ test("successful polling and changed error results do not count as stuck calls",
  guard.observe({ type: "tool_execution_end", toolCallId: "b", isError: false, result: {} });
  assert.equal(failedCall(guard, { type: "tool_execution_start", toolCallId: "c", toolName: "read", args: {} }), undefined);
 });
+
+/**
+ * A turn blocked on `ask_user` (or an approval card) was previously charged in full to
+ * the run's wall clock: on 2026-12-02 a single unanswered question burned 528s of a
+ * 600s budget and the daemon aborted the whole turn after the user finally answered.
+ * Waiting on a human is not agent work, so it must not spend the budget.
+ */
+test("a run waiting on a human does not spend its wall-clock budget", async () => {
+	const { createRunGovernance } = await import("../dist/agent/run-governance.js");
+	const start = Date.now() - 60_000;
+	const expired = createRunGovernance({ maxDurationMs: 30 }, start);
+	assert.match(expired.observe({ type: "tool_execution_start", toolName: "read", args: {} }), /30ms time budget/);
+
+	const blocked = createRunGovernance({ maxDurationMs: 30 }, start);
+	blocked.beginBlock(start);
+	assert.equal(blocked.observe({ type: "tool_execution_start", toolName: "read", args: {} }), undefined, "a blocked run never expires while the question is open");
+	blocked.endBlock(Date.now());
+	assert.equal(blocked.observe({ type: "tool_execution_start", toolName: "read", args: {} }), undefined, "the 60s spent waiting is not charged to the run");
+	await new Promise((resolve) => setTimeout(resolve, 60));
+	assert.match(blocked.observe({ type: "tool_execution_start", toolName: "read", args: {} }), /30ms time budget/, "the clock resumes where it stopped");
+
+	const nested = createRunGovernance({ maxDurationMs: 30 }, start);
+	nested.beginBlock(start);
+	nested.beginBlock(start);
+	nested.endBlock(Date.now());
+	assert.equal(nested.observe({ type: "tool_execution_start", toolName: "read", args: {} }), undefined, "one of two nested waits ending does not resume the clock");
+	nested.endBlock(Date.now());
+	assert.equal(nested.observe({ type: "tool_execution_start", toolName: "read", args: {} }), undefined, "and the second one resumes it from zero");
+	await new Promise((resolve) => setTimeout(resolve, 60));
+	assert.match(nested.observe({ type: "tool_execution_start", toolName: "read", args: {} }), /30ms time budget/);
+});
+
+test("the budget clock pauses for a human wait and re-arms from the time actually used", async () => {
+	const { createBudgetClock, createRunGovernance } = await import("../dist/agent/run-governance.js");
+	const governance = createRunGovernance({ maxDurationMs: 60 });
+	const expiries = [];
+	const clock = createBudgetClock(governance, 60, () => expiries.push("expired"));
+	try {
+		clock.beginWait();
+		await new Promise((resolve) => setTimeout(resolve, 120));
+		assert.deepEqual(expiries, [], "the deadline must not fire while a human is deciding");
+		clock.endWait();
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		assert.deepEqual(expiries, ["expired"], "once the answer arrives the remaining budget still expires");
+		assert.match(governance.violation, /60ms time budget/);
+	} finally {
+		clock.dispose();
+	}
+});

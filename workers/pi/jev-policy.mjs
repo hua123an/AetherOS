@@ -59,7 +59,7 @@ export default function jevPolicyExtension(pi) {
 	}
 
 	pi.on('tool_call', async event => {
-		// Host tools run Jev inside Rust's ToolRegistry; avoid making the same
+		// Host tools run Jev inside the host ToolRegistry; avoid making the same
 		// policy decision twice, while still sharing the regular tool lifecycle.
 		if (typeof event.toolName === 'string' && event.toolName.startsWith('aether__')) return;
 		let result;

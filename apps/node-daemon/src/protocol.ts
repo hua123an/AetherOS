@@ -1,6 +1,16 @@
 /** Shared wire contract for Electron-to-daemon JSON IPC. */
 export type SessionMode = "chat" | "code";
 
+/**
+ * Version of the desktop↔daemon wire contract.
+ *
+ * The daemon ships as an independently updatable kernel, so a machine can hold a kernel newer or
+ * older than the desktop app that spawns it. Bump this whenever a client request, server event, or
+ * response shape changes. The desktop only adopts an installed kernel whose manifest declares this
+ * exact version; everything else falls back to the copy bundled with the app.
+ */
+export const PROTOCOL_VERSION = 1;
+
 export type SessionInfo = {
 	sessionId: string;
 	cwd: string;
@@ -21,7 +31,7 @@ export type ClientRequest =
 	| { type: "health"; id: string }
 	| { type: "shutdown"; id: string; drain?: boolean }
 	| { type: "list_sessions"; id: string }
-	| { type: "create_session"; id: string; cwd: string; mode?: SessionMode; model?: string; name?: string; inMemory?: boolean }
+	| { type: "create_session"; id: string; cwd: string; mode?: SessionMode; model?: string; name?: string; inMemory?: boolean; ephemeral?: boolean }
 	| { type: "stop_session"; id: string; sessionId: string }
 	| { type: "delete_session"; id: string; sessionId: string }
 	| { type: "rename_session"; id: string; sessionId: string; name: string }

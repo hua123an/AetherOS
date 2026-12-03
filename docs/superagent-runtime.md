@@ -4,7 +4,7 @@
 
 ## 委派和查看结果
 
-桌面调用 `superagent_submit`，手机通过 Rust LAN 桥发送 `lan_superagent_submit`。手机只提交已有 `sessionId` 和 `text`；工作目录由 daemon 的会话记录确定。
+桌面调用 `superagent_submit`，手机通过 LAN 桥发送 `lan_superagent_submit`。手机只提交已有 `sessionId` 和 `text`；工作目录由 daemon 的会话记录确定。
 
 工单先落库再返回受理。调度器默认有三个正常 worker 槽位，并额外保留一个人类追问槽位；同一工单始终互斥。worker 在独立 Git worktree 执行，保留工作目录和报告供人工审查。不会自动 push 或 merge。
 
@@ -126,8 +126,7 @@ actor 必须对应实际生产者的 `AgentEvent.source`。工作目录来自配
 ## 定向验证
 
 ```sh
-AETHER_DIR="$(mktemp -d /tmp/aether-superagent-tests.XXXXXX)" \
-  cargo test --release --locked -p aether-daemon --lib superagent::runtime::tests
+cd apps/node-daemon && npx vitest run --pool=forks --maxWorkers=1 --testTimeout=15000 test/superagent-*.test.mjs
 ```
 
 覆盖签名、仓库绑定、重复投递、真实 HTTP 体积限制、队列领取与重启恢复，以及 watch RPC 不重复产生 `rpc_ready` 的性能回归。
@@ -135,17 +134,17 @@ AETHER_DIR="$(mktemp -d /tmp/aether-superagent-tests.XXXXXX)" \
 完整 daemon 链路使用本地假模型，无需 key：
 
 ```sh
-AETHER_SMOKE_DAEMON="$PWD/target/release/aether-daemon" python3 scripts/smoke-superagent.py
+cd apps/node-daemon && npx vitest run --pool=forks --maxWorkers=1 --testTimeout=15000 test/superagent-fake-e2e.test.mjs
 ```
 
-脚本创建临时 Git 仓库和独立 HOME、数据库、socket；验证桌面 IPC 与签名 webhook 都能经过队列、独立 worktree 和真实 native worker 生成持久化报告，并检查停止后队列继续处理及重启后的状态恢复。测试证据保存在输出的 `/tmp/sa-smoke-*` 目录。
+用例在临时目录中启动本地假模型与真实 worker，验证提交、队列领取、独立 worktree 执行、持久化报告，以及停止后队列继续处理与重启后的状态恢复。
 
 ### 2026-11-04 上午已安装版本的验证记录
 
-- 后端 SuperAgent 回归 8 项、存储追问回归 3 项、桌面组件回归 4 项通过；本机 Clippy `-D warnings`、桌面类型检查与构建通过。
+- 后端 SuperAgent 回归 8 项、存储追问回归 3 项、桌面组件回归 4 项通过；本机静态检查、桌面类型检查与构建通过。
 - 最终 daemon 完整冒烟通过，含同工单的工作区 / 会话 / journal 续接、重复提交、超范围退回、停止范围判断后继续调度及重启恢复。证据：`/tmp/sa-smoke-o_234spf`、`/tmp/aether-sa-final-smoke.log`。
 - 最终 daemon 的真实 Codex 两轮会话与 journal 用量检查通过：`/tmp/ocs.i9uitG`；普通追问队列冒烟通过：`/tmp/ocf.Ebkcy2`。
 - 真实 Gemini 模型分别通过范围内和新任务两个固定样例，均未返回工具调用；脚本为 `/tmp/aether-scope-real-probe.py`。
 - 已安装桌面与 daemon，构建 UUID 与验证产物一致；安装包签名与 ZIP 完整性检查通过。本轮没有触发远端 CI。
 
-当前改造的验证与安装结果见 [完成清单](superagent-completion-plan.md)。与原型仍有产品范围区别：GitHub 使用签名 webhook，未实现通知轮询、CI/PR 自动观察与发布评论；飞书留给用户自己的 App，手机新界面需独立真机验收。这是本地 Rust 中间层主链路，不应宣称逐项复制了整个原型的全部外部集成。
+当前改造的验证与安装结果见 [完成清单](superagent-completion-plan.md)。与原型仍有产品范围区别：GitHub 使用签名 webhook，未实现通知轮询、CI/PR 自动观察与发布评论；飞书留给用户自己的 App，手机新界面需独立真机验收。这是本地中间层主链路，不应宣称逐项复制了整个原型的全部外部集成。

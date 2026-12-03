@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { AssistantMessage, Context, ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { dataDir } from "../paths.js";
+import { BackgroundModelCallDeferredError, shouldDeferBackgroundModelCall } from "./foreground-turn.js";
 import { loadAetherPiModelConfig, type AetherPiModelConfig, type AetherPiProvider } from "./model-config.js";
 
 /**
@@ -97,7 +98,14 @@ export async function completeWithAetherModel(input: {
 	options?: ModelsSimpleStreamOptions;
 	config?: AetherPiModelConfig;
 	apiKey?: string;
+	/**
+	 * `background` marks speculative work (insights, predictions, memory consolidation). It yields
+	 * while a conversation turn is running so the two never queue against the same provider — the
+	 * user is waiting on the foreground one.
+	 */
+	purpose?: "foreground" | "background";
 }): Promise<AssistantMessage> {
+	if (shouldDeferBackgroundModelCall(input.purpose)) throw new BackgroundModelCallDeferredError();
 	const { runtime } = await getAetherModelRuntime(input.config);
 	const model = runtime.getModel(input.providerId, input.modelId);
 	if (!model) {

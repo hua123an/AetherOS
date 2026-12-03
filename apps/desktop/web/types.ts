@@ -368,6 +368,64 @@ export interface McpServerSummary {
 	timeoutMs?: number;
 }
 
+/** 后台等待确认的高风险工具调用；事件可能丢失，界面会轮询它兜底。 */
+export interface PendingApproval {
+	requestId: string;
+	sessionId: string;
+	toolName: string;
+	prompt: string;
+	reasons: string[];
+	arguments?: unknown;
+	riskScore: number;
+	allowRemember?: boolean;
+	expiresAt: string;
+}
+
+/** 主页「消息」卡：来自已连接服务（邮件 / GitHub / 日历）的最新条目。 */
+export type HomeDigestKind = "mail" | "github" | "calendar";
+
+export interface HomeDigestItem {
+	id: string;
+	kind: HomeDigestKind;
+	source: string;
+	title: string;
+	from?: string;
+	url?: string;
+	at?: string;
+	unread?: boolean;
+}
+
+export interface HomeDigest {
+	items: HomeDigestItem[];
+	counts: { mail: number; github: number; calendar: number };
+	unreadCount: number;
+	fetchedAt: string;
+	errors: Record<string, string>;
+}
+
+/** 第三方应用授权（OAuth 或邮箱授权码）在设置里的展示形态。 */
+export type AppAuthState = "unconfigured" | "authorizing" | "connected" | "expired" | "error";
+
+export interface AppCatalogEntry {
+	id: string;
+	name: string;
+	category: "mail" | "productivity" | "developer";
+	kind: "oauth" | "password" | "token";
+	scopes: string[];
+	accountHint?: string;
+	mount?: "stdio-mail" | "stdio-google" | "remote-mcp";
+	state: AppAuthState;
+	hasCredentials: boolean;
+	needsClientId: boolean;
+	available: boolean;
+	authMode?: "dcr" | "client-oauth" | "token";
+	via?: "oauth" | "imap" | "mcp-oauth" | "token";
+	mountedName?: string;
+	account?: string;
+	expiresAt?: string;
+	error?: string;
+}
+
 export interface McpServerFormConfig {
 	name: string;
 	transport?: McpTransport;
@@ -521,6 +579,10 @@ export interface CreateConversationInput {
 	label?: string;
 	cwd?: string;
 	inMemory?: boolean;
+	/** Perception thread: hidden from chat lists and destroyed once it answers. */
+	ephemeral?: boolean;
+	/** Pet-window conversation: a real chat that must not claim the main window's selection. */
+	pet?: boolean;
 }
 
 export interface ModelDefinition {

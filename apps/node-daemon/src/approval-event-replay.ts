@@ -9,8 +9,8 @@ export type PendingApprovalEvent = {
 export function replayPendingApprovalEvents(sessionId: string, socket: Socket, pending: Iterable<PendingApprovalEvent>): number {
 	let replayed = 0;
 	for (const approval of pending) {
-		if (approval.sessionId !== sessionId || approval.deliveredTo.has(socket) || socket.destroyed) continue;
-		socket.write(`${JSON.stringify({ type: "event", sessionId, event: approval.event })}\n`);
+		if ((sessionId !== "*" && approval.sessionId !== sessionId) || approval.deliveredTo.has(socket) || socket.destroyed) continue;
+		socket.write(`${JSON.stringify({ type: "event", sessionId: approval.sessionId, event: approval.event })}\n`);
 		approval.deliveredTo.add(socket);
 		replayed += 1;
 	}

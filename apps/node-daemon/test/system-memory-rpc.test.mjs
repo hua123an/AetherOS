@@ -116,8 +116,10 @@ test("a desktop prompt reads actual host memory through Pi and carries fresh Wor
 		assert.equal(action.mandateState, "completed");
 		assert.equal(action.resource, action.workspaceRoot);
 		const systemContext = providerRequests[1].messages.find((message) => message.role === "system").content;
-		assert.match(systemContext, /system-memory-tool/);
-		assert.ok(systemContext.includes(observationId));
+		assert.equal(systemContext, providerRequests[0].messages.find((message) => message.role === "system").content, "fresh tool evidence travels in tool results without invalidating the cached system prefix");
+		const runtimeSnapshot = providerRequests[0].messages.find((message) => message.role === "user").content;
+		assert.match(JSON.stringify(runtimeSnapshot), /aether_runtime_context/);
+		assert.deepEqual(providerRequests[1].messages.find((message) => message.role === "user").content, runtimeSnapshot, "the runtime snapshot remains stable within this turn");
 		const journal = await readFile(join(dataDir, "sessions", `${sessionId}.jsonl`), "utf8");
 		assert.match(journal, /system_memory_status/);
 		assert.ok(journal.includes(observationId));

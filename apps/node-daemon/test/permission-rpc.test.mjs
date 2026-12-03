@@ -27,8 +27,8 @@ function request(socketPath, payload) {
 	});
 }
 
-async function waitFor(check) {
-	const deadline = Date.now() + 15000;
+async function waitFor(check, timeoutMs = 15000) {
+	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		const value = await check();
 		if (value) return value;
@@ -53,7 +53,7 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		const body = JSON.parse(raw);
 		const userIndex = body.messages.findLastIndex((message) => message.role === "user");
 		const content = body.messages[userIndex].content;
-		const prompt = typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+		const prompt = (typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n")).split(/\n*<aether_runtime_context>/)[0];
 		const invoked = body.messages.slice(userIndex + 1).some((message) => message.role === "tool");
 		const isGatewayRead = prompt.includes("gateway card fixture") || prompt.includes("gateway dispatch fixture");
 		const tool = isGatewayRead
@@ -125,7 +125,7 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		await writeFile(join(workspace, "known.txt"), "gateway fixture file contents\n");
 		await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
 		await writeFile(join(dataDir, "agent", "models.json"), JSON.stringify({ providers: { mock: { name: "Fixture", baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, apiKey: "fixture-key", models: [{ id: "fixture" }] } } }));
-		await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/fixture", jev: { defenseMode: "confirm_all" } }));
+		await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/fixture", autoMemory: false, jev: { defenseMode: "confirm_all" } }));
 		await start();
 		const created = await request(socketPath, { type: "create_session", cwd: workspace, mode: "code" });
 		assert.equal(created.ok, true, created.error);
@@ -134,10 +134,30 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		const first = await prompt(sessionId, "first high-risk fixture");
 		const approval = await waitFor(() => events.slice(offset).find((event) => event.event?.type === "jev_confirmation_requested"));
 		assert.ok(approval.event.riskScore >= 0.5);
+		assert.ok(Date.parse(approval.event.expiresAt) - Date.now() <= 60_000);
+		const replayOffset = events.length;
+		const reconnected = connect(socketPath);
+		let replayBuffer = "";
+		reconnected.on("data", (chunk) => {
+			replayBuffer += chunk.toString();
+			for (;;) {
+				const newline = replayBuffer.indexOf("\n");
+				if (newline < 0) break;
+				events.push(JSON.parse(replayBuffer.slice(0, newline)));
+				replayBuffer = replayBuffer.slice(newline + 1);
+			}
+		});
+		reconnected.on("connect", () => reconnected.write(`${JSON.stringify({ id: "recover-global", type: "subscribe", sessionId: "*" })}\n`));
+		try {
+			const replay = await waitFor(() => events.slice(replayOffset).find((event) => event.event?.requestId === approval.event.requestId));
+			assert.equal(replay.sessionId, sessionId, "global reconnect retains the session needed to approve");
+		} finally { reconnected.destroy(); }
 		await assert.rejects(readFile(join(workspace, ".zshrc")), { code: "ENOENT" });
 		assert.equal((await app("jev_respond_confirmation", { sessionId, requestId: approval.event.requestId, approved: true, remember: true })).data.accepted, true);
+		await waitFor(() => events.some((event) => event.event?.type === "jev_confirmation_resolved" && event.event.requestId === approval.event.requestId && event.event.state === "approved"));
 		await complete(sessionId, first);
 		assert.equal((await query("SELECT COUNT(*) AS count FROM remembered_tool_approvals")).count, 1);
+		await app("update_app_settings", { jev: { defenseMode: "bypass" } });
 		const stopped = once(daemon, "exit");
 		subscription.destroy();
 		await request(socketPath, { type: "shutdown" });
@@ -210,6 +230,16 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		assert.equal(dispatch.data.accepted, true, dispatch.error);
 		await waitFor(() => events.slice(dispatchOffset).find((event) => event.event?.type === "dispatch_member_done" && event.event.label === "Fixture Agent"));
 		assert.ok(await query("SELECT id FROM gateway_executions WHERE session_id=? AND id LIKE 'dispatch:%' AND status='succeeded'", sessionId), "delegated read-only agent turns are admitted and recorded by the Gateway");
+		const timeoutOffset = events.length;
+		const timeoutId = await prompt(sessionId, "system configuration timeout fixture");
+		const pending = await waitFor(() => events.slice(timeoutOffset).find((event) => event.event?.type === "jev_confirmation_requested"));
+		const startedWaiting = Date.now();
+		await waitFor(() => events.slice(timeoutOffset).find((event) => event.event?.type === "jev_confirmation_resolved" && event.event.requestId === pending.event.requestId && event.event.state === "expired"), 65_000);
+		await waitFor(async () => ["cancelled", "failed"].includes((await query("SELECT status FROM conversation_submissions WHERE session_id=? AND submission_id=?", sessionId, timeoutId))?.status));
+		assert.ok(Date.now() - startedWaiting < 70_000, "unanswered approval stops this turn instead of consuming its full run budget");
+		assert.equal((await query("SELECT state FROM security_approval_requests WHERE id=?", pending.event.requestId)).state, "expired");
+		assert.equal(await readFile(join(isolated, ".zshrc"), "utf8"), "system configuration fixture", "expired approval does not mutate the protected fixture");
+		assert.equal((await app("jev_respond_confirmation", { sessionId, requestId: pending.event.requestId, approved: true })).data.accepted, false, "late decisions cannot revive expired operations");
 	} catch (error) {
 		throw new Error(`${error instanceof Error ? error.stack : error}\n${stderr}\nEvents ${JSON.stringify(events.map((entry) => ({ type: entry.event?.type, error: entry.event?.error, reason: entry.event?.reason, message: entry.event?.message?.content })).slice(-20))}`);
 	} finally {

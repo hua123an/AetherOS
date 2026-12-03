@@ -382,14 +382,27 @@ export type ScopedWorldAttribute = {
 	attribute: string; value: unknown; observationId: string; observedAt: string; source: string; authorizationScope: string;
 };
 
-/** Select the latest live evidence within the caller's scopes, including older eligible evidence hidden by a global projection. */
+/**
+ * Select the latest live evidence within the caller's scopes, including older eligible evidence
+ * hidden by a global projection.
+ *
+ * The scoped scan below re-expands `json_each` over every observation of the entity and ranks them
+ * with a window function. That is correct but it scales with history: the per-minute system-memory
+ * sensor left ~11k rows on one entity and every turn paid ~600ms for a 6-attribute answer.
+ *
+ * `world_attribute_projection` already holds the newest observation per attribute and is maintained
+ * by every write, so it answers the common case in one indexed join. It is only consulted for
+ * attributes whose projected row is inside the caller's scopes *and* still live; anything else
+ * (another scope observed it later, or the newest evidence expired) falls back to the full scan,
+ * which keeps the "expiry reveals earlier authorized evidence" semantics intact.
+ */
 export function getScopedWorldAttributes(entityId: string, authorizationScopes: string[], at = new Date(), connection?: DatabaseSync): ScopedWorldAttribute[] {
 	if (authorizationScopes.length === 0) return [];
 	if (authorizationScopes.length > 50) throw new Error("At most 50 observation scopes may be selected");
 	const scopes = authorizationScopes.map((scope) => validateText("authorizationScope", scope, 1000));
+	const nowText = at.toISOString();
 	const db = connection ?? openDatabase();
-	try {
-		const rows = db.prepare(`WITH eligible AS (
+	const scanScopedEvidence = (onlyAttributes?: string[]): Array<Omit<ScopedWorldAttribute, "value"> & { valueJson: string }> => db.prepare(`WITH eligible AS (
 			SELECT a.key AS attribute,
 				CASE a.type WHEN 'object' THEN a.value WHEN 'array' THEN a.value
 				WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null' ELSE json_quote(a.value) END AS valueJson,
@@ -398,9 +411,26 @@ export function getScopedWorldAttributes(entityId: string, authorizationScopes: 
 			FROM world_observations o, json_each(o.payload_json, '$.attributes') a
 			WHERE o.entity_id=? AND o.authorization_scope IN (${scopes.map(() => "?").join(",")})
 				AND (o.expires_at IS NULL OR o.expires_at>?)
+				${onlyAttributes?.length ? `AND a.key IN (${onlyAttributes.map(() => "?").join(",")})` : ""}
 		) SELECT attribute,valueJson,observationId,observedAt,source,authorizationScope FROM eligible WHERE rank=1 ORDER BY attribute`)
-			.all(entityId, ...scopes, at.toISOString()) as Array<Omit<ScopedWorldAttribute, "value"> & { valueJson: string }>;
-		return rows.map(({ valueJson, ...row }) => ({ ...row, value: JSON.parse(valueJson) }));
+		.all(entityId, ...scopes, nowText, ...(onlyAttributes?.length ? onlyAttributes : [])) as Array<Omit<ScopedWorldAttribute, "value"> & { valueJson: string }>;
+	try {
+		const projectedAttributes = (db.prepare("SELECT DISTINCT attribute FROM world_attribute_projection WHERE entity_id=?").all(entityId) as Array<{ attribute: string }>)
+			.map((row) => row.attribute);
+		// No projection means legacy or never-projected evidence: fall back to the full scoped scan.
+		if (projectedAttributes.length === 0) return scanScopedEvidence().map(({ valueJson, ...row }) => ({ ...row, value: JSON.parse(valueJson) }));
+		const projected = db.prepare(`SELECT p.attribute AS attribute,p.value_json AS valueJson,p.observation_id AS observationId,
+				p.observed_at AS observedAt,o.source AS source,o.authorization_scope AS authorizationScope
+			FROM world_attribute_projection p JOIN world_observations o ON o.id=p.observation_id
+			WHERE p.entity_id=? AND o.authorization_scope IN (${scopes.map(() => "?").join(",")})
+				AND (o.expires_at IS NULL OR o.expires_at>?)`)
+			.all(entityId, ...scopes, nowText) as Array<Omit<ScopedWorldAttribute, "value"> & { valueJson: string }>;
+		const covered = new Set(projected.map((row) => row.attribute));
+		const uncovered = projectedAttributes.filter((attribute) => !covered.has(attribute));
+		const rows = uncovered.length > 0 ? [...projected, ...scanScopedEvidence(uncovered)] : projected;
+		return rows
+			.map(({ valueJson, ...row }) => ({ ...row, value: JSON.parse(valueJson) }))
+			.sort((left, right) => left.attribute.localeCompare(right.attribute));
 	} finally { if (!connection) db.close(); }
 }
 

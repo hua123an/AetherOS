@@ -3,7 +3,7 @@ import { app, BrowserWindow, clipboard, desktopCapturer, dialog, globalShortcut,
 import { execFile as execFileCallback, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { connect, type Socket } from "node:net";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { unlink, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -12,6 +12,17 @@ import { statfs } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import mammoth from "mammoth";
 import { createDaemonSupervisor } from "./daemon-supervisor.js";
+import {
+	KERNEL_PROTOCOL_VERSION,
+	getKernelRuntimeInfo,
+	installKernelFromZip,
+	kernelRuntimeRoot,
+	resolveKernelRuntime,
+	rollbackHotKernel,
+	writeActiveDaemonRecord,
+	type KernelUpdateProgress,
+	type ResolvedKernel,
+} from "./kernel-runtime.js";
 import {
 	buildInstantProactiveNudge,
 	createMacAmbientCapturer,
@@ -69,6 +80,15 @@ type PetToMainMessage =
 	| { type: "select_conversation"; instanceId: string }
 	| { type: "pet_hidden" };
 
+const DEBUG_DAEMON_EVENTS = process.env.AETHER_DEBUG_EVENTS === "1";
+/** Opt-in tracing: a dropped event stream must be diagnosable instead of guessed at. */
+function traceDaemonEvent(...parts: unknown[]): void {
+	if (!DEBUG_DAEMON_EVENTS) return;
+	try {
+		appendFileSync("/tmp/aether-events.log", `${new Date().toISOString()} ${parts.map((part) => String(part)).join(" ")}\n`);
+	} catch { /* tracing must never break the app */ }
+}
+
 const eventChannels = new Set([
 	"aether:conversation-event", "aether:refresh-data", "aether:speech-event", "aether:daemon-restart-deferred",
 	"aether:daemon-status", "aether:navigate", "aether:select-conversation", "aether:new-conversation",
@@ -77,6 +97,9 @@ const eventChannels = new Set([
 ]);
 const listeners = new Map<number, Set<string>>();
 const conversationSockets = new Map<string, Socket>();
+const subscriptionAcks = new Map<string, Promise<boolean>>();
+let globalStreamTimer: NodeJS.Timeout | undefined;
+const pendingJevConfirmations = new Map<string, { instanceId: string; event: Record<string, unknown> }>();
 let mainWindowRef: BrowserWindow | undefined;
 let petWindowRef: BrowserWindow | undefined;
 let petCompanionChild: ChildProcess | undefined;
@@ -85,6 +108,10 @@ let petPendingExpandOnReady = false;
 let mainWindowFocused = false;
 let petReturnTarget: { appName: string; bundleId?: string } | null = null;
 let lastActiveSessionId: string | undefined;
+// Sessions owned by the pet window: perception threads (throwaway) and its own
+// companion chat. They must never claim the user's active conversation, so reading or
+// writing them leaves the main window's selection and restore point untouched.
+const nonUserSessionIds = new Set<string>();
 let lastPetBroadcastKey = "";
 let lastSocialPollAt = 0;
 
@@ -907,13 +934,33 @@ let daemon: ChildProcess | undefined;
 let daemonStatus: "connected" | "reconnecting" | "disconnected" = "disconnected";
 let daemonReady: Promise<void> = Promise.resolve();
 let daemonSupervisor: ReturnType<typeof createDaemonSupervisor>;
+let activeKernel: ResolvedKernel | undefined;
+const failedHotReleaseIds = new Set<string>();
+const activeConversationSubscriptions = new Set<string>();
+
+function daemonDataDir(): string {
+	return process.env.AETHER_DIR ?? join(app.getPath("home"), ".aether");
+}
+
+function builtInKernelDir(): string {
+	return join(process.resourcesPath, "node-daemon");
+}
+
+function workspaceKernelDir(): string {
+	return resolve(__dirname, "../../node-daemon");
+}
 
 function broadcast(channel: string, payload: unknown): void {
 	if (!eventChannels.has(channel)) return;
+	let delivered = 0;
 	for (const window of BrowserWindow.getAllWindows()) {
 		if (listeners.get(window.webContents.id)?.has(channel)) {
 			window.webContents.send("aether:event", { channel, payload });
+			delivered += 1;
 		}
+	}
+	if (channel === "aether:conversation-event") {
+		traceDaemonEvent("broadcast", "windows", BrowserWindow.getAllWindows().length, "delivered", delivered, "listeners", [...listeners.values()].map((set) => set.size).join(","));
 	}
 }
 
@@ -921,6 +968,36 @@ function setDaemonStatus(next: "connected" | "reconnecting" | "disconnected"): v
 	daemonStatus = next;
 	broadcast("aether:daemon-status", daemonStatus);
 	sendToPetCompanion({ type: "daemon_status", status: daemonStatus });
+	if (next === "connected") {
+		ensureGlobalEventStream();
+		for (const sessionId of activeConversationSubscriptions) {
+			if (!conversationSockets.has(sessionId)) subscribeConversation(sessionId);
+		}
+		if (isRealSessionId(lastActiveSessionId) && !conversationSockets.has(lastActiveSessionId)) {
+			subscribeConversation(lastActiveSessionId);
+		}
+		if (!globalStreamTimer) {
+			globalStreamTimer = setInterval(ensureGlobalEventStream, 20_000);
+			globalStreamTimer.unref();
+		}
+	}
+}
+
+/**
+ * The "*" subscription carries every global daemon event: Jev approvals, notifications,
+ * autopilot updates and the home digest. It is opened once per daemon, so a single failed
+ * connect (socket not ready yet, daemon restart) used to disable that stream for the rest of
+ * the session while per-conversation streams kept working. Re-open it whenever it is missing.
+ */
+function ensureGlobalEventStream(): void {
+	if (daemonStatus !== "connected") return;
+	const existing = conversationSockets.get("*");
+	if (existing && !existing.destroyed && existing.readyState === "open") return;
+	if (existing) {
+		conversationSockets.delete("*");
+		existing.destroy();
+	}
+	subscribeConversation("*");
 }
 
 function daemonSocketPath(): string {
@@ -967,20 +1044,50 @@ async function requestDaemon(type: string, fields: Record<string, unknown> = {},
 	});
 }
 
-function subscribeConversation(sessionId: string): void {
+function subscribeConversation(sessionId: string): Promise<boolean> {
+	if (sessionId !== "*" && isRealSessionId(sessionId)) {
+		activeConversationSubscriptions.delete(sessionId);
+		activeConversationSubscriptions.add(sessionId);
+		while (activeConversationSubscriptions.size > 16) {
+			const oldest = activeConversationSubscriptions.values().next().value;
+			if (!oldest) break;
+			activeConversationSubscriptions.delete(oldest);
+		}
+	}
 	if (IS_PET_COMPANION_PROCESS && sessionId !== "*") {
 		for (const [id, socket] of conversationSockets) {
 			if (id === "*" || id === sessionId) continue;
 			conversationSockets.delete(id);
+			subscriptionAcks.delete(id);
 			socket.destroy();
 		}
 	}
-	if (conversationSockets.has(sessionId)) return;
+	const existing = conversationSockets.get(sessionId);
+	if (existing && !existing.destroyed) {
+		return subscriptionAcks.get(sessionId) ?? Promise.resolve(existing.readyState === "open");
+	}
+	if (existing) conversationSockets.delete(sessionId);
 	const socket = connect(daemonSocketPath());
 	conversationSockets.set(sessionId, socket);
+	const subscribeId = randomUUID();
 	let buffer = "";
 	socket.setEncoding("utf8");
-	socket.on("connect", () => socket.write(`${JSON.stringify({ type: "subscribe", id: randomUUID(), sessionId })}\n`));
+	let settleAck: (ok: boolean) => void = () => undefined;
+	const ackPromise = new Promise<boolean>((resolve) => {
+		let settled = false;
+		const finish = (ok: boolean) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			if (subscriptionAcks.get(sessionId) === ackPromise) subscriptionAcks.delete(sessionId);
+			resolve(ok);
+		};
+		const timer = setTimeout(() => finish(false), 1_500);
+		timer.unref?.();
+		settleAck = finish;
+	});
+	subscriptionAcks.set(sessionId, ackPromise);
+	socket.on("connect", () => socket.write(`${JSON.stringify({ type: "subscribe", id: subscribeId, sessionId })}\n`));
 	socket.on("data", (chunk: string) => {
 		buffer += chunk;
 		for (;;) {
@@ -988,9 +1095,22 @@ function subscribeConversation(sessionId: string): void {
 			if (newline < 0) break;
 			const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
 			try {
-				const message = JSON.parse(line) as { type?: string; sessionId?: string; event?: unknown };
+				const message = JSON.parse(line) as { type?: string; id?: string; ok?: boolean; sessionId?: string; event?: unknown };
+				if (message.type === "response" && message.id === subscribeId) {
+					settleAck(message.ok !== false);
+					continue;
+				}
 				if (message.type === "event") {
+					traceDaemonEvent("frame", message.sessionId, (message.event as { type?: string } | undefined)?.type);
 					if (isRealSessionId(message.sessionId)) lastActiveSessionId = message.sessionId;
+					const conversationEvent = message.event && typeof message.event === "object"
+						? message.event as Record<string, unknown>
+						: undefined;
+					if (conversationEvent?.type === "jev_confirmation_requested" && typeof conversationEvent.requestId === "string") {
+						pendingJevConfirmations.set(conversationEvent.requestId, { instanceId: message.sessionId ?? "", event: conversationEvent });
+					} else if (conversationEvent?.type === "jev_confirmation_resolved" && typeof conversationEvent.requestId === "string") {
+						pendingJevConfirmations.delete(conversationEvent.requestId);
+					}
 					broadcast("aether:conversation-event", { instanceId: message.sessionId, event: message.event });
 					forwardPetStateFromEvent(message.event, message.sessionId);
 					const event = message.event as Record<string, unknown> | undefined;
@@ -1034,9 +1154,24 @@ function subscribeConversation(sessionId: string): void {
 			} catch { /* ignore malformed daemon event frames */ }
 		}
 	});
-	const cleanup = () => { if (conversationSockets.get(sessionId) === socket) conversationSockets.delete(sessionId); };
+	// A dropped event socket used to fail silently: approvals and stream updates then
+	// only arrived through polling, or not at all. Re-subscribe with a short backoff
+	// while the daemon is believed healthy.
+	let retries = 0;
+	const cleanup = () => {
+		settleAck(false);
+		if (conversationSockets.get(sessionId) !== socket) return;
+		conversationSockets.delete(sessionId);
+		if (daemonStatus !== "connected" || retries >= 20) return;
+		retries += 1;
+		const timer = setTimeout(() => {
+			if (daemonStatus === "connected" && !conversationSockets.has(sessionId)) subscribeConversation(sessionId);
+		}, 500 * retries);
+		timer.unref?.();
+	};
 	socket.on("error", cleanup);
 	socket.on("close", cleanup);
+	return ackPromise;
 }
 
 async function showDesktopNotification(title: string, body: string, onClick?: () => void): Promise<boolean> {
@@ -1049,12 +1184,19 @@ async function showDesktopNotification(title: string, body: string, onClick?: ()
 	return true;
 }
 
-async function startDaemon(): Promise<void> {
-	const dataDir = process.env.AETHER_DIR ?? join(app.getPath("home"), ".aether");
+async function startDaemon(allowHotRollback = true): Promise<void> {
+	const dataDir = daemonDataDir();
 	const packaged = app.isPackaged;
-	const daemonEntry = packaged
-		? join(process.resourcesPath, "node-daemon", "dist", "index.js")
-		: resolve(__dirname, "../../node-daemon/dist/index.js");
+	const kernel = resolveKernelRuntime({
+		dataDir,
+		isPackaged: packaged,
+		builtInDir: builtInKernelDir(),
+		workspaceDir: workspaceKernelDir(),
+		envOverrideDir: process.env.AETHER_DAEMON_RUNTIME_DIR || process.env.AETHER_KERNEL_DIR,
+		forceHotRuntime: process.env.AETHER_USE_HOT_RUNTIME === "1",
+		failedReleaseIds: failedHotReleaseIds,
+	});
+	const daemonEntry = kernel.entryPath;
 	if (!existsSync(daemonEntry)) throw new Error(`Node daemon entry not found: ${daemonEntry}`);
 	const runtime = packaged ? process.execPath : (process.env.NODE_BINARY ?? "node");
 	const executable = runtime;
@@ -1071,7 +1213,17 @@ async function startDaemon(): Promise<void> {
 			});
 		});
 		if (reachable) {
-			await requestDaemon("health");
+			const health = await requestDaemon("health") as Record<string, unknown> | undefined;
+			activeKernel = kernel;
+			await writeActiveDaemonRecord(dataDir, {
+				pid: typeof health?.pid === "number" ? health.pid : undefined,
+				socketPath: daemonSocketPath(),
+				runtimePath: typeof health?.runtimePath === "string" ? health.runtimePath : kernel.runtimeDir,
+				version: typeof health?.version === "string" ? health.version : (kernel.manifest?.version ?? app.getVersion()),
+				source: kernel.source,
+				releaseId: kernel.releaseId,
+				updatedAt: new Date().toISOString(),
+			}).catch(() => undefined);
 			setDaemonStatus("connected");
 			subscribeConversation("*");
 			return;
@@ -1080,17 +1232,27 @@ async function startDaemon(): Promise<void> {
 			if (error.code !== "ENOENT") throw error;
 		});
 	}
+	console.log(`[node-daemon] launching (${kernel.source}) from ${daemonEntry}`);
 	const child = spawn(executable, [daemonEntry], {
-		env: { ...process.env, ...(packaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), AETHER_DIR: dataDir, AETHER_SOCKET_PATH: daemonSocketPath() },
+		env: {
+			...process.env,
+			...(packaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+			AETHER_DIR: dataDir,
+			AETHER_SOCKET_PATH: daemonSocketPath(),
+			AETHER_RUNTIME_SOURCE: kernel.source,
+			AETHER_RUNTIME_DIR: kernel.runtimeDir,
+		},
 		stdio: "inherit", windowsHide: true,
 	});
 	daemon = child;
+	let startupPhase = true;
 	child.on("error", (error) => console.error(`[node-daemon] failed to spawn: ${error.message}`));
 	child.on("exit", (code) => {
 		console.error(`[node-daemon] exited with code ${code}`);
 		if (daemon === child) daemon = undefined;
 		for (const socket of conversationSockets.values()) socket.destroy();
 		conversationSockets.clear();
+		if (startupPhase) return;
 		setDaemonStatus(daemonSupervisor?.isDesiredRunning() ? "reconnecting" : "disconnected");
 		daemonSupervisor?.notifyUnexpectedExit();
 	});
@@ -1099,7 +1261,28 @@ async function startDaemon(): Promise<void> {
 	// of reporting a false daemon failure after only five seconds.
 	for (let attempt = 0; attempt < 300; attempt++) {
 		try {
-			await requestDaemon("health");
+			const health = await requestDaemon("health") as Record<string, unknown> | undefined;
+			if (
+				kernel.source === "hot-update"
+				&& typeof health?.protocolVersion === "number"
+				&& health.protocolVersion !== KERNEL_PROTOCOL_VERSION
+			) {
+				console.error(
+					`[kernel-runtime] live protocol mismatch (kernel=${health.protocolVersion}, desktop=${KERNEL_PROTOCOL_VERSION}); rejecting hot-update.`,
+				);
+				break;
+			}
+			startupPhase = false;
+			activeKernel = kernel;
+			await writeActiveDaemonRecord(dataDir, {
+				pid: child.pid ?? (typeof health?.pid === "number" ? health.pid : undefined),
+				socketPath: daemonSocketPath(),
+				runtimePath: typeof health?.runtimePath === "string" ? health.runtimePath : kernel.runtimeDir,
+				version: typeof health?.version === "string" ? health.version : (kernel.manifest?.version ?? app.getVersion()),
+				source: kernel.source,
+				releaseId: kernel.releaseId,
+				updatedAt: new Date().toISOString(),
+			}).catch(() => undefined);
 			setDaemonStatus("connected");
 			subscribeConversation("*");
 			return;
@@ -1108,11 +1291,25 @@ async function startDaemon(): Promise<void> {
 			await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
 		}
 	}
+	startupPhase = false;
+	if (child.exitCode === null) {
+		try { child.kill("SIGTERM"); } catch { /* ignore */ }
+	}
+	if (daemon === child) daemon = undefined;
+
+	if (allowHotRollback && kernel.source === "hot-update") {
+		if (kernel.releaseId) failedHotReleaseIds.add(kernel.releaseId);
+		console.error(`[kernel-runtime] hot-updated kernel (${kernel.releaseId ?? kernel.runtimeDir}) failed to start; rolling back automatically.`);
+		const rollback = await rollbackHotKernel(kernelRuntimeRoot(dataDir), { toBuiltIn: false }).catch(() => ({ success: false as const }));
+		console.error(`[kernel-runtime] automatic rollback result: ${JSON.stringify(rollback)}`);
+		return startDaemon(false);
+	}
+
 	setDaemonStatus("disconnected");
 	throw new Error("Node daemon did not become healthy");
 }
 
-daemonSupervisor = createDaemonSupervisor(startDaemon, (error) => {
+daemonSupervisor = createDaemonSupervisor(() => startDaemon(true), (error) => {
 	console.error(`[node-daemon] start attempt failed: ${error instanceof Error ? error.message : String(error)}`);
 });
 
@@ -1225,8 +1422,15 @@ function forwardPetStateFromEvent(rawEvent: unknown, instanceId?: string): void 
 	} else if (type === "send_error" || type === "error" || type === "pi_error") {
 		status = "surprised";
 		label = "遇到一点小状况";
-	} else if (type === "turn_end" || type === "agent_end" || type === "agent_settled") {
-		const failed = event.status === "error" || event.status === "failed" || event.status === "aborted";
+	} else if (type === "agent_end") {
+		status = "thinking";
+		label = "收尾整理中";
+		murmur = "正在整理结果准备收尾…";
+	} else if (
+		type === "agent_settled" ||
+		(type === "turn_end" && ["succeeded", "failed", "cancelled", "interrupted"].includes(String(event.status)))
+	) {
+		const failed = event.status === "error" || event.status === "failed" || event.status === "aborted" || event.status === "interrupted";
 		status = failed ? "surprised" : "done";
 		label = failed ? "已中断" : "搞定啦";
 		murmur = failed ? "刚才中断了，随时告诉我怎么继续～" : "搞定啦，点我看看结果～";
@@ -1408,6 +1612,7 @@ function createPetWindow(): BrowserWindow {
 		alwaysOnTop: true,
 		skipTaskbar: true,
 		focusable: false,
+		acceptFirstMouse: true,
 		backgroundColor: "#00000000",
 		webPreferences: {
 			preload: join(__dirname, "preload.cjs"),
@@ -1736,18 +1941,21 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 		case "get_snapshot": return appOp("get_snapshot", { includeStopped: input.includeStopped === true });
 		case "get_conversation": {
 			if (!isRealSessionId(sessionId)) throw new Error("get_conversation requires a valid instanceId");
-			lastActiveSessionId = sessionId;
-			if (USE_ISOLATED_MAC_PET_PROCESS) sendToPetCompanion({ type: "select_conversation", instanceId: sessionId });
+			// Reading a pet-owned session is not the user selecting a chat.
+			if (!nonUserSessionIds.has(sessionId)) {
+				lastActiveSessionId = sessionId;
+				if (USE_ISOLATED_MAC_PET_PROCESS) sendToPetCompanion({ type: "select_conversation", instanceId: sessionId });
+			}
 			const result = await appOp("get_conversation");
 			subscribeConversation(sessionId);
 			return result;
 		}
 		case "watch_conversation_stream":
 			if (!sessionId) throw new Error("watch_conversation_stream requires instanceId");
-			subscribeConversation(sessionId);
-			return true;
+			return await subscribeConversation(sessionId);
 		case "stop_conversation_stream":
 			if (!sessionId) throw new Error("stop_conversation_stream requires instanceId");
+			subscriptionAcks.delete(sessionId);
 			conversationSockets.get(sessionId)?.destroy();
 			return true;
 		case "watch_conversation":
@@ -1831,11 +2039,62 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 		case "get_conversation_capabilities": return appOp("get_conversation_capabilities");
 		case "get_mcp_config": return appOp("get_mcp_config");
 		case "list_mcp_servers": return appOp("list_mcp_servers");
+		case "connect_remote_app": {
+			// Remote MCP apps register their own client (DCR), so one click is enough.
+			const started = await appOp("connect_remote_app", {}, 60_000) as { status?: string; authorizeUrl?: string };
+			let opened = false;
+			let openError: string | undefined;
+			if (started?.status === "redirect" && typeof started.authorizeUrl === "string") {
+				try {
+					await shell.openExternal(started.authorizeUrl);
+					opened = true;
+				} catch (error) {
+					openError = error instanceof Error ? error.message : String(error);
+				}
+			}
+			return { ...started, opened, ...(openError ? { openError } : {}) };
+		}
+		case "open_external_url": {
+			// Only web links: this channel exists so the UI can retry a blocked consent page.
+			const url = typeof input.url === "string" ? input.url : "";
+			if (!/^https?:\/\//i.test(url)) throw new Error("只允许打开 http(s) 链接");
+			await shell.openExternal(url);
+			return true;
+		}
+		case "home_digest": return appOp("home_digest", {}, 40_000);
+		case "list_pending_ui_requests": return appOp("list_pending_ui_requests", {}, 10_000);
+		case "list_pending_approvals": return appOp("list_pending_approvals", {}, 10_000);
+		case "home_digest_watch": return appOp("home_digest_watch", {}, 45_000);
+		case "home_digest_unwatch": return appOp("home_digest_unwatch", {}, 5_000);
+		case "list_app_catalog": return appOp("list_app_catalog");
+		case "save_app_credentials": return appOp("save_app_credentials");
+		case "save_app_mailbox": return appOp("save_app_mailbox");
+		case "save_app_token": return appOp("save_app_token");
+		case "app_authorization_status": return appOp("app_authorization_status");
+		case "disconnect_app": return appOp("disconnect_app");
+		case "authorize_app": {
+			// The consent page opens in the user's browser; the daemon owns the loopback
+			// listener, exchanges the code, and mounts the resulting MCP entry.
+			const started = await appOp("begin_app_authorization", { appId: input.appId }) as { authorizeUrl?: string };
+			if (typeof started?.authorizeUrl === "string") await shell.openExternal(started.authorizeUrl).catch(() => undefined);
+			return started;
+		}
 		case "save_mcp_config": return appOp("save_mcp_config");
 		case "upsert_mcp_server": return appOp("upsert_mcp_server");
 		case "delete_mcp_server": return appOp("delete_mcp_server");
 		case "toggle_mcp_server": return appOp("toggle_mcp_server");
 		case "test_mcp_server": return appOp("test_mcp_server", {}, 45_000);
+		case "authorize_mcp_server": {
+			// Remote MCP servers authorize through the MCP OAuth flow; the consent page opens
+			// in the browser and the daemon's loopback listener finishes the exchange.
+			const started = await appOp("authorize_mcp_server", {}, 60_000) as { status?: string; authorizeUrl?: string };
+			if (started?.status === "redirect" && typeof started.authorizeUrl === "string") {
+				await shell.openExternal(started.authorizeUrl).catch(() => undefined);
+			}
+			return started;
+		}
+		case "mcp_authorization_status": return appOp("mcp_authorization_status");
+		case "clear_mcp_authorization": return appOp("clear_mcp_authorization");
 		case "reload_conversation_capabilities": return appOp("reload_conversation_capabilities");
 		case "get_model_providers": return appOp("get_model_providers");
 		case "save_model_provider": return appOp("save_model_provider");
@@ -1859,6 +2118,7 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 		case "jev_clear_blocks": return appOp("jev_clear_blocks");
 		case "jev_dreamer_status": return appOp("jev_dreamer_status");
 		case "jev_respond_confirmation": return appOp("jev_respond_confirmation");
+		case "jev_pending_confirmations": return appOp("jev_pending_confirmations");
 		case "jev_trigger_dreaming": return appOp("jev_trigger_dreaming");
 		case "lan_status": return appOp("lan_status");
 		case "lan_set_enabled": return appOp("lan_set_enabled");
@@ -2046,6 +2306,15 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 				return petExpanded;
 			}
 			return await setPetExpanded(!petExpanded);
+		case "pet_release_keyboard_focus": {
+			// Pointer left the expanded mini window: give the keyboard back to the app the user
+			// moved on to, so stray keystrokes keep their target instead of closing the card.
+			if (process.platform !== "darwin" || !petExpanded || isMainWindowFocused()) return false;
+			const ext = ambientCapturer.getLastExternal();
+			const target = petReturnTarget ?? (ext && !ext.isSelf ? { appName: ext.appName, bundleId: ext.bundleId } : null);
+			if (!target || !target.appName) return false;
+			return await activateExternalMacApp({ appName: target.appName, bundleId: target.bundleId }, { mode: "restore" });
+		}
 		case "restore_pet_external_focus": {
 			if (process.platform === "darwin" && !petExpanded && !isMainWindowFocused()) {
 				const ext = ambientCapturer.getLastExternal();
@@ -2422,15 +2691,99 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 			return chosen.filePath;
 		}
 		case "runtime_get_info": {
-			const runtimePath = process.execPath;
-			return { currentVersion: app.getVersion(), isHotUpdated: false, runtimePath, builtInVersion: app.getVersion(), builtInPath: process.resourcesPath };
+			const liveHealth = await requestDaemon("health", {}, 2_000).catch(() => undefined) as Record<string, unknown> | undefined;
+			return getKernelRuntimeInfo({
+				dataDir: daemonDataDir(),
+				isPackaged: app.isPackaged,
+				builtInDir: builtInKernelDir(),
+				workspaceDir: workspaceKernelDir(),
+				appVersion: app.getVersion(),
+				envOverrideDir: process.env.AETHER_DAEMON_RUNTIME_DIR || process.env.AETHER_KERNEL_DIR,
+				forceHotRuntime: process.env.AETHER_USE_HOT_RUNTIME === "1",
+				activeKernel,
+				liveHealth,
+			});
 		}
-		case "runtime_check_update":
-			return { hasUpdate: false, currentVersion: app.getVersion() };
+		case "runtime_check_update": {
+			const liveHealth = await requestDaemon("health", {}, 2_000).catch(() => undefined) as Record<string, unknown> | undefined;
+			const info = getKernelRuntimeInfo({
+				dataDir: daemonDataDir(),
+				isPackaged: app.isPackaged,
+				builtInDir: builtInKernelDir(),
+				workspaceDir: workspaceKernelDir(),
+				appVersion: app.getVersion(),
+				envOverrideDir: process.env.AETHER_DAEMON_RUNTIME_DIR || process.env.AETHER_KERNEL_DIR,
+				forceHotRuntime: process.env.AETHER_USE_HOT_RUNTIME === "1",
+				activeKernel,
+				liveHealth,
+			});
+			return { hasUpdate: false, currentVersion: info.currentVersion };
+		}
 		case "runtime_download_apply":
-		case "runtime_install_local":
-		case "runtime_rollback":
-			return { success: false, error: "Electron runtime self-updates are not supported" };
+			return { success: false, error: "当前版本暂未启用在线拉取，请使用本地离线包安装 (.zip) 或运行 yarn kernel:update" };
+		case "runtime_install_local": {
+			const zipPath = typeof input.zipPath === "string" ? input.zipPath.trim() : "";
+			if (!zipPath) return { success: false, error: "请先选择本地内核更新包 (.zip)" };
+			const emitProgress = (progress: KernelUpdateProgress) => {
+				broadcast("aether:runtime-update-progress", progress);
+			};
+			const installed = await installKernelFromZip({
+				zipPath,
+				dataDir: daemonDataDir(),
+				builtInDir: app.isPackaged ? builtInKernelDir() : workspaceKernelDir(),
+				onProgress: emitProgress,
+			});
+			if (!installed.success || !installed.releaseId) {
+				const error = installed.error ?? "本地内核包安装失败";
+				emitProgress({ stage: "error", percent: 100, message: error });
+				return { success: false, error };
+			}
+			failedHotReleaseIds.delete(installed.releaseId);
+			emitProgress({ stage: "restarting", percent: 85, message: "正在平滑重启内核进程..." });
+			try {
+				daemonReady = daemonReady.catch(() => undefined).then(async () => {
+					await stopDaemon();
+					await daemonSupervisor.start();
+				});
+				await daemonReady;
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				emitProgress({ stage: "error", percent: 100, message: `重启内核失败: ${message}` });
+				return { success: false, error: message };
+			}
+			if (failedHotReleaseIds.has(installed.releaseId)) {
+				const error = "新内核启动失败，已自动回滚至稳定版本";
+				emitProgress({ stage: "error", percent: 100, message: error });
+				return { success: false, error };
+			}
+			emitProgress({ stage: "completed", percent: 100, message: `本地内核包已生效 (v${installed.version})！` });
+			return { success: true, version: installed.version };
+		}
+		case "runtime_rollback": {
+			const emitProgress = (progress: KernelUpdateProgress) => {
+				broadcast("aether:runtime-update-progress", progress);
+			};
+			emitProgress({ stage: "restarting", percent: 50, message: "正在回滚至客户端内置内核并重启..." });
+			const rollback = await rollbackHotKernel(kernelRuntimeRoot(daemonDataDir()), { toBuiltIn: true });
+			if (!rollback.success) {
+				const error = rollback.error ?? "回滚失败";
+				emitProgress({ stage: "error", percent: 100, message: error });
+				return { success: false, error };
+			}
+			try {
+				daemonReady = daemonReady.catch(() => undefined).then(async () => {
+					await stopDaemon();
+					await daemonSupervisor.start();
+				});
+				await daemonReady;
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				emitProgress({ stage: "error", percent: 100, message: `回滚后重启失败: ${message}` });
+				return { success: false, error: message };
+			}
+			emitProgress({ stage: "completed", percent: 100, message: "已成功回滚至客户端内置内核！" });
+			return { success: true };
+		}
 		case "runtime_select_zip_file": {
 			const result = await dialog.showOpenDialog({ properties: ["openFile"], filters: [{ name: "Zip archive", extensions: ["zip"] }] });
 			return result.canceled ? null : result.filePaths[0] ?? null;
@@ -2529,12 +2882,16 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 				mode: isCodeMode ? "code" : "chat",
 				...(typeof input.label === "string" ? { name: input.label } : {}),
 				...(typeof input.inMemory === "boolean" ? { inMemory: input.inMemory } : {}),
-			});
-			const id = (created as { sessionId?: string })?.sessionId;
+				...(input.ephemeral === true ? { ephemeral: true } : {}),
+			}) as { sessionId?: string; session?: Record<string, unknown> };
+			const id = created?.sessionId;
 			if (!id) throw new Error("Node daemon created a session without an ID");
-			const snapshot = await requestDaemon("list_sessions") as { sessions?: Array<Record<string, unknown>> };
-			const session = snapshot.sessions?.find((row) => row.sessionId === id);
+			// Ephemeral sessions are excluded from `list_sessions`, so the daemon returns
+			// the created row directly; only persistent sessions can be looked up there.
+			const session = created?.session
+				?? (await requestDaemon("list_sessions") as { sessions?: Array<Record<string, unknown>> }).sessions?.find((row) => row.sessionId === id);
 			if (!session) throw new Error("Node daemon did not return the created session");
+			if (input.ephemeral === true || input.pet === true) nonUserSessionIds.add(id);
 			return { id, sessionId: id, status: "stopped", mode: input.mode === "code" ? "code" : "work", cwd: session.cwd, label: session.name, createdAt: session.createdAt, lastSeenAt: session.updatedAt };
 		}
 		case "rename_conversation":
@@ -2573,14 +2930,20 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 			return { ok: true, cwd: input.cwd };
 		case "delete_conversation":
 			if (!sessionId) throw new Error("delete_conversation requires instanceId");
+			subscriptionAcks.delete(sessionId);
 			conversationSockets.get(sessionId)?.destroy();
+			nonUserSessionIds.delete(sessionId);
 			return requestDaemon("delete_session", { sessionId }).then(() => true);
 		case "send_message":
 			if (typeof input.message !== "string") throw new Error("send_message requires message");
 			if (isRealSessionId(sessionId)) {
-				lastActiveSessionId = sessionId;
-				subscribeConversation(sessionId);
-				if (USE_ISOLATED_MAC_PET_PROCESS) sendToPetCompanion({ type: "select_conversation", instanceId: sessionId });
+				// A perception session answers the pet bubble; it must not hijack the
+				// user's active conversation or the selected chat in the main window.
+				if (!nonUserSessionIds.has(sessionId)) {
+					lastActiveSessionId = sessionId;
+					if (USE_ISOLATED_MAC_PET_PROCESS) sendToPetCompanion({ type: "select_conversation", instanceId: sessionId });
+				}
+				await subscribeConversation(sessionId);
 			}
 			return rpc("prompt", {
 				message: input.message,
@@ -2590,6 +2953,9 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 				...(input.whenBusy === "queue" || input.whenBusy === "steer" ? { whenBusy: input.whenBusy } : {}),
 			});
 		case "retry_last_turn":
+			if (isRealSessionId(sessionId)) {
+				await subscribeConversation(sessionId);
+			}
 			return rpc("retry", {
 				...(typeof input.submissionId === "string" ? { submissionId: input.submissionId } : {}),
 				...(typeof input.targetEntryId === "string" ? { targetEntryId: input.targetEntryId } : {}),
@@ -2619,6 +2985,15 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 ipcMain.on("aether:listen", (event: IpcMainEvent, channel: string) => {
 	if (!eventChannels.has(channel)) return;
 	const set = listeners.get(event.sender.id) ?? new Set<string>(); set.add(channel); listeners.set(event.sender.id, set);
+	if (channel === "aether:conversation-event" && !IS_PET_COMPANION_PROCESS) {
+		// The daemon can deliver a pending approval before React has registered its
+		// listener. Keep it in the main process and replay it directly when the
+		// renderer subscribes; reconnecting the global socket here races the daemon's
+		// per-socket delivery bookkeeping and can lose the replay.
+		for (const pending of pendingJevConfirmations.values()) {
+			event.sender.send("aether:event", { channel, payload: pending });
+		}
+	}
 	if (channel === "aether:daemon-status") {
 		event.sender.send("aether:event", { channel, payload: daemonStatus });
 	} else if (channel === "aether:theme-sync") {

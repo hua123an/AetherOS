@@ -68,6 +68,16 @@ describe("conversation polling state", () => {
 		})).toBe(false);
 	});
 
+	it("does not resurrect a turn from a stale streaming snapshot after settlement", () => {
+		expect(shouldShowConversationStreaming({
+			serverStreaming: true,
+			serverStopped: false,
+			locallyStreaming: true,
+			awaitingSubmission: true,
+			settledSinceLastStart: true,
+		})).toBe(false);
+	});
+
 	it("removes transient live output when an incremental snapshot says idle", () => {
 		const merged = mergeIncrementalConversationMessages(
 			[message("journal-1", "complete"), message("aether-live:s1:t1", "partial")],

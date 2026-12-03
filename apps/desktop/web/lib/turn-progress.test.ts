@@ -118,6 +118,31 @@ describe("turn progress", () => {
 			assistantMessageEvent: { type: "toolcall_delta" },
 		}, 150);
 		expect(progress?.label).toBe("正在准备下一步操作…");
+
+		// Intermediate Pi turn_end closes one tool round, not the overall run.
+		progress = reduceTurnProgress(progress, { instanceId: "test", type: "turn_end" }, 155);
+		expect(progress).toBeDefined();
+
+		// Next model step increments step count and preserves accumulated toolCount.
+		progress = reduceTurnProgress(progress, { instanceId: "test", type: "turn_start" }, 160);
+		expect(progress).toMatchObject({ stage: "thinking", step: 2, toolCount: 1, label: "第 2 步思考与规划中…" });
+
+		// Post-LLM wrap-up and final settlement.
+		progress = reduceTurnProgress(progress, { instanceId: "test", type: "agent_end" }, 170);
+		expect(progress).toMatchObject({ stage: "responding", label: "正在整理结果并收尾…" });
+		progress = reduceTurnProgress(progress, { instanceId: "test", type: "pi_turn_complete" }, 180);
+		expect(progress).toMatchObject({ stage: "responding", label: "回复已完成，正在同步状态…" });
+		expect(reduceTurnProgress(progress, { instanceId: "test", type: "agent_settled" }, 190)).toBeUndefined();
+	});
+
+	it("marks pi_error as wrapping up until agent_settled arrives", () => {
+		const progress = reduceTurnProgress(initialTurnProgress("one", 100), {
+			instanceId: "one",
+			type: "pi_error",
+			message: "provider error",
+		}, 200);
+		expect(progress).toMatchObject({ stage: "error", label: "执行遇到问题，正在收尾…" });
+		expect(reduceTurnProgress(progress, { instanceId: "one", type: "agent_settled", status: "failed" }, 300)).toBeUndefined();
 	});
 
 	it("stamps the last-event time on every real event so idleness is visible", () => {

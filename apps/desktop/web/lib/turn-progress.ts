@@ -150,7 +150,10 @@ function isProgressEvent(event: TurnProgressEvent): boolean {
 		case "review_start":
 		case "review_result":
 		case "turn_end":
+		case "agent_end":
+		case "pi_turn_complete":
 		case "agent_settled":
+		case "pi_error":
 		case "stream_error":
 		case "stream_closed":
 		case "abort":
@@ -199,16 +202,20 @@ function reduceTurnProgressInner(
 	}
 	if (type === "agent_start") return { ...current, stage: "starting", label: "代理已启动，准备处理中…" };
 	if (type === "turn_start") {
-		const step = typeof event.step === "number" ? event.step : current.step;
-		const maxSteps = typeof event.maxSteps === "number" ? event.maxSteps : current.maxSteps;
+		const explicitStep = typeof event.step === "number" ? event.step : undefined;
+		const inFollowUpRound =
+			current.stage !== "submitted" &&
+			current.stage !== "starting" &&
+			(current.step !== undefined || (current.toolCount ?? 0) > 0);
+		const step = explicitStep ?? (inFollowUpRound ? (current.step ?? 1) + 1 : 1);
 		const model = typeof event.model === "string" ? event.model : current.model;
-		const isInitial = !step || step <= 1;
+		const isInitial = step <= 1 && !inFollowUpRound;
 		return {
 			...current,
 			stage: "thinking",
 			label: isInitial ? "正在思考…" : `第 ${step} 步思考与规划中…`,
 			step,
-			maxSteps,
+			maxSteps: typeof event.maxSteps === "number" ? event.maxSteps : current.maxSteps,
 			model,
 			toolCount: isInitial ? 0 : current.toolCount,
 		};
@@ -306,8 +313,26 @@ function reduceTurnProgressInner(
 			};
 		}
 	}
+	if (type === "agent_end") {
+		return {
+			...current,
+			stage: "responding",
+			label: "正在整理结果并收尾…",
+			toolName: undefined,
+			toolStartedAt: undefined,
+		};
+	}
+	if (type === "pi_turn_complete") {
+		return {
+			...current,
+			stage: "responding",
+			label: "回复已完成，正在同步状态…",
+			toolName: undefined,
+			toolStartedAt: undefined,
+		};
+	}
 	if (isTerminalTurnEvent(type, event.status)) return undefined;
-	if (type === "stream_error") {
+	if (type === "stream_error" || type === "pi_error") {
 		return { ...current, stage: "error", label: "执行遇到问题，正在收尾…" };
 	}
 	if (type === "stream_closed") {

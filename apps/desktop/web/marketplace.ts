@@ -90,7 +90,7 @@ export const MARKETPLACE_REPOSITORIES: MarketplaceRepo[] = [
 		name: "Awesome Cursorrules & AI 研发规则库",
 		fullName: "PatrickJS/awesome-cursorrules",
 		url: "https://github.com/PatrickJS/awesome-cursorrules",
-		description: "业界最火爆的 AI 研发规则与工程上下文规约仓库，收录了 200+ 主流技术栈（Next.js、Rust、Python、Go、Docker 等）的最佳工程实践与技能指令。",
+		description: "业界最火爆的 AI 研发规则与工程上下文规约仓库，收录了 200+ 主流技术栈（Next.js、Python、Go、Docker 等）的最佳工程实践与技能指令。",
 		type: "skills",
 		typeName: "技术栈规则库",
 		stars: "16.8k ★",
@@ -877,33 +877,6 @@ description: Next.js 15 App Router 与 React 19 最佳工程规范，服务端�
 2. **流式 Suspense**：耗时接口使用 Suspense 骨架屏包裹，避免页面主干阻塞。
 3. **类型安全路由与操作**：使用 Server Actions 处理表单与写操作，严格校验 Zod Schema。
 4. **Tailwind 原子化样式**：遵循一致的设计系统色彩令牌与响应式断点。
-`,
-	},
-	{
-		id: "skill-cursorrules-rust-production",
-		kind: "skills",
-		registry: "skills",
-		name: "Rust 生产级系统工程规范",
-		packageName: "skill:cursorrules-rust-production",
-		version: "2.3.0",
-		source: "skill:cursorrules-rust-production",
-		publisher: "PatrickJS",
-		description: "Rust 工业级开发规约：Tokio 异步防阻塞、thiserror/anyhow 统一错误模型、内存零拷贝与防死锁设计。",
-		tags: ["Cursorrules", "Rust", "Tokio 异步", "系统工程"],
-		repoName: "PatrickJS/awesome-cursorrules",
-		repoUrl: "https://github.com/PatrickJS/awesome-cursorrules",
-		skillContent: `---
-name: cursorrules-rust-production
-description: Rust 工业级开发规约，Tokio 异步调度、错误模型与零拷贝内存安全。
----
-
-# Rust 生产级系统工程规范
-
-## 工程规范
-1. **异步防阻塞**：禁止在 Tokio 异步任务中执行重 CPU 或阻塞 I/O 操作，必要时使用 \`spawn_blocking\`。
-2. **统一错误体系**：库级使用 \`thiserror\` 定义领域枚举错误，应用层聚合使用 \`anyhow::Result\`。
-3. **锁与死锁防护**：保持加锁范围最小化（Drop 锁后再执行 await），同一调用链路加锁顺序严格一致。
-4. **零拷贝设计**：优先借用 \`&str\` / \`&[u8]\`，使用 \`Bytes\` 或 \`Cow\` 减少堆内存拷贝。
 `,
 	},
 	{

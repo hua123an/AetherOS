@@ -1,8 +1,7 @@
 # AetherOS
 
-**Electron + TypeScript + official Pi SDK agent desktop.** The repository's
-application runtime, build, and release paths use Node.js; there is no Rust
-workspace or native Rust desktop daemon.
+**Electron + TypeScript + official Pi SDK agent desktop.** Every application
+runtime, build, and release path uses Node.js and TypeScript.
 
 ## Architecture
 

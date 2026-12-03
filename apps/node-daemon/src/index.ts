@@ -3,12 +3,14 @@ import { activeTaskRuns } from "./task-runtime-control.js";
 import { createConnection, createServer, type Socket } from "node:net";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, chmod, mkdir, readFile, readdir, realpath, rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { parseClientRequest, type ClientRequest, type ServerMessage, type SessionInfo } from "./protocol.js";
+import { fileURLToPath } from "node:url";
+import { PROTOCOL_VERSION, parseClientRequest, type ClientRequest, type ServerMessage, type SessionInfo } from "./protocol.js";
 import { dataDir, socketPath } from "./paths.js";
 import { initializeNodeDatabase, pruneMaintenanceTables, pruneStaleRunArtifacts } from "./database.js";
 import { deleteMcpServer, listMcpServerConfigs, readMcpConfigurationText, saveMcpConfigurationText, setMcpServerEnabled, upsertMcpServer } from "./mcp-config.js";
+import { appAuthorizationStatus, appMcpMount, appOAuthRedirectUri, appRemoteMount, authorizeRemoteApp, beginAppAuthorization, disconnectApp, listAppCatalog, saveAppCredentials, saveAppToken, saveMailboxAccount, setAppMountHandlers, setLegacyAppReader } from "./app-auth.js";
 import { admitGatewayExecution, attachGatewayExecutionMandate, finishGatewayExecution, getGatewayExecution, listGatewayExecutions, recoverInterruptedGatewayExecutions, type GatewayExecution } from "./gateway-execution-ops.js";
 import { assertActionAuthorizationExecutable, authorizeAction, beginExecutionMandate, closeExecutionMandate, createSecurityApprovalRequest, digestActionArguments, finishSecurityApprovalRequest, listCapabilitySecurityRecords, recoverInterruptedMandates, registerMandateRevocationHandler, revokeCapabilityGrant, updateActionAuthorization } from "./authorization-ops.js";
 import { createWorldIdentityLink, deleteWorldRetentionPolicy, getWorldEntity, getWorldLiveSnapshot, listRuntimeEvents, listWorkspaceWorldSummaries, listWorldObservations, listWorldRetentionPolicies, pruneExpiredWorldObservations, recordWorldObservation, revokeWorldIdentityLink, upsertWorldRetentionPolicy, worldEntityIdFor } from "./world-model-ops.js";
@@ -20,10 +22,12 @@ import { createRuntimeCommand, executeIdempotentRuntimeCommand, recoverPendingRu
 import { deleteRuntimeTriggerRule, evaluateRuntimeTriggerEvent, listRuntimeTriggerRules, startRuntimeTriggerEvaluator, upsertRuntimeTriggerRule } from "./trigger-ops.js";
 import { executeRuntimeTriggerAction } from "./runtime-trigger-actions.js";
 import { appendAgentMessage, appendCompaction, deleteAgentHistory, forkJournalAtEntry, getConversation, getSessionEvents, inspectLastUserTurnForRetry, readAgentHistory, readSessionTitleSeed, rollbackToLastUserMessage } from "./journal.js";
-import { compactPiHistory, listPiCommands, respondToPiUi, runPiTurn } from "./agent/pi.js";
+import { compactPiHistory, listPendingPiUiRequests, listPiCommands, respondToPiUi, runPiTurn } from "./agent/pi.js";
+import { writeTurnAudit } from "./agent/turn-audit.js";
 import { drainPiWorkerPool, enablePiWorkerPool, evictWarmInteractiveWorker, registerIdleSessionEventHandler } from "./agent/pi-worker-host.js";
 import { invalidateAetherModelRuntimeCache } from "./agent/pi-completion.js";
 import { disposeMcpPool, testMcpServerConnection } from "./agent/mcp-tools.js";
+import { beginMcpAuthorization, clearMcpOAuth, pendingMcpAuthorizeUrl, setMcpOAuthAuthorizedHandler } from "./mcp-oauth.js";
 import { detectProjectPreview, disposeAllPreviews, getProjectPreviewStatus, startPreviewTunnel, startProjectPreview, stopPreviewTunnel, stopProjectPreview } from "./preview-ops.js";
 import { autoCompactIfNeeded, trimLaneHistory } from "./agent/auto-compact.js";
 import { loadAetherPiModelConfig, parseModelReference } from "./agent/model-config.js";
@@ -34,6 +38,7 @@ import { DEFAULT_PI_RUN_BUDGET } from "./agent/run-governance.js";
 import { restoreMemoryRevision, memoryGovernanceRecords, configureMemoryAccess, memoryRevisionHistory, deleteMemoryEntry, deleteMemorySkill, getMemoryHub, listArchivedMemory, maintainMemory, pruneLowQualitySynthesizedSkills, pruneStaleRolloutSummaries, readMemoryHandbook, recordConversationMemory, restoreArchivedMemory, saveMemoryHandbook, triggerMemoryConsolidation, writeMemoryEntry } from "./memory-ops.js";
 import { backfillMemoryVectors, disposeSemanticEncoder, getSemanticMemoryStatus, wasSemanticEncoderLoaded } from "./semantic-memory.js";
 import {
+	fetchMarketplacePackageUrl,
 	fetchMarketplaceRepoCatalog,
 	getConversationCapabilities,
 	getCustomMarketplaceRepos,
@@ -51,6 +56,7 @@ import {
 } from "./capability-ops.js";
 import { getTodayBriefing } from "./proactive-ops.js";
 import { getTechFeed } from "./tech-feed-ops.js";
+import { getHomeDigest, watchHomeDigest } from "./home-digest.js";
 import { checkJevCommand, checkJevFilePath, evaluateJevTask, processJevOutput } from "./jev-ops.js";
 import { getJevDreamerStatus, startJevDreamScheduler, triggerJevDreaming } from "./jev-dreamer.js";
 import { clearJevRuntimeBlocks, getJevRuntimeTelemetry, recordJevAuditEvent } from "./jev-runtime.js";
@@ -101,8 +107,83 @@ import {
 	updateSessionThinkingLevel as updateStoredThinkingLevel,
 } from "./sessions.js";
 
+// An authorized app becomes a normal MCP entry, so the agent reaches it through tools.
+setAppMountHandlers({
+	onMount: async (appId) => {
+		const mount = await appMcpMount(appId);
+		if (!mount) return;
+		await upsertMcpServer(mount, String(mount.name));
+		await disposeMcpPool();
+		evictWarmInteractiveWorker();
+	},
+	onUnmount: async (appId) => {
+		const mount = await appMcpMount(appId);
+		const name = mount ? String(mount.name) : appId;
+		await deleteMcpServer(name);
+		await deleteMcpServer(appId);
+		await disposeMcpPool();
+		evictWarmInteractiveWorker();
+	},
+});
+
+// Mailboxes configured before the authorization center already work through their own
+// MCP entry; adopt them as "connected" instead of asking the user to re-enter codes.
+setLegacyAppReader(async (appId) => {
+	const { servers } = await listMcpServerConfigs();
+	const entry = servers.find((server) => server.name.toLowerCase() === appId.toLowerCase());
+	if (!entry) return null;
+	const account = entry.env?.EMAIL_USER;
+	if (!account || !entry.env?.EMAIL_PASS) return null;
+	return { account, serverName: entry.name };
+});
+
+// Remote MCP authorization completes in the browser; reconnect immediately afterwards.
+setMcpOAuthAuthorizedHandler(() => {
+	void disposeMcpPool();
+	evictWarmInteractiveWorker();
+});
+
 const productionSocketPath = join(dataDir, "aether.sock");
 const startedAt = Date.now();
+const runtimeRootDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+function loadKernelRuntimeMetadata(): {
+	version: string;
+	piVersion?: string;
+	buildTime?: string;
+	gitCommit?: string;
+	protocolVersion?: number;
+	runtimePath: string;
+	runtimeSource?: string;
+} {
+	let version = "0.1.0-node-preview";
+	let piVersion: string | undefined;
+	let buildTime: string | undefined;
+	let gitCommit: string | undefined;
+	let protocolVersion: number | undefined;
+	const manifestPath = join(runtimeRootDir, "manifest.json");
+	if (existsSync(manifestPath)) {
+		try {
+			const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+			if (typeof manifest.version === "string" && manifest.version.trim()) version = manifest.version.trim();
+			if (typeof manifest.piVersion === "string") piVersion = manifest.piVersion;
+			if (typeof manifest.buildTime === "string") buildTime = manifest.buildTime;
+			if (typeof manifest.gitCommit === "string") gitCommit = manifest.gitCommit;
+			if (typeof manifest.protocolVersion === "number") protocolVersion = manifest.protocolVersion;
+		} catch { /* ignore malformed manifest */ }
+	}
+	return {
+		version,
+		piVersion,
+		buildTime,
+		gitCommit,
+		protocolVersion,
+		runtimePath: process.env.AETHER_RUNTIME_DIR || runtimeRootDir,
+		runtimeSource: process.env.AETHER_RUNTIME_SOURCE,
+	};
+}
+
+const kernelRuntimeMeta = loadKernelRuntimeMetadata();
 const MAX_FRAME_CHARS = 64 * 1024 * 1024;
 const server = createServer((socket) => handleConnection(socket));
 const subscriptions = new Map<Socket, Set<string>>();
@@ -116,13 +197,15 @@ let taskSchedulerTimer: NodeJS.Timeout | undefined;
 
 type TaskStepDefinition = { id: string; title: string; prompt: string; dependsOn: string[] };
 
-async function requestJevApproval(sessionId: string, request: JevApprovalRequest, signal: AbortSignal): Promise<boolean> {
+async function requestJevApproval(sessionId: string, request: JevApprovalRequest, controller: AbortController): Promise<boolean> {
+	const { signal } = controller;
 	if (signal.aborted) return Promise.resolve(false);
 	const automatic = await tryAutomaticToolApproval(request, sessionId);
 	if (signal.aborted) return false;
 	if (automatic !== undefined) return automatic;
 	const requestId = randomUUID();
-	const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+	const approvalTimeoutMs = 60_000;
+	const expiresAt = new Date(Date.now() + approvalTimeoutMs).toISOString();
 	createSecurityApprovalRequest({ id: requestId, authorizationId: request.authorizationId, sessionId, toolName: request.toolName, prompt: request.prompt, riskScore: request.riskScore, expiresAt });
 	return new Promise((resolve) => {
 		let settled = false;
@@ -134,14 +217,19 @@ async function requestJevApproval(sessionId: string, request: JevApprovalRequest
 			pendingJevApprovals.delete(requestId);
 			try {
 				const persisted = finishSecurityApprovalRequest(requestId, state, approved && remember && request.allowRemember !== false);
+				emitSessionEvent(sessionId, { type: "jev_confirmation_resolved", requestId, state: approved && !persisted ? "expired" : state });
 				resolve(approved && persisted);
 			} catch (error) {
 				console.error(`[security] approval decision persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+				emitSessionEvent(sessionId, { type: "jev_confirmation_resolved", requestId, state: "denied" });
 				resolve(false);
 			}
 		};
 		const onAbort = () => finish(false, "expired");
-		const timer = setTimeout(() => finish(false, "expired"), 5 * 60 * 1000);
+		const timer = setTimeout(() => {
+			finish(false, "expired");
+			controller.abort(new Error("审批等待超过 60 秒，操作未执行，本轮已停止。"));
+		}, approvalTimeoutMs);
 		const event = {
 			type: "jev_confirmation_requested", requestId, toolName: request.toolName,
 			prompt: request.prompt, reasons: request.reasons, arguments: request.arguments,
@@ -150,6 +238,7 @@ async function requestJevApproval(sessionId: string, request: JevApprovalRequest
 		};
 		pendingJevApprovals.set(requestId, { sessionId, event, deliveredTo: new Set(), resolve: (approved, remember) => finish(approved, approved ? "approved" : "denied", remember) });
 		signal.addEventListener("abort", onAbort, { once: true });
+		if (signal.aborted) { onAbort(); return; }
 		emitSessionEvent(sessionId, event);
 	});
 }
@@ -387,7 +476,7 @@ function emitSessionEvent(sessionId: string, event: unknown, localOnly = false):
 	const pendingApproval = approvalEvent?.type === "jev_confirmation_requested" && typeof approvalEvent.requestId === "string"
 		? pendingJevApprovals.get(approvalEvent.requestId)
 		: undefined;
-	const globalNotification = approvalEvent?.type === "desktop_notification" || approvalEvent?.type === "jev_confirmation_requested";
+	const globalNotification = approvalEvent?.type === "desktop_notification" || approvalEvent?.type === "jev_confirmation_requested" || approvalEvent?.type === "jev_confirmation_resolved";
 	for (const [socket, sessionIds] of subscriptions) {
 		if ((sessionIds.has(sessionId) || (globalNotification && sessionIds.has("*"))) && !socket.destroyed) {
 			socket.write(frame);
@@ -398,6 +487,35 @@ function emitSessionEvent(sessionId: string, event: unknown, localOnly = false):
 }
 
 setSwarmSessionEventEmitter(emitSessionEvent);
+/**
+ * Home-surface subscribers. Renderer requests arrive over short-lived sockets, so the
+ * watcher is reference-counted by request instead of bound to a connection.
+ */
+let homeDigestWatchCount = 0;
+let stopHomeDigestWatch: (() => void) | undefined;
+
+/** Push a daemon event that belongs to no single conversation (sessionId "*"). */
+function emitGlobalEvent(event: unknown): void {
+	const frame = `${JSON.stringify({ type: "event", sessionId: "*", event })}\n`;
+	for (const [socket, sessionIds] of subscriptions) {
+		if (sessionIds.has("*") && !socket.destroyed) socket.write(frame);
+	}
+}
+
+function watchHomeDigestGlobally(): void {
+	homeDigestWatchCount += 1;
+	if (stopHomeDigestWatch) return;
+	stopHomeDigestWatch = watchHomeDigest((digest) => emitGlobalEvent({ type: "home_digest", digest }));
+}
+
+function unwatchHomeDigestGlobally(): void {
+	homeDigestWatchCount = Math.max(0, homeDigestWatchCount - 1);
+	if (homeDigestWatchCount > 0) return;
+	stopHomeDigestWatch?.();
+	stopHomeDigestWatch = undefined;
+}
+
+
 
 function recordTaskTrace(runId: string, stepRunId: string, event: unknown): void {
 	try { recordTaskRunTraceEvent(runId, stepRunId, event); }
@@ -477,7 +595,7 @@ async function startLanPrompt(sessionId: string, prompt: string): Promise<Record
 		void (async () => {
 			try {
 				const tools = await withSwarmTools(sessionId, await createFilesystemCapabilityTools(session.cwd));
-				const result = await runPiTurn({ cwd: session.cwd, prompt, history, tools, codingMode: true, ...(modelChoice ? { model: modelChoice } : {}), ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}), requestToolApproval: (request) => requestJevApproval(sessionId, request, controller.signal), signal: controller.signal, onSessionControl: (control) => { turn.control = control; }, onEvent: (event) => emitSessionEvent(sessionId, event), uiSessionId: sessionId, onUiRequest: (event) => emitSessionEvent(sessionId, event) });
+				const result = await runPiTurn({ cwd: session.cwd, prompt, history, tools, codingMode: true, ...(modelChoice ? { model: modelChoice } : {}), ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}), requestToolApproval: (request) => requestJevApproval(sessionId, request, controller), signal: controller.signal, onSessionControl: (control) => { turn.control = control; }, onEvent: (event) => emitSessionEvent(sessionId, event), uiSessionId: sessionId, onUiRequest: (event) => emitSessionEvent(sessionId, event) });
 				for (const message of result.newMessages) await appendAgentMessage(sessionId, message);
 				await recordConversationMemory({ sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: result.text }).catch((error) => console.warn(`[memory] could not save continuity digest for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
 				emitSessionEvent(sessionId, { type: "pi_turn_complete", text: result.text });
@@ -539,7 +657,7 @@ async function resumeInterruptedConversationSubmission(sessionId: string, submis
 			codingMode: true,
 			...(modelChoice ? { model: modelChoice } : {}),
 			...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
-			requestToolApproval: (approval) => requestJevApproval(sessionId, approval, controller.signal),
+			requestToolApproval: (approval) => requestJevApproval(sessionId, approval, controller),
 			signal: controller.signal,
 			onCheckpointMessage: async (message) => { if (message.role !== "system") await appendAgentMessage(sessionId, message); },
 			onSessionControl: (control) => { turn.control = control; },
@@ -585,7 +703,7 @@ function routePrompt(prompt: string, hasWorkspace: boolean): Record<string, unkn
 		return decision("code", "max", 0.96, true, "Detected heavy architectural refactoring intent");
 	}
 	const chatPatterns = [/^(你好|您好|hi|hello|hey|在吗|在不在)[\s!！?？~.]*$/i, /^(谢谢|多谢|thanks|thank you|ok|好的|收到|了解|明白)[\s!！?？~.]*$/i, /(解释一下|是什么|为什么|怎么理解|区别是什么|对比|聊聊|讲个笑话|写首诗|翻译|介绍一下)/i, /\b(explain|what is|why is|difference between|compare|tell me about|translate)\b/i];
-	const codePatterns = [/(重构|写一个|实现|改bug|修复|编写|报错|代码|函数|组件|接口|单测|构建|编译|依赖|安装|部署|提交|分支)/i, /(跑不起来|跑一下|跑试试|试试看|运行一下|跑下|跑通|启不来|打不开)/i, /(加个|做个|弄个|搞个|补个).*(弹窗|按钮|页面|功能|接口|样式|组件|卡片|列表|表单|路由|输入框)/i, /\.(ts|tsx|js|jsx|py|rs|go|c|cpp|h|java|swift|json|ya?ml|html|css|vue|svelte)\b/i, /```[a-z0-9_-]*\n[\s\S]*?\n```/i];
+	const codePatterns = [/(重构|写一个|实现|改bug|修复|编写|报错|代码|函数|组件|接口|单测|构建|编译|依赖|安装|部署|提交|分支)/i, /(跑不起来|跑一下|跑试试|试试看|运行一下|跑下|跑通|启不来|打不开)/i, /(加个|做个|弄个|搞个|补个).*(弹窗|按钮|页面|功能|接口|样式|组件|卡片|列表|表单|路由|输入框)/i, /\.(ts|tsx|js|jsx|py|go|c|cpp|h|java|swift|json|ya?ml|html|css|vue|svelte)\b/i, /```[a-z0-9_-]*\n[\s\S]*?\n```/i];
 	if (chatPatterns.some((pattern) => pattern.test(text)) && !codePatterns.some((pattern) => pattern.test(text))) return decision("chat", "fast", 0.95, false, "Matched conversational inquiry or explanation");
 	const matches = codePatterns.filter((pattern) => pattern.test(text)).length;
 	if (matches) return decision("code", matches >= 2 || text.length > 100 ? "thinking" : "fast", Math.min(0.98, 0.8 + matches * 0.05), true, `Detected technical engineering keywords (score=${matches})`);
@@ -644,7 +762,14 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 				respond(socket, id, {
 					ok: true,
 					pid: process.pid,
-					version: "0.1.0-node-preview",
+					version: kernelRuntimeMeta.version,
+					piVersion: kernelRuntimeMeta.piVersion,
+					buildTime: kernelRuntimeMeta.buildTime,
+					gitCommit: kernelRuntimeMeta.gitCommit,
+					runtimePath: kernelRuntimeMeta.runtimePath,
+					runtimeSource: kernelRuntimeMeta.runtimeSource,
+					// Lets the desktop verify the kernel it adopted speaks its wire contract.
+					protocolVersion: PROTOCOL_VERSION,
 					cliMtimeMs: 0,
 					cliPath: "",
 					sessionCount: sessions.length,
@@ -659,8 +784,10 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 				break;
 			}
 			case "create_session": {
+				// Return the created row: ephemeral sessions are filtered out of `list_sessions`,
+				// so the caller cannot look its own session up afterwards.
 				const session = await persistNewSession(request);
-				respond(socket, id, { sessionId: session.sessionId });
+				respond(socket, id, { sessionId: session.sessionId, session });
 				break;
 			}
 			case "rename_session": {
@@ -848,7 +975,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 									...(swarmDispatch ? { providedToolsOnly: true, budget: { maxTotalTokens: 128_000 } } : {}),
 									model: (swarmDispatch ? await swarmCoordinatorModel("dispatch") : undefined) ?? modelChoice,
 									...(!swarmDispatch && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
-									requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller.signal),
+									requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller),
 									signal: controller.signal,
 									onCheckpointMessage: async (message) => {
 										if (message.role === "system") return;
@@ -1020,6 +1147,8 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					}
 					const swarmDispatch = routed.kind === "requirement";
 					const turnPrompt = routed.kind === "requirement" ? routed.brief : prompt;
+					// Daemon-side pre-turn work (compaction, tools, coordinator) is separate from the run itself.
+					const turnAcceptedAt = Date.now();
 					void (async () => {
 						try {
 							// A conversation that outgrew the budget is compacted before the turn, so the
@@ -1032,6 +1161,14 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 								? await memberTools(request.sessionId)
 								: await withSwarmTools(request.sessionId, await createFilesystemCapabilityTools(session.cwd));
 							await beginCoordinatorTurn(request.sessionId).catch(() => undefined);
+							writeTurnAudit({
+								kind: "submit",
+								sessionId: request.sessionId,
+								preTurnMs: Date.now() - turnAcceptedAt,
+								historyMessages: history.length,
+								toolCount: tools.length,
+								swarmDispatch,
+							});
 							const result = await runPiTurn({
 								cwd: session.cwd,
 								prompt: turnPrompt,
@@ -1042,7 +1179,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 								...(swarmDispatch ? { providedToolsOnly: true, budget: { maxTotalTokens: 128_000 } } : {}),
 								model: (swarmDispatch ? await swarmCoordinatorModel("dispatch") : undefined) ?? modelChoice,
 								...(!swarmDispatch && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
-								requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller.signal),
+								requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller),
 								signal: controller.signal,
 								onCheckpointMessage: async (message) => {
 									if (message.role === "system") return;
@@ -1111,6 +1248,13 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 				if (!op || typeof op !== "object") throw new Error("app request requires an operation object");
 				const name = typeof op?.name === "string" ? op.name : typeof op?.method === "string" ? op.method : "";
 				switch (name) {
+					case "jev_pending_confirmations":
+						respond(socket, id, { confirmations: [...pendingJevApprovals.entries()].map(([requestId, pending]) => ({
+							sessionId: pending.sessionId,
+							requestId,
+							event: pending.event,
+						})) });
+						break;
 					case "predict_next_message":
 						respond(socket, id, await predictNextMessage(op));
 						break;
@@ -1333,7 +1477,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 									reasons: ["This is a write-capable autonomous execution. Review the requested context and workspace before approving."],
 									riskScore: 0.6,
 									arguments: { action, cwd, context: context.slice(0, 2_000) },
-								}, controller.signal);
+								}, controller);
 								if (!approved) throw new Error("Write execution was denied, expired, or could not be approved.");
 								assertActionAuthorizationExecutable(authorizationId);
 								authorizationApproved = true;
@@ -1358,7 +1502,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 									codingMode: true,
 									parentMandateId: mandateId,
 									uiSessionId: sessionId,
-									requestToolApproval: (approval: JevApprovalRequest) => requestJevApproval(sessionId!, approval, controller.signal),
+									requestToolApproval: (approval: JevApprovalRequest) => requestJevApproval(sessionId!, approval, controller),
 									onEvent: (event: Parameters<typeof emitSessionEvent>[1]) => emitSessionEvent(sessionId!, event),
 									onUiRequest: (event: unknown) => emitSessionEvent(sessionId!, event),
 								} : {}),
@@ -1830,6 +1974,112 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					case "list_mcp_servers":
 						respond(socket, id, await listMcpServerConfigs());
 						break;
+					case "authorize_mcp_server": {
+						const serverName = typeof op.serverName === "string" ? op.serverName : "";
+						const { servers } = await listMcpServerConfigs();
+						const target = servers.find((server) => server.name === serverName);
+						if (!target?.url) throw new Error(`MCP 服务 ${serverName} 不是远程服务，无法 OAuth 授权`);
+						try {
+							respond(socket, id, await beginMcpAuthorization(serverName, target.url));
+						} catch (error) {
+							const message = error instanceof Error ? error.message : String(error);
+							// Say what to do instead of echoing the SDK's English rejection.
+							if (/dynamic client registration/i.test(message)) {
+								throw new Error(`${serverName} 的授权服务器不支持动态注册：GitHub 请用 PAT，Slack 请填已注册 App 的 Client ID/Secret（见上方「应用授权」卡片）`);
+							}
+							throw error;
+						}
+						break;
+					}
+					case "mcp_authorization_status": {
+						const serverName = typeof op.serverName === "string" ? op.serverName : "";
+						respond(socket, id, { authorizeUrl: (await pendingMcpAuthorizeUrl(serverName)) ?? null });
+						break;
+					}
+					case "clear_mcp_authorization": {
+						const serverName = typeof op.serverName === "string" ? op.serverName : "";
+						await clearMcpOAuth(serverName);
+						await disposeMcpPool();
+						evictWarmInteractiveWorker();
+						respond(socket, id, true);
+						break;
+					}
+					case "connect_remote_app": {
+						const appId = typeof op.appId === "string" ? op.appId : "";
+						const mount = appRemoteMount(appId);
+						if (!mount) throw new Error(`${appId} 没有可用的远程 MCP 入口`);
+						await upsertMcpServer(mount, mount.name);
+						await disposeMcpPool();
+						evictWarmInteractiveWorker();
+						respond(socket, id, await authorizeRemoteApp(appId));
+						break;
+					}
+					case "list_pending_ui_requests": {
+						// Same reasoning as approvals: `ask_user` and extension dialogs block a turn
+						// until answered, so the UI must be able to recover them by polling.
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						respond(socket, id, { requests: listPendingPiUiRequests(scope) });
+						break;
+					}
+					case "list_pending_approvals": {
+						// Event delivery can be missed (renderer reload, daemon restart, dropped
+						// socket). The UI polls this so a pending confirmation never blocks a turn
+						// invisibly.
+						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
+						const now = Date.now();
+						const approvals = [...pendingJevApprovals.values()]
+							.filter((approval) => !scope || approval.sessionId === scope)
+							.map((approval): Record<string, unknown> => ({ ...(approval.event as Record<string, unknown>), sessionId: approval.sessionId }))
+							.filter((approval) => {
+								const expiresAt = typeof approval.expiresAt === "string" ? Date.parse(approval.expiresAt) : Number.NaN;
+								return Number.isFinite(expiresAt) && expiresAt > now;
+							});
+						respond(socket, id, {
+							approvals,
+							diagnostics: {
+								sockets: subscriptions.size,
+								globalSubscribers: [...subscriptions.values()].filter((ids) => ids.has("*")).length,
+								watchingHomeDigest: homeDigestWatchCount,
+							},
+						});
+						break;
+					}
+					case "home_digest": respond(socket, id, await getHomeDigest({ forceRefresh: op.forceRefresh === true })); break;
+					case "home_digest_watch": watchHomeDigestGlobally(); respond(socket, id, true); break;
+					case "home_digest_unwatch": unwatchHomeDigestGlobally(); respond(socket, id, true); break;
+					case "list_app_catalog":
+						respond(socket, id, { apps: await listAppCatalog(), redirectUri: appOAuthRedirectUri() });
+						break;
+					case "save_app_credentials": {
+						const appId = typeof op.appId === "string" ? op.appId : "";
+						respond(socket, id, { apps: await saveAppCredentials(appId, { clientId: op.clientId, clientSecret: op.clientSecret }) });
+						break;
+					}
+					case "save_app_token": {
+						const appId = typeof op.appId === "string" ? op.appId : "";
+						respond(socket, id, { apps: await saveAppToken(appId, { token: op.token }) });
+						break;
+					}
+					case "save_app_mailbox": {
+						const appId = typeof op.appId === "string" ? op.appId : "";
+						respond(socket, id, { apps: await saveMailboxAccount(appId, { account: op.account, authCode: op.authCode }) });
+						break;
+					}
+					case "begin_app_authorization": {
+						const appId = typeof op.appId === "string" ? op.appId : "";
+						respond(socket, id, await beginAppAuthorization(appId));
+						break;
+					}
+					case "app_authorization_status": {
+						const appId = typeof op.appId === "string" ? op.appId : "";
+						respond(socket, id, await appAuthorizationStatus(appId));
+						break;
+					}
+					case "disconnect_app": {
+						const appId = typeof op.appId === "string" ? op.appId : "";
+						respond(socket, id, { apps: await disconnectApp(appId) });
+						break;
+					}
 					case "save_mcp_config": {
 						if (typeof op.content !== "string") throw new Error("MCP configuration content is required");
 						const scope = typeof op.instanceId === "string" && op.instanceId.trim() ? op.instanceId.trim() : undefined;
@@ -1971,6 +2221,13 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					}
 					case "fetch_marketplace_repo":
 						respond(socket, id, await fetchMarketplaceRepoCatalog(typeof op.url === "string" ? op.url : ""));
+						break;
+					case "marketplace_fetch":
+						// Broker for network-denied Pi extensions: see fetchMarketplacePackageUrl.
+						respond(socket, id, await fetchMarketplacePackageUrl(
+							typeof op.url === "string" ? op.url : "",
+							typeof op.accept === "string" ? op.accept : undefined,
+						));
 						break;
 					case "get_marketplace_repos":
 						respond(socket, id, await getCustomMarketplaceRepos());
@@ -2346,7 +2603,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 						respond(socket, id, {
 							daemonRunning: true,
 							health: {
-								version: "0.1.0-node-preview",
+								version: kernelRuntimeMeta.version,
 								uptimeMs: Date.now() - startedAt,
 								socketPath,
 								sessionsIndexed: true,

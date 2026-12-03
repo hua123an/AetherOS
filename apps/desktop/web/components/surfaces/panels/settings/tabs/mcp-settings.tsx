@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { desktopApi } from "../../../../../api";
+import { AppAuthSection } from "./app-auth-section";
 import type {
 	ConversationCapabilities,
 	McpServerFormConfig,
@@ -10,6 +11,7 @@ import type {
 import {
 	Cable,
 	CheckCircle2,
+	Shield,
 	Pencil,
 	Play,
 	Plus,
@@ -117,6 +119,7 @@ export function McpSettings({
 	const [probeResults, setProbeResults] = useState<Record<string, McpServerProbeResult>>({});
 	const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
 	const [error, setError] = useState<string>();
+	const [authNotice, setAuthNotice] = useState<string>();
 
 	useEffect(() => setSnapshot(capabilities), [capabilities]);
 
@@ -265,6 +268,27 @@ export function McpSettings({
 		}
 	}
 
+	useEffect(() => {
+		const onReload = () => void refresh();
+		window.addEventListener("aether:refresh-settings", onReload);
+		return () => window.removeEventListener("aether:refresh-settings", onReload);
+	}, [refresh]);
+
+	async function handleAuthorize(serverName: string) {
+		setBusy(true);
+		setAuthNotice(undefined);
+		try {
+			const result = await desktopApi.authorizeMcpServer(serverName);
+			if (result.status === "authorized") setAuthNotice(`${serverName} 已授权`);
+			else if (result.authorizeUrl) setAuthNotice(`已在浏览器打开 ${serverName} 的授权页，完成后自动重连`);
+			else setAuthNotice(`${serverName} 需要授权，但没能取得授权地址`);
+		} catch (caught) {
+			setError(caught instanceof Error ? caught.message : String(caught));
+		} finally {
+			setBusy(false);
+		}
+	}
+
 	async function handleProbe(serverName: string) {
 		setProbingServer(serverName);
 		setError(undefined);
@@ -333,6 +357,7 @@ export function McpSettings({
 					<button type="button" className="button secondary" disabled={busy} onClick={() => void refresh()}>
 						<RefreshCw size={14} className={busy ? "spin" : ""} />刷新状态
 					</button>
+					{authNotice && <span style={{ fontSize: 12, color: "var(--text-secondary)", alignSelf: "center" }}>{authNotice}</span>}
 					{onOpenMarketplace && (
 						<button type="button" className="button secondary" disabled={busy} onClick={onOpenMarketplace}>
 							<Store size={14} />从市场添加
@@ -348,6 +373,7 @@ export function McpSettings({
 			</div>
 
 			<div className="settings-section-card-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+				<AppAuthSection />
 				{/* Structured Visual Create / Edit Form */}
 				{editor && (
 					<div
@@ -708,6 +734,19 @@ export function McpSettings({
 												{STATUS_LABELS[server.status]} · {server.toolCount} 个工具
 											</span>
 											<div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+												{server.url && (
+													<button
+														type="button"
+														className="button secondary"
+														style={{ padding: "3px 8px", fontSize: 11 }}
+														disabled={busy || disabled}
+														onClick={() => void handleAuthorize(server.name)}
+														title="用 MCP OAuth（动态客户端注册 + PKCE）授权这个远程服务"
+													>
+														<Shield size={11} />
+														<span>OAuth 授权</span>
+													</button>
+												)}
 												<button
 													type="button"
 													className="button secondary"

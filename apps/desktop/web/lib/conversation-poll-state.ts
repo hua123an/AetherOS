@@ -40,8 +40,9 @@ export function shouldShowConversationStreaming(input: {
 	serverStopped: boolean;
 	locallyStreaming: boolean;
 	awaitingSubmission: boolean;
+	settledSinceLastStart?: boolean;
 }): boolean {
-	if (input.serverStopped) return false;
+	if (input.serverStopped || input.settledSinceLastStart) return false;
 	return input.serverStreaming || (input.locallyStreaming && input.awaitingSubmission);
 }
 

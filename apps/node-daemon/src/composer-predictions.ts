@@ -70,6 +70,7 @@ export async function predictNextMessage(args: Record<string, unknown>): Promise
 			providerId: provider,
 			modelId: modelConfig.id,
 			config,
+			purpose: "background",
 			...(providerConfig.apiKey ? { apiKey: providerConfig.apiKey } : {}),
 			context: {
 				systemPrompt,

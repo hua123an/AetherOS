@@ -15,6 +15,7 @@ import type {
 	DecisionMetrics,
 	DiscreteDecisionAction,
 } from "./lib/app-types";
+import type { AppAuthState, AppCatalogEntry, HomeDigest, PendingApproval } from "./types";
 
 export type CapabilitySecurityRecords = {
 	principals: Array<{ id: string; kind: "user" | "agent" | "system"; ownerId: string | null; createdAt: string; disabledAt: string | null; displayName?: string | null }>;
@@ -334,6 +335,38 @@ export const desktopApi = {
 		call<ConversationCapabilities>("toggle_mcp_server", { serverName, enabled, instanceId }),
 	testMcpServer: (serverName: string, instanceId?: string) =>
 		call<McpServerProbeResult>("test_mcp_server", { serverName, instanceId }, 1),
+	authorizeMcpServer: (serverName: string) =>
+		call<{ status: "authorized" | "redirect"; authorizeUrl?: string }>("authorize_mcp_server", { serverName }, 1),
+	clearMcpAuthorization: (serverName: string) => call<boolean>("clear_mcp_authorization", { serverName }, 1),
+	listAppCatalog: () => call<{ apps: AppCatalogEntry[]; redirectUri?: string }>("list_app_catalog"),
+	getHomeDigest: (params?: { forceRefresh?: boolean }) =>
+		call<HomeDigest>("home_digest", params, 2),
+	listPendingApprovals: (sessionId?: string) =>
+		call<{ approvals: PendingApproval[]; diagnostics?: { sockets: number; globalSubscribers: number; watchingHomeDigest: number } }>(
+			"list_pending_approvals",
+			{ instanceId: sessionId },
+			2,
+		),
+	listPendingUiRequests: (sessionId?: string) =>
+		call<{ requests: Array<{ sessionId: string; event: Record<string, unknown> }> }>(
+			"list_pending_ui_requests",
+			{ instanceId: sessionId },
+			2,
+		),
+	watchHomeDigest: () => call<boolean>("home_digest_watch", undefined, 1),
+	unwatchHomeDigest: () => call<boolean>("home_digest_unwatch", undefined, 1),
+	saveAppCredentials: (appId: string, clientId: string, clientSecret?: string) =>
+		call<{ apps: AppCatalogEntry[] }>("save_app_credentials", { appId, clientId, clientSecret }),
+	saveAppMailbox: (appId: string, account: string, authCode: string) =>
+		call<{ apps: AppCatalogEntry[] }>("save_app_mailbox", { appId, account, authCode }),
+	saveAppToken: (appId: string, token: string) =>
+		call<{ apps: AppCatalogEntry[] }>("save_app_token", { appId, token }),
+	authorizeApp: (appId: string) => call<{ authorizeUrl: string; redirectUri: string }>("authorize_app", { appId }),
+	connectRemoteApp: (appId: string) =>
+		call<{ status: "authorized" | "redirect"; authorizeUrl?: string; opened?: boolean; openError?: string }>("connect_remote_app", { appId }, 1),
+	openExternalUrl: (url: string) => call<boolean>("open_external_url", { url }),
+	appAuthorizationStatus: (appId: string) => call<{ state: AppAuthState; error?: string }>("app_authorization_status", { appId }),
+	disconnectApp: (appId: string) => call<{ apps: AppCatalogEntry[] }>("disconnect_app", { appId }),
 	reloadConversationCapabilities: (instanceId?: string) =>
 		call<ConversationCapabilities>("reload_conversation_capabilities", instanceId ? { instanceId } : {}),
 	installConversationPackage: (instanceId: string | undefined, source: string, local = false) =>
@@ -370,6 +403,8 @@ export const desktopApi = {
 			cwd: input.cwd,
 			mode: input.mode,
 			inMemory: input.inMemory,
+			ephemeral: input.ephemeral,
+			pet: input.pet,
 		}),
 	selectWorkspace: async (defaultPath?: string): Promise<string | undefined> => {
 		// Native folder selection currently uses AppleScript. Other systems retain
@@ -970,6 +1005,8 @@ const res = isMacOS
 
 	jevRespondConfirmation: (sessionId: string, requestId: string, approved: boolean, remember = false) =>
 		call<JevConfirmationResponse>("jev_respond_confirmation", { sessionId, requestId, approved, remember }),
+	jevPendingConfirmations: () =>
+		call<{ confirmations: Array<{ sessionId: string; event: unknown }> }>("jev_pending_confirmations"),
 	clearRememberedToolApprovals: () => call<{ cleared: number }>("clear_remembered_tool_approvals"),
 
 	// ── Kernel Runtime Hot-Update & Diagnostics ──────────────────────────────

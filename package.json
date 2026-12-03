@@ -12,6 +12,10 @@
   },
   "scripts": {
     "build": "yarn --cwd apps/desktop build",
+    "kernel:build": "yarn --cwd apps/node-daemon build",
+    "kernel:update": "node scripts/update-kernel-local.mjs",
+    "kernel:rollback": "node scripts/update-kernel-local.mjs --rollback",
+    "kernel:package": "node scripts/package-kernel.mjs",
     "homepage:dev": "yarn --cwd apps/homepage dev",
     "homepage:build": "yarn --cwd apps/homepage build",
     "homepage:preview": "yarn --cwd apps/homepage preview",

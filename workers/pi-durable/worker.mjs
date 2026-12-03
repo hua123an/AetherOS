@@ -385,7 +385,7 @@ export async function openTurn(request, emit, models = providerModels(request.sp
         if (entry.kind.startsWith('pi.') && entry.model) {
           for (let index=0;index<entry.model.length;index++) {
             const message=entry.model[index];
-            // The user input was admitted and journaled by Rust before dispatch.
+            // The user input was admitted and journaled by the host daemon before dispatch.
             if (message.role==='assistant' || message.role==='toolResult') {
               emit({type:'message',entryId:`${entry.id}:${index}`,message});
               if (message.role==='assistant') text=message.content.filter(p=>p.type==='text').map(p=>p.text).join('');
@@ -437,7 +437,7 @@ export async function openTurn(request, emit, models = providerModels(request.sp
       reason:abortReason || settled.reason || null,toolCalls:(await root.commit(async tx=>(await tx.doc(Host,root.id)).calls.length,context))});
     return {
       abort,
-      // Rust acknowledges only after journal messages have been fsynced.
+      // The host daemon acknowledges only after journal messages have been fsynced.
       acknowledge:async (revision,complete=true) => {
         await root.commit(async tx=>{const state=await tx.doc(Host,root.id);
           state.complete=complete;state.resumeReady=!complete;state.revision=revision;state.cursor=cursor;},context);

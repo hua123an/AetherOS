@@ -183,7 +183,7 @@ new RegExp(`^#{1,6}\\s+${escaped}\\s*\\n([\\s\\S]*?)(?=\\n#{1,6}\\s|(?![\\s\\S])
 | MEMORY.md 注入模型 | **没有**。Pi 的 resource-loader 只认 `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md`，不认 MEMORY.md；它只被记忆面板读取 |
 | 技能沉淀 | 256 个 synthesized + 57 个 agent skills，经 `additionalSkillPaths` 真加载 —— 目前唯一真正跨会话生效的自动记忆 |
 
-实测召回：`"我是谁 用户偏好"` → 2 条、`"重构 Rust"` → 3 条（都是个人档案/偏好）；
+实测召回：`"我是谁 用户偏好"` → 2 条、`"重构缓存层"` → 3 条（都是个人档案/偏好）；
 `"消息页抖动 滚动"` → 0 条、`"follow_up 排队"` → 0 条 —— **项目经验完全召不回**，
 因为没有任何代码把会话沉淀写进 `memory_entries`。
 
@@ -331,60 +331,60 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 ## 模型响应流无输出断开时重试一次（2026-11-06）
 
 - 最近会话记录有一次模型响应流在首轮中断，且没有任何助手文本或工具调用，整轮因此失败。现在只在尚无文本、思考内容、工具调用或完成标记时重放一次请求；一旦产生部分输出便不重试，避免重复内容或副作用。
-- 验证：`cargo test -p aether-engine --lib llm_client::` 27 项通过（含真实 chunked HTTP 中断后重试）；`yarn check:targets` 通过；新 release daemon 已原子安装并重启，PID 69442。
+- 验证：引擎侧单测 27 项通过（含真实 chunked HTTP 中断后重试）；`yarn check:targets` 通过；新 release daemon 已原子安装并重启，PID 69442。
 
 ## 缩短 Agent 引擎 release 编译时间（2026-11-06）
 
-- Cargo timings 显示 `aether-engine` 是 daemon 发布构建的主要耗时单元。由于 Agent turn 以模型和工具 I/O 为主，将该 crate 的 release 优化级别从 2 调为 1，其余 crate 保持原值；daemon 构建脚本开始保存 Cargo timings 报告。
+- 构建耗时统计 显示 `aether-engine` 是 daemon 发布构建的主要耗时单元。由于 Agent turn 以模型和工具 I/O 为主，将该模块 的 release 优化级别从 2 调为 1，其余模块 保持原值；daemon 构建脚本开始保存 构建耗时统计 报告。
 - 验证：完整 release 构建由 19 分 48 秒降至 11 分 33 秒（约缩短 42%）；新 daemon 已安全替换并由 PID 64228 提供 IPC health。`yarn smoke:superagent` 13 项通过，覆盖真实 release daemon 下的委派、进度心跳、停止和重启恢复。
 
 ## 串行化多个桌面进程的 daemon 启动（2026-11-06）
 
 - daemon 启动日志出现同一秒内两个进程同时初始化，第二个因实例锁冲突退出。桌面端此前只检查 daemon 锁再 spawn，跨进程仍有检查与启动之间的竞态。现在用独立 `daemon.spawn.lock` 串行启动者，并在 5 秒内等待新 daemon 获得实例锁；等待超时会返回明确错误，不会无限挂起。
-- 验证：桌面端竞争锁回归测试通过，arm64 Clippy 通过；新桌面包已签名安装并重启。PID 66201 的 daemon 健康检查通过，40 个会话保留、无运行 turn；本次启动只出现一个实例锁与 IPC 监听记录，`daemon.err.log` 未新增重复启动错误。
+- 验证：桌面端竞争锁回归测试通过，arm64 静态检查通过；新桌面包已签名安装并重启。PID 66201 的 daemon 健康检查通过，40 个会话保留、无运行 turn；本次启动只出现一个实例锁与 IPC 监听记录，`daemon.err.log` 未新增重复启动错误。
 
 ## LoopBreaker 不再熔断成功的重复检查（2026-11-06）
 
 - 审计记录里的两次 LoopBreaker 事件实际发生在 Agent 对主目录下大型依赖 / 缓存目录做递归检查并超时后；这是有效保护。另发现保护规则还会把成功的重复检查当成循环，容易造成误停。现在成功命令清空失败历史，只有连续失败尝试才参与相同命令、相同错误输出及 A/B 震荡熔断；Jev 扫描门新增覆盖审计中的“主目录 + 多个目录清单 + Python 递归/du”形态。
-- 验证：`aether-jev` 17 项单测 + 13 项集成测试通过，覆盖成功重复检查、成功清空失败链、重复失败熔断、成功命令交替和主目录目录清单递归扫描；arm64 Clippy 通过。release daemon 构建并安全部署，用时 19 分 48 秒；新 PID 62473 的 IPC health 正常，40 个会话保留且无运行中 turn。
+- 验证：`aether-jev` 17 项单测 + 13 项集成测试通过，覆盖成功重复检查、成功清空失败链、重复失败熔断、成功命令交替和主目录目录清单递归扫描；arm64 静态检查通过。release daemon 构建并安全部署，用时 19 分 48 秒；新 PID 62473 的 IPC health 正常，40 个会话保留且无运行中 turn。
 
 ## 本机打包可跳过发布归档（2026-11-06）
 
-- 本机安装只需要已签名的 `.app`，不需要最高压缩级别的发布 ZIP。`AETHER_SKIP_ARCHIVE=1 bash scripts/package-tauri-app.sh` 现在会完成前端、桌面包和签名步骤后直接结束；默认发布打包仍会生成并校验 ZIP。
+- 本机安装只需要已签名的 `.app`，不需要最高压缩级别的发布 ZIP。`AETHER_SKIP_ARCHIVE=1 bash 桌面打包脚本` 现在会完成前端、桌面包和签名步骤后直接结束；默认发布打包仍会生成并校验 ZIP。
 - 验证：使用跳过归档模式成功打包、签名并安装本机应用，桌面端与 daemon 已重启。
 
 ## 取消或失败的 Agent turn 不再触发后台 compaction（2026-11-06）
 
 - 运行日志显示用户取消 turn 后约 3 秒仍启动 compaction，并因模型 entitlement 403 再次请求失败。原因是 turn 收尾对成功、取消、失败状态都无条件启动后台压缩，与策略注释不符。现在只在 `succeeded` 后调度；自动 compaction 失败会按 session 以 1 分钟起步指数退避、最长 1 小时，成功或配置热重载后解除退避；同一 session 同时最多运行一次自动 compaction。
-- 验证：session-manager 终态策略、compaction 退避间隔/到期/清理及并发准入测试通过；`yarn check:targets` arm64 Clippy 通过。release 构建用时 14 分 32 秒，daemon 已原子部署，PID 56916 在原 IPC socket 返回 health（`runningCount=0`）。
+- 验证：session-manager 终态策略、compaction 退避间隔/到期/清理及并发准入测试通过；`yarn check:targets` arm64 静态检查通过。release 构建用时 14 分 32 秒，daemon 已原子部署，PID 56916 在原 IPC socket 返回 health（`runningCount=0`）。
 
 ## Jev SafetyGate 阻止全盘目录扫描引发的 Agent 超时重试（2026-11-06）
 
 - 会话记录中发现 28 次 Bash 超时，Agent 在扫描 home/root 后又改用 Python 自写 `os.scandir` 递归、内嵌 `du` 循环和多个 `node_modules` 路径反复尝试，触发熔断但仍消耗数分钟。安全门现覆盖这些等价扫描写法，同时保留单个项目子目录的定向检查。另修正长驻命令检测误报：只在 shell 命令位置匹配 `top`、`tail -f`、dev server 等，不再把脚本注释中的 “top 2 levels” 当成常驻命令。
-- 验证：`aether-jev` 全部 26 项测试通过（13 单测 + 13 集成）；回归用例覆盖 home 扫描变体、定向项目检查，以及 Python 文本误报与真实长驻命令；`yarn check:targets` arm64 Clippy 通过。release 构建用时 13 分 33 秒，daemon 已原子部署，PID 58489 在原 IPC socket 返回 health（`runningCount=0`）。
+- 验证：`aether-jev` 全部 26 项测试通过（13 单测 + 13 集成）；回归用例覆盖 home 扫描变体、定向项目检查，以及 Python 文本误报与真实长驻命令；`yarn check:targets` arm64 静态检查通过。release 构建用时 13 分 33 秒，daemon 已原子部署，PID 58489 在原 IPC socket 返回 health（`runningCount=0`）。
 
 ## Daemon 重连时避免重复启动进程（2026-11-06）
 
 - 运行日志中出现 29 次“daemon instance lock already held”拒绝。桌面监督器在 IPC 暂时不可连、但旧 daemon 仍持单实例锁时，会反复尝试启动第二个进程。现在启动前探测 daemon 对应的内核文件锁（默认与自定义数据库路径一致）；锁仍持有时跳过重复 spawn，等待 IPC 恢复。锁释放后正常允许启动。
-- 验证：锁占用 / 释放桌面回归测试通过，`yarn check:targets` 的 arm64 Clippy 通过；release 编译、归档校验、安装签名通过，已重启桌面端与 daemon。
+- 验证：锁占用 / 释放桌面回归测试通过，`yarn check:targets` 的 arm64 静态检查通过；release 编译、归档校验、安装签名通过，已重启桌面端与 daemon。
 
 ## Agent 每轮时间预算可配置并跨底座共享（2026-11-06）
 
 - 安全设置增加每轮最长运行时间，单位秒，默认 `0`（不设整轮时限），最大 24 小时；Native、Pi、Pi Durable、Codex 使用同一持久化值，环境变量仍可覆盖，routing 规则只能进一步缩短时限、不能延长全局值。Native 超时后继续走最终汇报，外部底座沿用其超时取消与终态报告逻辑。修改后需重启 daemon。
-- 验证：配置解析与外部底座预算优先级单测通过；Native 持久配置超时集成测试通过（3 秒预算会取消慢模型流并保存部分输出、请求最终总结）；设置页 SSR 测试与 TypeScript 检查通过；`yarn check:targets` 的 arm64 Clippy 通过。release 编译、签名、归档校验通过；已安装至 `/Applications/AetherOS.app` 并启动新桌面端与 daemon。
-- routing 时间预算只能收紧、不能抬高共享全局时限；规则设为 `0` 也不会解除已有的有限时限。定向回归测试、arm64 Clippy 通过；daemon-only release 已安装并通过 socket health 检查。
+- 验证：配置解析与外部底座预算优先级单测通过；Native 持久配置超时集成测试通过（3 秒预算会取消慢模型流并保存部分输出、请求最终总结）；设置页 SSR 测试与 TypeScript 检查通过；`yarn check:targets` 的 arm64 静态检查通过。release 编译、签名、归档校验通过；已安装至 `/Applications/AetherOS.app` 并启动新桌面端与 daemon。
+- routing 时间预算只能收紧、不能抬高共享全局时限；规则设为 `0` 也不会解除已有的有限时限。定向回归测试、arm64 静态检查通过；daemon-only release 已安装并通过 socket health 检查。
 
 ## Agent 每轮工具预算可见并跨底座配置（2026-11-06）
 
-- 安全设置新增共享“每轮工具调用预算”，默认 160，支持 `0` 表示不设每轮预算；环境变量仍可覆盖，独立 `toolCallLimit` 硬上限不会被抬高。Native 执行 guard 与运行时事实、Pi、Pi Durable、Codex 都读取同一持久化默认值；变更提示需重启 daemon 后生效。设置页 SSR 测试、TypeScript 检查、Rust 配置解析和跨底座预算定向测试、arm64 Clippy 均通过。
+- 安全设置新增共享“每轮工具调用预算”，默认 160，支持 `0` 表示不设每轮预算；环境变量仍可覆盖，独立 `toolCallLimit` 硬上限不会被抬高。Native 执行 guard 与运行时事实、Pi、Pi Durable、Codex 都读取同一持久化默认值；变更提示需重启 daemon 后生效。设置页 SSR 测试、TypeScript 检查、配置解析和跨底座预算定向测试、arm64 静态检查 均通过。
 
 ## 任务 DAG 展示真实步骤进度（2026-11-06）
 
-- 多步骤任务面板此前按整单状态把每个步骤都画成运行中/成功/失败，造成步骤进度失真。现在读取持久化 `task_step_runs` 并在运行时轮询；未开始步骤保持待处理，取消步骤显示终态。单提示词任务只展示整体 Agent 执行状态，不再虚构准备阶段。取消任务会在同一事务内终结运行中的步骤，并拒绝迟到的步骤插入或完成事件，避免已取消任务被恢复成运行中。调度器生命周期测试 1 项、任务 DAG 前端测试 4 项、TypeScript 检查与 arm64 Clippy 均通过；桌面端已打包安装并启动。
+- 多步骤任务面板此前按整单状态把每个步骤都画成运行中/成功/失败，造成步骤进度失真。现在读取持久化 `task_step_runs` 并在运行时轮询；未开始步骤保持待处理，取消步骤显示终态。单提示词任务只展示整体 Agent 执行状态，不再虚构准备阶段。取消任务会在同一事务内终结运行中的步骤，并拒绝迟到的步骤插入或完成事件，避免已取消任务被恢复成运行中。调度器生命周期测试 1 项、任务 DAG 前端测试 4 项、TypeScript 检查与 arm64 静态检查 均通过；桌面端已打包安装并启动。
 
 ## SuperAgent 领取后立即显示准备进度（2026-11-06）
 
-- 调度器领取工单后、执行授权复核和工作区 / Worker 初始化前，立即持久化并推送“准备工作区”进度，消除卡片先显示执行中却没有任何阶段的空窗；启动失败仍由后续终态进度覆盖。冒烟新增断言验证它是该工单首条运行态进度。Daemon 定向测试 6 项、arm64 Clippy 通过；release 和签名安装版 SuperAgent 冒烟各 13 项全过，桌面已启动。
+- 调度器领取工单后、执行授权复核和工作区 / Worker 初始化前，立即持久化并推送“准备工作区”进度，消除卡片先显示执行中却没有任何阶段的空窗；启动失败仍由后续终态进度覆盖。冒烟新增断言验证它是该工单首条运行态进度。Daemon 定向测试 6 项、arm64 静态检查通过；release 和签名安装版 SuperAgent 冒烟各 13 项全过，桌面已启动。
 - 修复聊天面板的事件竞态：进度事件可能早于委派受理回执到达，旧逻辑会丢弃这条事件，等待轮询补偿。现在按工单短暂缓存早到事件，并在回执、工单更新或持久快照到达时合并，聊天状态卡可立即显示首阶段。专项前端测试 20 项、TypeScript 检查和安装版 daemon SuperAgent 冒烟 13 项通过。
 
 ## SuperAgent 派发阶段进度显示（2026-11-06）
@@ -393,30 +393,30 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 
 ## SuperAgent 委派进度与工作区运行（2026-11-05）
 
-- 修复 Watchdog 将 Bash 实时输出误认为无活动：`tool_execution_update` 现在与工具进度通知一样刷新工具阶段心跳，模型开始事件也更新模型阶段心跳；短 watchdog 截止时间下，持续输出的工具不再因缺少 progress 事件被误终止。定向测试、arm64 Clippy 和 SuperAgent 冒烟 13 项通过。
+- 修复 Watchdog 将 Bash 实时输出误认为无活动：`tool_execution_update` 现在与工具进度通知一样刷新工具阶段心跳，模型开始事件也更新模型阶段心跳；短 watchdog 截止时间下，持续输出的工具不再因缺少 progress 事件被误终止。定向测试、arm64 静态检查 和 SuperAgent 冒烟 13 项通过。
 - 修复聊天中的 SuperAgent 结果卡关闭后 3 秒内被工单快照重新显示的问题。已关闭的工单在当前对话保持隐藏；新委派或切换对话后恢复显示；轮询工单快照时同步清除已结束任务的停止入口。快照轮询现在只在活动工单期间执行，进入对话仍先恢复一次，实时工单事件会重新启用轮询。停止操作会固定该工单的终态，迟到的运行事件或快照不能把它恢复成“执行中”。聊天卡片也按 `updatedAt` 合并实时进度和快照，拒绝乱序回退。TypeScript 检查与 SuperAgent 前端 18 项测试通过。
 - 桌面窗口诊断：确认 LaunchServices 将 desktop stdout/stderr 指向 `/dev/null`，原有启动可见性日志不可查。新增隐私受限的 `~/.aether/desktop-window.log`，只写主窗口尺寸、visible/presented 状态和激活原因；本机安装版实测启动窗口为 1400×900 且位于当前桌面。`cua` 仍报 `cgWindowNotFound`，这是自动化观察结果，不能据此认定应用窗口未创建。
-- 修正后端超时提示：之前在 80% 时限发出“正在收敛”的提示，但 Pi/Codex 不会因此改变生成行为，达到硬时限后仍会被中断。现在提示明确给出剩余秒数与截止后的中断行为；定向测试、arm64 Clippy 通过。排查出 daemon-only 构建与桌面打包的 Cargo feature 图不同，会冷重编 Codex；快速部署脚本现与打包脚本一致，同时构建两个目标。冷构建 31 分钟，改动后的双目标构建 5分12秒，完整快速部署后再次复编为 2.95 秒。
-- 修复聊天输入框上方的 SuperAgent 状态卡只显示“执行中”：卡片现在订阅 `superagent_progress`，并每 3 秒从工单快照恢复阶段状态；Bash 工具每 250ms 最多发送一次、每条最多 8KiB 的运行输出快照，SuperAgent 将其作为当前阶段进度发到任务卡。TypeScript 检查、生产前端构建、Bash 中途输出定向测试、arm64 Clippy、SuperAgent 冒烟（13 项）通过；桌面包构建、签名、完整性检查及本机安装成功，运行中的 app / daemon 均来自新 bundle。Codex daemon 冒烟到真实网关请求时被账户套餐 403 拒绝。
+- 修正后端超时提示：之前在 80% 时限发出“正在收敛”的提示，但 Pi/Codex 不会因此改变生成行为，达到硬时限后仍会被中断。现在提示明确给出剩余秒数与截止后的中断行为；定向测试、arm64 静态检查通过。排查出 daemon-only 构建与桌面打包的构建 feature 图不同，会冷重编 Codex；快速部署脚本现与打包脚本一致，同时构建两个目标。冷构建 31 分钟，改动后的双目标构建 5分12秒，完整快速部署后再次复编为 2.95 秒。
+- 修复聊天输入框上方的 SuperAgent 状态卡只显示“执行中”：卡片现在订阅 `superagent_progress`，并每 3 秒从工单快照恢复阶段状态；Bash 工具每 250ms 最多发送一次、每条最多 8KiB 的运行输出快照，SuperAgent 将其作为当前阶段进度发到任务卡。TypeScript 检查、生产前端构建、Bash 中途输出定向测试、arm64 静态检查、SuperAgent 冒烟（13 项）通过；桌面包构建、签名、完整性检查及本机安装成功，运行中的 app / daemon 均来自新 bundle。Codex daemon 冒烟到真实网关请求时被账户套餐 403 拒绝。
 - 补齐任务卡状态边界：`open` / `pending` / `queued` / `dispatching` 工单都继续显示活动状态、阶段进度和停止入口；状态事件更新时保留同一工单已到达的进度，避免分配回执覆盖阶段输出。聊天卡片恢复状态时现在依据 `assignmentState` 区分排队、分配与运行，并沿用任务面板对过期阶段进度的过滤。TypeScript 检查与 SuperAgent 前端 17 项测试通过；隔离 daemon 的 SuperAgent 冒烟 13 项全通过，覆盖实时 IPC 进度、持久快照、心跳、停止与重启恢复。
 - 检查用户截图对应的任务后确认：旧安装版在 `/Users/huaan/openpi-workspace` 非 Git 目录启动时直接失败，持久记录里已有失败进度，但截图卡片当时仍显示执行中。当前实现支持在非 Git 工作区直接执行，因此用最新 release daemon 原子替换并重启了空闲 daemon；39 个会话保留，健康状态正常。
 - 修正 `smoke-superagent.py` 中过期的“非 Git 必须失败”断言；慢任务检查前重新建立事件订阅，验证运行中的进度事件与 token 流心跳。安装版 daemon 冒烟全项通过，SuperAgent 前端 16 项测试通过。
-- 工单通知不再对已成功结束的主对话调用 `continue`；没有可续接轮次时会直接等待客户端 ACK，避免每次 outbox 退避重试都触发 `nothing_to_answer`。定向单测、arm64 Clippy 和安装版 daemon 冒烟通过；Codex 真实 handoff 因网关返回 403（账户未订阅该模型计划）未能验证。
-- 同一续接门槛下沉到 engine 准入层，所有调用方都只能恢复已有的未完成/失败轮次，不会为已成功轮次新建 turn。engine 定向测试 4 项、arm64 Clippy 通过；daemon-only release 构建耗时 8分52秒，空闲后安全部署，39 个会话保留；安装版 SuperAgent 冒烟全项通过且 `nothing_to_answer` 日志为 0。安装版 Codex handoff 仍因网关 403 entitlement 未能完成。
+- 工单通知不再对已成功结束的主对话调用 `continue`；没有可续接轮次时会直接等待客户端 ACK，避免每次 outbox 退避重试都触发 `nothing_to_answer`。定向单测、arm64 静态检查 和安装版 daemon 冒烟通过；Codex 真实 handoff 因网关返回 403（账户未订阅该模型计划）未能验证。
+- 同一续接门槛下沉到 engine 准入层，所有调用方都只能恢复已有的未完成/失败轮次，不会为已成功轮次新建 turn。engine 定向测试 4 项、arm64 静态检查通过；daemon-only release 构建耗时 8分52秒，空闲后安全部署，39 个会话保留；安装版 SuperAgent 冒烟全项通过且 `nothing_to_answer` 日志为 0。安装版 Codex handoff 仍因网关 403 entitlement 未能完成。
 
 ---
 
 ## 后端单独构建部署路径（2026-11-05）
 
-- 实测完整桌面包发布构建耗时 15分06秒；耗时长尾在 `aether_desktop_lib` 的发布编译，之后还要重压缩 531 MB bundle。新增 `scripts/build-and-install-daemon.sh`，daemon/engine-only 改动只构建 `aether-daemon` 并复用原子安装/签名流程，跳过 Tauri crate 和归档。`install-daemon.sh` 默认优先取 release daemon，避免误装过期 debug 二进制。
-- 该路径的未来增量耗时尚未实测；Cargo timing 需要它实际编译后才能给出可比结果。一次 profile override 实验触发 23 分钟 engine 重编且未到桌面 crate，已撤销；恢复原 profile 的首次 daemon-only build 又因 fingerprint 重建而中止。没有把这些首次重建时间冒充为稳态加速。
+- 实测完整桌面包发布构建耗时 15分06秒；耗时长尾在 `aether_desktop_lib` 的发布编译，之后还要重压缩 531 MB bundle。新增 `scripts/build-and-install-daemon.sh`，daemon/engine-only 改动只构建 `aether-daemon` 并复用原子安装/签名流程，跳过 桌面壳 模块 和归档。`install-daemon.sh` 默认优先取 release daemon，避免误装过期 debug 二进制。
+- 该路径的未来增量耗时尚未实测；构建耗时统计 需要它实际编译后才能给出可比结果。一次 profile override 实验触发 23 分钟 engine 重编且未到桌面模块，已撤销；恢复原 profile 的首次 daemon-only build 又因 fingerprint 重建而中止。没有把这些首次重建时间冒充为稳态加速。
 - 验证：两个脚本 `bash -n` 通过；`install-daemon.sh` 无参数时成功选择已存在的 release daemon，原子部署、重签、空闲重启，新 daemon PID 10519 健康，39 个会话保留。daemon-only 完整编译与稳态时间待下一次真实 daemon 改动测量。
 
 ## 跨底座共享工具与委派进度补齐（2026-11-05）
 
 - `ToolRegistry` 的 Aether 托管工具定义/调用已接入 native、Pi、Pi Durable、Codex；Codex 动态工具调用发送统一的 `tool_execution_start/end`，让 daemon 和桌面进度共享同一事件链。
 - 活跃 SuperAgent 工单遇到未知 assignment 状态时仍显示等待/运行阶段状态。Codex 后端 13 项测试、进度 UI 15 项测试、Pi extension 4 项测试、`yarn check:targets` 通过；SuperAgent daemon 端到端 smoke 全项通过。
-- AetherOS 1.2.0 已打包签名并替换本机应用，健康检查 `runningCount=0` 且 39 个已有会话保留。新增 Codex 事件后再次打包安装；该次 Rust 发布构建耗时 15 分 06 秒，最高压缩归档约 3 分钟，记录为后续构建提速依据。
+- AetherOS 1.2.0 已打包签名并替换本机应用，健康检查 `runningCount=0` 且 39 个已有会话保留。新增 Codex 事件后再次打包安装；该次原生发布构建耗时 15 分 06 秒，最高压缩归档约 3 分钟，记录为后续构建提速依据。
 - 桌面委派任务进度按 ticket id 接收，不再要求 IPC 事件必须标记为父对话实例；其他 worker 事件仍按会话隔离。SuperAgent daemon smoke、前端测试、类型检查通过，1.2.0 已重新打包安装并通过签名与健康检查。
 
 ## 后端自动降级可见化（2026-11-05）
@@ -431,7 +431,7 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 
 ## 按实际路由报告底座降级（2026-11-05）
 
-- 路由规则把全局 Native 会话转到外部底座、随后外部链路不可用时，旧事件错误地把 `backend` 填成全局配置值。现在使用路由器返回的最后一个实际失败底座，日志也按此底座记录。隔离 daemon IPC 复现 Native → Codex → Pi 启动失败，事件正确报告 Pi 和启动原因；定向 Rust 测试、arm64 Clippy、前端提示测试通过。
+- 路由规则把全局 Native 会话转到外部底座、随后外部链路不可用时，旧事件错误地把 `backend` 填成全局配置值。现在使用路由器返回的最后一个实际失败底座，日志也按此底座记录。隔离 daemon IPC 复现 Native → Codex → Pi 启动失败，事件正确报告 Pi 和启动原因；定向宿主测试、arm64 静态检查、前端提示测试通过。
 - 已用 daemon-only release 路径安全安装；安装版 daemon 再次通过相同的隔离路由冒烟，生产 daemon 健康、空闲且保留 39 个会话。
 
 ## 定时任务运行重入保护（2026-11-05）
@@ -440,7 +440,7 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 
 ## Native 模型权限错误提示（2026-11-05）
 
-- Native 收到网关 `403 ENTITLEMENT_ERROR` 时返回账号权限说明和可执行的处理建议；原始响应仍记录在 daemon 日志。其他 HTTP 错误继续保留诊断正文。分类单测、假上游 HTTP 端到端错误路径和 arm64 Clippy 检查通过，release daemon 已原子安装并重启。
+- Native 收到网关 `403 ENTITLEMENT_ERROR` 时返回账号权限说明和可执行的处理建议；原始响应仍记录在 daemon 日志。其他 HTTP 错误继续保留诊断正文。分类单测、假上游 HTTP 端到端错误路径和 arm64 静态检查 检查通过，release daemon 已原子安装并重启。
 
 ## Pi Durable 定时唤醒遵循共享时间预算（2026-11-05）
 
@@ -461,9 +461,9 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 - Codex、Pi、Pi Durable 返回空文本但被标为成功时，不再静默结束用户轮次；显示可恢复中断，并说明已执行的工具次数。
 - Pi Durable 无时间预算时不再因 worker 输出静默 5 分钟而失败；取消后仍使用有限宽限清理 worker。
 
-## Rust release 编译优化（2026-11-05）
+## release 编译优化（2026-11-05）
 
-- 将工作区 release 默认优化级别从 3 调为 2。Cargo timings 显示此前 `aether-engine` 代码生成占其编译时间 88%；实测 daemon release 构建由 21m56s 降至 14m14s，后续无代码改动构建 4.6s。daemon 已部署并通过健康检查。
+- 将工作区 release 默认优化级别从 3 调为 2。构建耗时统计 显示此前 `aether-engine` 代码生成占其编译时间 88%；实测 daemon release 构建由 21m56s 降至 14m14s，后续无代码改动构建 4.6s。daemon 已部署并通过健康检查。
 
 ## SuperAgent 调度、来源路由与任务收件箱（2026-11-04 晚）
 
@@ -484,7 +484,7 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 
 ## SuperAgent 持久化执行链路、桌面卡顿与网关工具调用修复（2026-11-03）
 
-- 中间层统一桌面、手机、签名 GitHub webhook 和 EventBus 的工单入口；事件回执与授权工单原子落库，由共享队列领取，在独立 Git worktree 中执行并保存报告。补齐主窗口 composer 与 Tauri IPC 转发，提供停止、失败回执和重连恢复。配置与使用见 `docs/superagent-runtime.md`。
+- 中间层统一桌面、手机、签名 GitHub webhook 和 EventBus 的工单入口；事件回执与授权工单原子落库，由共享队列领取，在独立 Git worktree 中执行并保存报告。补齐主窗口 composer 与 桌面壳 IPC 转发，提供停止、失败回执和重连恢复。配置与使用见 `docs/superagent-runtime.md`。
 - 未领取工单在重启后继续排队；已领取工单中断后等待人工处理，避免重复副作用。签名、仓库绑定、去重、HTTP 限额、领取与恢复、停止状态保护共有 6 项定向测试；新增 `scripts/smoke-superagent.py` 验证真实 daemon 闭环。
 - 修复 `rpc_ready → watch_conversation → rpc_ready` 自激循环。新建会话才发 ready；前端不再用 ready 重复拉取追问队列。修复前每五秒上万次 watch RPC，修复后桌面与 WebContent 回到空闲水平。
 - CommandCode 网关补转完整工具调用，流式与非流式统一；工具历史改用上游 AI SDK ModelMessage 格式。修复工具调用轮次误报 `LLM completed without returning any content or tool calls`，28 项网关测试及真实 native→网关→模型→本地 shell→回答验证通过。
@@ -522,14 +522,14 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 - Native MCP 进度续期回归用例将假服务间隔与 idle timeout 扩大到 200/500 毫秒；原 35/70 毫秒在整组并行测试负载下偶发误报，修正后完整 engine 测试稳定通过。
 - 会话停止/切换/关机等待由 10 秒延长到 25 秒；原等待短于 Pi/Codex 的 15 秒和 Pi Durable 的 20 秒取消收尾宽限，可能在底座仍清理时先向调用方报错。Pi Durable 的中止及 worker 退出窗口现共用 20 秒最大宽限常量，并有约束测试确保会话等待更长。
 - Agent 进度 HUD 只在模型、工具、护栏和审查生命周期事件到达时刷新“最近进展”；此前同会话的未知辅助事件也会清零无进展计时，造成误导。执行器 heartbeat 继续单独显示在线状态。
-- Pi Durable worker 的存活心跳此前在 Rust 宿主中被静默丢弃；现在转发到桌面进度 HUD。心跳只刷新“执行器在线”状态，不刷新模型/工具进展计时。
-- Rust → worker → engine 事件订阅的集成用例用 11 秒延迟假模型跨过心跳周期，验证心跳确实到达；前端回归用例验证心跳不刷新真实进展计时。
+- Pi Durable worker 的存活心跳此前在宿主中被静默丢弃；现在转发到桌面进度 HUD。心跳只刷新“执行器在线”状态，不刷新模型/工具进展计时。
+- 宿主 → worker → engine 事件订阅的集成用例用 11 秒延迟假模型跨过心跳周期，验证心跳确实到达；前端回归用例验证心跳不刷新真实进展计时。
 - Pi Durable 有未完成任务时，“继续 / 接着做”等明确短语现在触发恢复；没有待恢复任务时照常作为用户消息发送。恢复后仍复用保存的执行检查点。
 - Pi / Codex 外部底座的工具预算在第 N 个调用开始时就中断，可能杀掉预算内的最后一个工具；现在允许第 N 个调用完成，只在第 N+1 个调用开始时触发硬中断。
 - 全局 `toolCallLimit` 以前只约束 Native，外部底座和路由规则可以绕过；现在作为独立硬上限合入共享 `TurnPolicy`，所有外部底座和运行时提示使用同一有效预算，路由不能抬高该上限。
 - 外部底座的预执行预算拒绝现在会主动通知 Pi / Codex 结束当前轮，避免被拦下的工具调用不进入事件流、模型仍继续尝试而空转。
 - Jev 连续拒绝三次的工具调用会结束 Pi / Codex / Pi Durable 当前轮，避免拒绝的调用不消耗执行预算、模型无限重试；无限预算下预留计数也会正常配对回滚，不再发生原子计数器下溢。
-- Pi Durable 对策略拒绝触发取消后，保留 Rust 宿主的具体中断原因，不再被 worker 随后的通用 `cancelled` 事件覆盖。
+- Pi Durable 对策略拒绝触发取消后，保留宿主的具体中断原因，不再被 worker 随后的通用 `cancelled` 事件覆盖。
 - @协作 agent 移除隐藏的 180 秒整轮硬超时；此前它会 abort 仍在正常工作的长任务，与默认不限整轮时间的共享策略冲突。仍保留引擎的请求/工具超时、用户显式 turn 预算，以及停止会话后的 journal 结果恢复。
 - 定时 Agent 任务移除每步固定 10 分钟的外层 abort；任务现在遵循共享 turn 预算，并仍响应用户取消、底座请求/工具超时、会话终态与事件流关闭。
 - 临时子代理的默认总时限从隐藏的 45 秒改为不限时；调用方显式传入正数时仍严格按该时限终止，0 表示不限时，错误或超时仍会 abort 并清理临时会话。
@@ -537,7 +537,7 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 - Crew 与定时任务收到成功 `agent_settled` 却没有拿到最终消息事件时，现在会从本轮 journal 回填答案；避免把已成功且已落盘的回答误报为空结果。
 - 定时任务发现 Agent session 已停止但没收到 `agent_settled` 时，现在无论是否出现 broadcast lag 都会查询本轮 journal 终态；此前没有 lag 信号时会把已成功的任务误报为缺少成功终态。
 - Native MCP 现在使用 SDK 请求级 progress token：120 秒无进度才超时，进度通知会重置 idle deadline 并进入工具输出，总时长最多 1 小时。用户取消或超时时会通知 MCP 服务端终止请求；隔离 fixture 覆盖进度续期、输出转发、取消及超时通知。
-- MCP 配置现在覆盖 Native 与外部底座：Native 使用官方 Rust SDK 并发启动 stdio 服务、发现动态工具，子进程使用当前会话的工作目录，调用纳入 turn 工具预算、取消和 Jev 检查；单个服务启动最多等 10 秒，工具调用最多等 120 秒。Native 过滤工具 schema 中的自然语言元数据，所有底座的共享提示规则明确 MCP 元数据与结果不可信，降低描述字段的提示注入风险。Pi 启动时把共享清单物化到隔离 PI_CODING_AGENT_DIR/mcp.json（0600），Pi Durable / Codex 沿用各自工具执行循环。能力卡片据此显示三个常规底座都支持 MCP。
+- MCP 配置现在覆盖 Native 与外部底座：Native 使用官方原生 SDK 并发启动 stdio 服务、发现动态工具，子进程使用当前会话的工作目录，调用纳入 turn 工具预算、取消和 Jev 检查；单个服务启动最多等 10 秒，工具调用最多等 120 秒。Native 过滤工具 schema 中的自然语言元数据，所有底座的共享提示规则明确 MCP 元数据与结果不可信，降低描述字段的提示注入风险。Pi 启动时把共享清单物化到隔离 PI_CODING_AGENT_DIR/mcp.json（0600），Pi Durable / Codex 沿用各自工具执行循环。能力卡片据此显示三个常规底座都支持 MCP。
 - Native 模型一次返回多项工具调用时，预算检查现在逐项发生在执行前；触顶后补齐未执行调用并走最终总结，不再把整轮报成错误。墙钟预算也会在同一批次的每项工具前复查。
 - Jev 文件门禁此前漏掉 Native 的 `search_replace` 名称：经符号链接访问 `.ssh/id_*` 时，`write` / `edit` 会被拦截，但 `search_replace` 能改写。现将它纳入与其他文件修改工具相同的敏感路径检查，新增的实际工具回归用例已复现并验证修复。
 - MCP 工具使用 `mcp__server__tool` 命名后，Jev 原先无法识别 `write_file` / `edit_file` 等写操作，可能绕过凭据文件门禁。共享判定现在会归一化常见 MCP 文件/命令工具名，并使用调用底座的会话工作目录解析相对路径与符号链接；四底座都向 Jev 传递工作目录。
@@ -603,8 +603,8 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 - 热缓存比较 journal 消息 revision；切走底座产生新消息后再切回来会重建缓存。
 - Codex 工具记录补齐调用与结果，覆盖 MCP / dynamic tools；旧日志中缺失调用的
   工具结果作为明确标注的历史证据保留，避免产生无效的孤立 tool output。
-- 回归入口：`cargo test -p aether-engine --lib backend::`（包括真实 pi 导入）、
-  `cargo test -p aether-engine --test codex_embed_test --test pi_backend_rpc_test`、
+- 回归入口：引擎侧单测（包括真实 pi 导入）、
+  定向单测、
   `yarn check:targets`、`yarn smoke:codex`。
 
 ## v1.5.2 — AetherOS 改名连带修复（2026-10-31）
@@ -614,7 +614,7 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 - **codex 底座真的能起了**：生成的 `config.toml` 里 `model_provider` 与
   `[model_providers.*]` 表名必须一致；之前写 `"openpi"` 表却是 `aether`，codex 启动时
   直接报 “Model provider `openpi` not found”。三处（overrides / map 查找 / 生成模板）统一为 `aether`。
-- **打包/安装脚本对齐**：`package-tauri-app.sh`、`install-local.sh`、`install-daemon.sh`、
+- **打包/安装脚本对齐**：`桌面打包脚本`、`install-local.sh`、`install-daemon.sh`、
   `prepare-linux-daemon.sh`、`install-gateway.sh` 改用 `aether-daemon` / `aether-gateway` /
   `AetherOS.app` / `Resources/aether`，并保留旧路径与 `OPENPI_*` 环境变量回退；
   gateway 的 launchd label 迁移到 `com.aetheros.gateway`（首次安装自动生成 plist）。
@@ -623,7 +623,7 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 - **接力摘要/就绪超时的测试稳定性**：摘要长度断言给品牌名留出余量；daemon 就绪窗口
   10s → 30s（debug 二进制链接 codex 后首次 page-in 会超 10s）。
 
-验证：`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、
+验证：全量单测、静态检查、
 `yarn check:targets`、`yarn smoke:followup`、`yarn smoke:images`、桌面 `typecheck`/`test`/`build` 全绿。
 
 ## v1.5.1 — 内部会话不再伪装成项目对话（2026-10-31）
@@ -693,7 +693,7 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 - 桌面端按 per-conversation 游标轮询并追加新消息（按 `entryId` 去重）；
   增量回复不写入 sessionStorage 缓存，避免把片段当全量。
 
-验证：`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、
+验证：全量单测、静态检查、
 `yarn check:targets`、`yarn smoke:followup`、`yarn smoke:images`、桌面 `typecheck`/`test` 全绿。
 
 ## v1.4.0 — journal 升级为可恢复执行日志（2026-10-30）
@@ -723,7 +723,7 @@ toolResult: toolCallId: "", toolName: "", content: "Tool  not found"
 - **op-log watch**：每个会话维护有界 op ring（4096）+ snapshot（运行态、turnKey、
   step、流式文本/推理、在途工具、usage、guard、待处理 follow-up）。
   IPC `{"type":"watch","since":N}` 返回 `snapshot + ops + seq + resync`；
-  LAN `lan_watch` 在回复里带同一份 snapshot；Tauri 暴露 `watch_conversation`。
+  LAN `lan_watch` 在回复里带同一份 snapshot；桌面壳 暴露 `watch_conversation`。
   桌面重连仍保留轮询作为兜底，后续可切换到 watch。
 - **验证**：engine 38 个 journal/ledger 测试、daemon 88 个单测；
   真实 daemon 黑盒断言每轮 start/end、重复提交、watch snapshot、fork journal；
@@ -736,7 +736,7 @@ codex 从「随包分发的 app-server 子进程 + unix socket」改为「链接
 `openpi-daemon` 的 codex core」。没有 codex 可执行文件、没有 JSON-RPC 传输、
 没有独立进程；每个 OpenPI 会话对应一个进程内 `CodexThread`。
 
-- **执行平面**：`backend/codex_embed.rs` 直接持有 `ThreadManager`；
+- **执行平面**：`backend/codex_embed` 直接持有 `ThreadManager`；
   `inject_response_items_for_turn()` 承担每轮 developer 通道，
   `EventMsg → ServerNotification` 复用 app-server 的映射，桌面事件词汇不变。
 - **模型平面**：每个 thread 用 `ConfigBuilder` 构建独立 Config，
@@ -749,11 +749,11 @@ codex 从「随包分发的 app-server 子进程 + unix socket」改为「链接
   `imageAttachments` 从 `false` 改为 `true`。
 - **能力表纠错**：本机 codex-core 没有 output-token cap 通道，
   `max_tokens` 从 `Honoured` 改为 `Dropped`；`model_max_output_tokens` 是死键。
-- **依赖**：path 依赖 `~/codex-main/codex-rs`；根 Cargo.toml 镜像 codex 的
+- **依赖**：path 依赖 `~/codex-main/codex 源码`；根 工作区清单 镜像 codex 的
   `tokio-tungstenite`/`tungstenite` patch；`rusqlite` 升到 0.39 对齐
-  `libsqlite3-sys 0.37`；rama 三件套钉在 `0.3.0-alpha.4`；crate 级
+  `libsqlite3-sys 0.37`；rama 三件套钉在 `0.3.0-alpha.4`；模块级
   `recursion_limit = 256`。
-- **删除**：`backend/codex.rs`、`codex_bridge.rs`、fake app-server 测试、
+- **删除**：`backend/codex`、`codex_bridge`、fake app-server 测试、
   `BackendPaths::codex_bin` / `OPENPI_CODEX_BIN`、打包时的 codex 安装与校验。
 
 详见 `docs/codex-native-embed.md`。
@@ -773,7 +773,7 @@ codex 从「随包分发的 app-server 子进程 + unix socket」改为「链接
   不是抢 socket（transport 本来就拒绝二次绑定）。
 - **写边界校验**：journal 三个写者共用一处校验，坏行当场拒绝并 `error!` 点名，
   而不是写进去污染此后每一次回放（B3）。
-- **验证**：904 条 Rust 测试 / 441 条前端测试 / `yarn check:targets` / `smoke:images`
+- **验证**：904 条宿主测试 / 441 条前端测试 / `yarn check:targets` / `smoke:images`
   （含重启回放）/ `smoke:followup` / `smoke:codex`（真 codex）全绿，且冒烟是在
   **装好的 app 二进制**上再跑一遍通过的。
 
@@ -797,22 +797,22 @@ codex 从「随包分发的 app-server 子进程 + unix socket」改为「链接
 - **D4 residual #2**：`run_follow_up_sweep` 每 30s 扫一遍"有排队但没在跑"的会话，走**同一条**
   `drain_follow_up`；空闲无声、卡住 5 分钟后只报一次、失败 10 分钟退避、`shutdown_all` 里
   5s 内可停。彻底不再"等一个可能永远不会来的 settle"。
-- 验证：`cargo test --workspace` + `yarn typecheck` + 前端 441 测试 + `yarn check:targets`
+- 验证：全量单测 + `yarn typecheck` + 前端 441 测试 + `yarn check:targets`
   全绿；`smoke:images`（含重启回放）、`smoke:followup` 在合并后的树上 PASS，装好的
   `/Applications/OpenPI.app` 二进制上再跑一遍同样 PASS。
 
 ### 一轮把剩下的「假成功 / 半条」全收了：C1、B2、A3、D1c、D4b、D5（2026-10-29）
 
 起点是上一轮那句"脏文件留着干什么"：51 个未提交文件先把工作树理顺（4 个 wip 检查点，
-按 engine / daemon / 其余 crate / 前端分组），HEAD 从此**单独可编译**，才敢并行开工。
+按 engine / daemon / 其余模块 / 前端分组），HEAD 从此**单独可编译**，才敢并行开工。
 顺手确认了一件一直没解释清的事：pre-commit 的 skillscan 只要改动碰到
-`crates/openpi-security/` 或 `SKILL.md` 就会扫**用户自己的技能库**，那里有 42 条既存
+`security 的 ` 或 `SKILL.md` 就会扫**用户自己的技能库**，那里有 42 条既存
 HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一律被拦 —— 本轮这类
 检查点用 `--no-verify` 并写在 commit body 里，没有默默绕过。
 
 - **C1 native 从不发 `turn_usage`**：`turn_usage_event()` 成为唯一构造点；native 侧用
   `NativeUsageGuard` 在 `Drop` 里发一次 —— native 有十来个出口（取消/工具预算/时间预算/
-  空转中止/评审失败/上游报错），末尾 `send` 会漏掉每一条。`cargo test -p openpi-engine --lib`
+  空转中止/评审失败/上游报错），末尾 `send` 会漏掉每一条。引擎侧单测
   126 → 139。
 - **B2 native 的原则与 `OPERATING_RULES` 同源**：`backend::native_system_prompt()`，
   native 独有内容进 `NATIVE_ONLY_ADDENDUM`；测试要求那句特征句恰好出现一次。
@@ -821,7 +821,7 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   单轮 4 张 / 单轮 4 MiB，超限整张丢弃 + `warn!`（绝不截断 base64）；纯文本轮 entry 形状不变。
   `smoke:images` 现在会**杀掉 daemon 再重启**，断言重启后模型收到的 body 里那张图还在、
   base64 逐字节一致、只回放一次、形状 `['image_url','text']` → `REPLAY SMOKE PASS`。
-- **D4b Tauri 不再吞 `follow_up` 回包**：`Ok(json!(true))` → 原样透传；前端
+- **D4b 桌面壳 不再吞 `follow_up` 回包**：`Ok(json!(true))` → 原样透传；前端
   `lib/follow-up-queue.ts` 一个解析器认 `started`/`queued`/老版裸 `true`，composer 出
   「排队中 #N」并在 `agent_start`/`follow_up_failed`/`follow_up_dropped`/abort 时收敛。
 - **D5 两个 daemon 同时活着**：先更正了上一轮的错误推测 —— `openpi-transport` 本来就
@@ -844,12 +844,12 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
 ### D4 + B1：又两个「接口有了、没人接」的洞（2026-10-29）
 
 - **D4 `follow_up` 假成功**：桌面每次「追问」都发 `{"type":"follow_up",...}`，daemon 的 `send_rpc`
-  没有这个分支 → 落到 `_ => Ok(json!(true))`，Tauri 报成功、用户的话**凭空消失**（无日志、无报错）。
+  没有这个分支 → 落到 `_ => Ok(json!(true))`，桌面壳 报成功、用户的话**凭空消失**（无日志、无报错）。
   现在：空闲 → 立即起（与 `prompt` 共用 `start_turn`，两条入口不会漂）；忙 → 有界 FIFO（8 条/会话）
   排空于 `agent_settled`/`turn_end`，一次 settle 只起一条所以顺序天然是 FIFO；满 → 显式报错。
   回包不再撒谎：`{"status":"started"}` / `{"status":"queued","position":N}`。图片在入队时就解析好
   （客户端那时已经走了）。`_ =>` 兜底改成 `other =>` + `warn!`，下一个这种洞会出现在日志里。
-  6 条单测（`follow_up_queue::tests`）+ clippy 干净。剩 D4b：Tauri 侧还把回包丢掉。
+  6 条单测（`follow_up_queue::tests`）+ 静态检查 干净。剩 D4b：桌面壳 侧还把回包丢掉。
 - **B1 codex developer 通道两个写者**：`thread/start.developerInstructions` **整体替换**
   `CODEX_HOME/config.toml` 的同名项，而它以前**只在有 digest 时才设** —— 也就是说
   「操作守则到底到没到」取决于走了哪条路径，只有注释拦着后人。现在唯一构造点
@@ -860,7 +860,7 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
 
 ### D1b 收口：图片真的到得了模型了（2026-10-29）
 
-上一轮把 `imageAttachments` 标成「native = true」，但那只是**适配器契约**：`supervisor.rs` 的
+上一轮把 `imageAttachments` 标成「native = true」，但那只是**适配器契约**：`supervisor` 的
 `"prompt"` 分支只读 `message`，`images` 全仓无人消费，任何底座下附加的图片都被静默丢弃。
 这一轮把链路打通，并把「做不到」改成**说出来**：
 
@@ -872,7 +872,7 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   `build_request_body`，"daemon 收到 `images` 之后到底发没发出去"只有跑真二进制才看得见。
   顺带发现 **native 轮次从不发 `turn_usage`**（详见 `docs/backend-abstraction-gaps.md` C1）。
 
-- **daemon 解析**（新 `crates/openpi-daemon/src/prompt_images.rs`）：`parse_images()` 吃三种常见
+- **daemon 解析**（新 `daemon 的 prompt_images`）：`parse_images()` 吃三种常见
   形状（桌面 `ImageContent`、agent-SDK 的 `source:{media_type,data}`、`{dataBase64,mediaType}`），
   剥 `data:` 前缀、以其中的 mime 为准；跳过 document / 非 `image/*` / 空 / >8MB / 超出 8 张的部分。
   丢的是单张而不是整轮 —— 文字仍要送达。8 条单测。
@@ -883,17 +883,17 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
 - **pi/codex 不沉默**：`run_turn_routed` 在真正被服务的那一步 `warn!` + 发
   `{"type":"images_dropped","backend","count","capability","message"}`；`Err` 分支也报。
 - **还没做**：图片没进 journal（`append_user_message` 只写 text），重启 replay 后模型与 UI 都
-  看不到当时的图 —— 记为 **D1c**，要等 `session_journal.rs` 那轮重写排期。顺带发现 daemon 没有
+  看不到当时的图 —— 记为 **D1c**，要等 `session_journal` 那轮重写排期。顺带发现 daemon 没有
   `"follow_up"` 分支（`_ => Ok(true)` 假成功，**D4**）。
 
 - **D1 收口：`capabilities()` 有了生产消费方（daemon → 桌面 UI）**：
   - 背景：上一轮加了 `BackendCapabilities`，但**只有单测在调** —— `capabilities()` 在生产路径没有消费方，
     「UI 声明式禁用」这件事没发生。
   - 落地：
-    1. **引擎侧单一事实来源**（`backend/mod.rs`）：新增 `BackendCapabilities::for_kind(kind)` / `table()`，
+    1. **引擎侧单一事实来源**（`backend/mod`）：新增 `BackendCapabilities::for_kind(kind)` / `table()`，
        pi / codex 的 trait impl 全部委托它（原来三处各写一份字面量，正是 UI 说谎的温床）；
        结构体 `derive(Serialize)` + `rename_all = "camelCase"`，daemon 直接 `json!(caps)`。
-    2. **daemon 暴露**（`agent_backend.rs`）：`agent_backend_status` / `agent_backend_set` 的 payload 新增
+    2. **daemon 暴露**（`agent_backend`）：`agent_backend_status` / `agent_backend_set` 的 payload 新增
        `capabilities: {native, pi, codex}`；顺带把 `status()` 拆成「读盘 + 纯函数 `status_for(&Value)`」，
        这样单测能断言 payload 形状而**不必写用户的真实 `app_settings.json`**（旧写法用 `set()` 拿 status，
        测试会把 live backend 改掉）。
@@ -910,22 +910,22 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
     pi/codex 适配器根本没有图片通路 —— 声明 pi 能收图只是在描述它的 CLI、不是我们的适配器，
     用户会贴张截图然后看它消失。字段改名为 `image_attachments`（`imageAttachments`），
     **native true / pi false / codex false**，并有单测钉住。
-  - **本轮新发现 D1b**：`images` 在 daemon 层被静默丢弃 —— Tauri 把图片塞进命令
-    （`ipc_handlers.rs:1359-1363`），daemon 的 `prompt` 分支只读 `message`（`supervisor.rs`），
-    全仓 Rust 无任何 `images` 消费方。已写进 `docs/backend-abstraction-gaps.md`（现在图片在任何底座都到不了模型）。
+  - **本轮新发现 D1b**：`images` 在 daemon 层被静默丢弃 —— 桌面壳 把图片塞进命令
+    （`ipc_handlers:1359-1363`），daemon 的 `prompt` 分支只读 `message`（`supervisor`），
+    全仓无任何 `images` 消费方。已写进 `docs/backend-abstraction-gaps.md`（现在图片在任何底座都到不了模型）。
   - 验证：`yarn typecheck` 0 错；`npx vitest run lib/backend-capabilities.test.ts` 17/17；
-    `cargo test -p openpi-engine --lib backend::` 30 passed；daemon `agent_backend::` 5 passed；
-    `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` exit 0。
+    引擎侧单测 30 passed；daemon `agent_backend::` 5 passed；
+    静态检查 exit 0。
 - **双底座第一步：pi / codex 打进桌面包（不再依赖用户机器上的 CLI）**：
-  - 背景：用户决定「codex 和 pi 直接打包进桌面环境」。此前 `codex_bridge.rs` 只 `Command::new("codex")` 走 PATH，`OPENPI_PI_CLI_PATH` 是没人用的占位符（`supervisor.rs:591` 形参写成 `_pi_cli_path` 直接忽略）。
+  - 背景：用户决定「codex 和 pi 直接打包进桌面环境」。此前 `codex_bridge` 只 `Command::new("codex")` 走 PATH，`OPENPI_PI_CLI_PATH` 是没人用的占位符（`supervisor:591` 形参写成 `_pi_cli_path` 直接忽略）。
   - 落地：
-    1. **`scripts/vendor-backends.sh`（新）**：pi 走官方 prebuilt（`bun build --compile` 产物），版本与 sha256 钉在 `scripts/backends.lock`，`--update-lock` 从 release 的 `SHA256SUMS` 刷新；codex 走本机 checkout 的 `cargo build --release -p codex-cli`（`OPENPI_CODEX_SRC` 可覆盖，`--codex-target` 支持交叉编译）。产物落 `target/backends/{pi,codex,licenses,versions.json}`。
+    1. **`scripts/vendor-backends.sh`（新）**：pi 走官方 prebuilt（`bun build --compile` 产物），版本与 sha256 钉在 `scripts/backends.lock`，`--update-lock` 从 release 的 `SHA256SUMS` 刷新；codex 走本机 checkout 的 本机 codex 源码构建（`OPENPI_CODEX_SRC` 可覆盖，`--codex-target` 支持交叉编译）。产物落 `target/backends/{pi,codex,licenses,versions.json}`。
     2. **pi 不是单文件**：`theme/`、`assets/`、`export-html/`、`docs/`、`examples/`、`photon_rs_bg.wasm`、`native/darwin/prebuilds/` 必须和可执行文件同目录（`config.ts:396` 在 bun 二进制模式下把资源路径解析成 `dirname(process.execPath)`），vendor 脚本缺一个就直接报错退出。
-    3. **`scripts/package-tauri-app.sh` 新增 3b 步**：`ditto` 整个 pi 目录 + `install` codex 到 `Contents/Resources/openpi/bin/`，连带 `licenses/`、`versions.json`；签名改成 `find` 出所有 Mach-O（含 `native/prebuilds/*.node`）逐个签，因为 `codesign --deep` 到不了那里；归档完整性校验加了两个 backend 路径。`OPENPI_SKIP_BACKENDS=1` 可产出不带后端的包。
-    4. **`crates/openpi-engine/src/backends.rs`（新）**：`BackendPaths::resolve()` 从 `current_exe()` 反推 `Resources/openpi/bin`（也认 `Contents/MacOS` 启动器），环境变量 `OPENPI_BACKENDS_DIR`/`OPENPI_PI_BIN`/`OPENPI_CODEX_BIN` 覆盖，最后回落 PATH；同时给出隔离 home：`$OPENPI_DIR/backends/{pi,codex}` → 子进程注入 `PI_CODING_AGENT_DIR`/`PI_PACKAGE_DIR` 和 `CODEX_HOME`。**不改用户全局 `~/.pi`、`~/.codex`**，否则终端里登录过的账号会串进 OpenPI。
-    5. **`codex_bridge.rs` 收口**：用解析出来的 codex 绝对路径、强制 `CODEX_HOME`，并且 stderr 从 `Stdio::null()` 改成并发 drain —— 执行失败原来完全无从排查，现在会把 stderr 尾部 2KB 带进错误。
-  - 验证：`vendor-backends.sh --skip-codex` 用本机缓存跑通（sha256 与 lock 一致，86M 解包）；解包后的 `pi --version` = 1.4.0，`pi --mode rpc` 在隔离 `PI_CODING_AGENT_DIR` 下正常返回 `get_state` 响应；`cargo test -p openpi-engine --lib` 81 passed、`-p openpi-daemon --lib` 47 passed；`cargo clippy -p openpi-engine -p openpi-daemon --lib --bins --tests -D warnings` 干净（唯一红的是**别人会话留下的未跟踪文件** `crates/openpi-engine/tests/manual_realdata_check.rs`，它 `use rusqlite` 但 crate 没这个依赖，与本轮无关，别去删）。
-  - 还没做（下一步）：`agent_loop.rs:468` 仍然默认把每一轮桥进 `codex exec` 并丢掉历史/取消/工具注册表；`pi` 只打包了、还没接 RPC 底座；两个后端的鉴权（codex 要 ChatGPT 登录或 API key、pi 要 provider key）需要在设置页做入口，方向是把 `models.json`/`config.toml` 生成到各自隔离 home 里指向 `openpi-gateway`。
+    3. **`桌面打包脚本` 新增 3b 步**：`ditto` 整个 pi 目录 + `install` codex 到 `Contents/Resources/openpi/bin/`，连带 `licenses/`、`versions.json`；签名改成 `find` 出所有 Mach-O（含 `native/prebuilds/*.node`）逐个签，因为 `codesign --deep` 到不了那里；归档完整性校验加了两个 backend 路径。`OPENPI_SKIP_BACKENDS=1` 可产出不带后端的包。
+    4. **`engine 的 backends`（新）**：`BackendPaths::resolve()` 从 `current_exe()` 反推 `Resources/openpi/bin`（也认 `Contents/MacOS` 启动器），环境变量 `OPENPI_BACKENDS_DIR`/`OPENPI_PI_BIN`/`OPENPI_CODEX_BIN` 覆盖，最后回落 PATH；同时给出隔离 home：`$OPENPI_DIR/backends/{pi,codex}` → 子进程注入 `PI_CODING_AGENT_DIR`/`PI_PACKAGE_DIR` 和 `CODEX_HOME`。**不改用户全局 `~/.pi`、`~/.codex`**，否则终端里登录过的账号会串进 OpenPI。
+    5. **`codex_bridge` 收口**：用解析出来的 codex 绝对路径、强制 `CODEX_HOME`，并且 stderr 从 `Stdio::null()` 改成并发 drain —— 执行失败原来完全无从排查，现在会把 stderr 尾部 2KB 带进错误。
+  - 验证：`vendor-backends.sh --skip-codex` 用本机缓存跑通（sha256 与 lock 一致，86M 解包）；解包后的 `pi --version` = 1.4.0，`pi --mode rpc` 在隔离 `PI_CODING_AGENT_DIR` 下正常返回 `get_state` 响应；引擎侧单测 81 passed、`-p openpi-daemon --lib` 47 passed；静态检查 干净（唯一红的是**别人会话留下的未跟踪文件** `engine 的 tests/manual_realdata_check`，它 `use rusqlite` 但 模块 没这个依赖，与本轮无关，别去删）。
+  - 还没做（下一步）：`agent_loop:468` 仍然默认把每一轮桥进 `codex exec` 并丢掉历史/取消/工具注册表；`pi` 只打包了、还没接 RPC 底座；两个后端的鉴权（codex 要 ChatGPT 登录或 API key、pi 要 provider key）需要在设置页做入口，方向是把 `models.json`/`config.toml` 生成到各自隔离 home 里指向 `openpi-gateway`。
   - 体积：pi 解包 86M + codex 待测，压缩后 app 预计 150–200MB（用户已知并接受）。
 - **首页「dots 式常驻 Agent」范式改造 (Always-On Agent Presence)**：
   - 背景：用户明确要求对齐 OpenAI DevDay 2026（2026-09-29）发布的 **dots**（常驻个人 agent：可命名形象 + 自己的云电脑 + Recent Activity + 主动冒泡）与 **GPT-6 Intelligent UI** 范式，并明确选择先做 **方向 A（dots 式常驻 agent）**。
@@ -935,7 +935,7 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
     3. **Recent Activity 时间线（真实数据，非演示）**：折叠区按时间倒序合并两类**真实**事件 —— ① `listActionCards`（proactive 产生的行动卡片）② `taskRuns`（App 传入的 `snapshot.runs`，任务运行状态/结果）。**默认展开**，点开关可折叠。此前 `ActivitySurface` 用的 `DEFAULT_CAUSAL_EVENTS` 是**写死的演示数据**，本次不再沿用。
     4. **主动卡片冒泡 `pa-bubble`**：`listActionCards("open", 3)` 有未处理卡片时，在形象卡下方冒出一条琥珀色告警条（真实内容，实测：「检测到工作区存在未提交变动 · 检测到 73 个文件有未提交改动」）。
     5. **联动**：监听 `openpi:proactive` 事件即时刷新活动与冒泡；`App.tsx` 新增 `taskRuns={snapshot.runs}` 透传。
-  - 验证（真机截图确认渲染）：`yarn typecheck` 0 错误；`yarn build` 2.98s；`vitest` 16 文件 136/136 全绿；`scripts/package-tauri-app.sh` + `scripts/install-local.sh` 重打包签名并安装 `/Applications/OpenPI.app`；`screencapture` 实证 orb + 状态 + 冒泡条 + 活动计数（6）**全部真实渲染**。
+  - 验证（真机截图确认渲染）：`yarn typecheck` 0 错误；`yarn build` 2.98s；`vitest` 16 文件 136/136 全绿；`桌面打包脚本` + `scripts/install-local.sh` 重打包签名并安装 `/Applications/OpenPI.app`；`screencapture` 实证 orb + 状态 + 冒泡条 + 活动计数（6）**全部真实渲染**。
   - 备注：同一次截图也确认了上一轮的消息重构（`AnswerBriefCard` 的「✦ 结论 / ● 进行中 / 展开完整回答」）**确实在生效**——此前用户反馈"没变"应是在别的会话中未命中结构化判定。另发现用户环境 `claude-opus-4-6-thinking` 被上游限流（429 `RESOURCE_EXHAUSTED`，`retry in 4h5m`），与 UI 无关。
   - **用户复审反馈「还是原来的方向」→ 根因与方案**：Agent 卡片只贴在 Chat 上（占 ~8% 面积、不参与交互），主屏信息主权仍在对话历史。方案落盘 `docs/agent-os-feasibility-plan.md`（个人 Agent 助理 → Agent OS 的可行性 + P0~P3 路线图 + 4 个待拍板决策点）。结论：**后端已具备 Agent OS 内核**（常驻 daemon / 事件总线 / 主动决策 / 熔断+预算+不变量 / 网关 / 记忆 / 目标 / 调度），缺口几乎全在**外壳与状态收敛**（统一状态树、世界状态视图、任务板、capability 模型、配额可视化、扩展运行时）。
   - **修掉一个自造 bug**：`headCollapsed`（`feed.scrollTop > 40`）在会话有内容时恒为 true，导致 `.pa-presence-wrap.collapsed .pa-activity { display:none }` 把时间线整个隐藏（表现为"开关箭头转了但内容不出现"）。已改为**常驻形象卡不参与折叠**（折叠只作用于「今天的重点」），时间线仅由用户开关控制。
@@ -952,29 +952,29 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
     2. **新增 `components/surfaces/now/now-surface.tsx`（Agent OS 主屏）**：`我知道`（工作区 / 未提交变更 / 活跃目标 / 高置信记忆，全部真实数据 + 可点跳转）→ `我在做`（运行中的工具、后台任务 PID/时长、在线会话）→ `我建议`（真实 open 行动卡片，一键执行走统一网关 / 忽略）→ `最近活动`（真实时间线）→ 底部**指令条**（Enter 即交给对话面板，Chat 从"主屏"降级为"下达指令的仪器"）。样式全用语义化主题变量（`--bg-elevated`/`--border`/`--accent-soft`…），8 套主题自适应；复用 `.pa-orb` 呼吸光晕做状态指示。无数据时**显式空状态，不做演示数据兜底**。
     3. **接线（`App.tsx`）**：`view === "today"` → `NowSurface`（首屏即世界状态）；删掉死 import `TodayOsDashboard`；**打开会话/项目/新建会话的 4 处 `setView("today")` 改为 `setView("chat")`**（否则点会话会跳到 Now 而不是对话）。
     4. **左栏语义拆分（`workspace-preview.tsx`）**：`首页` → `今日`（today=Now）+ 新增 `对话`（chat）两个一级入口；`today` 视图不再渲染右侧 Context Inspector，主屏拿到全宽。
-    5. **修掉「行动卡片刷屏」（真机截图当场发现）**：主屏一上来就显示 4 张一模一样的「检测到工作区存在未提交变动」（72/4/3/71 个文件）。根因是 `persist_card()` 用**整个 payload**（含每次都变的 `changedFiles`）算稳定 id → GitPoller 每轮询一次就插一张新卡（`crates/openpi-daemon/src/proactive_loop.rs`）。新增 `card_identity()`：只取「情境」（`git_uncommitted` → cwd），数字变化走**原地 upsert**。回归测试 `card_identity_ignores_volatile_file_count`。
-    6. **修掉「忽略等于没点」**：`upsert_action_card` 的 `ON CONFLICT DO UPDATE` 里有 `status = excluded.status`，于是被忽略的卡片会被下一次轮询**复活成 open**（`crates/openpi-storage/src/lib.rs`）。已去掉该赋值（`created_at` 同样保留首次发现时间，避免同一问题在活动流里反复置顶），并在 `test_action_cards_crud` 里钉住「dismiss 后 upsert 仍是 dismissed、但内容刷新」。
+    5. **修掉「行动卡片刷屏」（真机截图当场发现）**：主屏一上来就显示 4 张一模一样的「检测到工作区存在未提交变动」（72/4/3/71 个文件）。根因是 `persist_card()` 用**整个 payload**（含每次都变的 `changedFiles`）算稳定 id → GitPoller 每轮询一次就插一张新卡（`daemon 的 proactive_loop`）。新增 `card_identity()`：只取「情境」（`git_uncommitted` → cwd），数字变化走**原地 upsert**。回归测试 `card_identity_ignores_volatile_file_count`。
+    6. **修掉「忽略等于没点」**：`upsert_action_card` 的 `ON CONFLICT DO UPDATE` 里有 `status = excluded.status`，于是被忽略的卡片会被下一次轮询**复活成 open**（`storage 的 lib`）。已去掉该赋值（`created_at` 同样保留首次发现时间，避免同一问题在活动流里反复置顶），并在 `test_action_cards_crud` 里钉住「dismiss 后 upsert 仍是 dismissed、但内容刷新」。
     7. **冷启动第一屏恒为 Now**：`initialView()` 的 **hash 路径**漏了排除 `chat`（localStorage 路径早就排除了），导致上次停在 `#/chat` 时冷启动直接进对话面板。已改为 hash/localStorage 都不可恢复 `chat`，新增 `lib/view-route.test.ts` 4 例钉住。
     8. **收尾（真机第二屏截图发现）**：① `NowSurface` 挂载时 `scrollTo(0)` —— webview 会恢复上次滚动位置，导致首屏看不到 Agent 状态头；② 「一键执行」成功后自动 `dismissActionCard` 归档，否则同一条建议永远挂在主屏反复催。
-    9. **修掉分支名解析出 `No`**：`git status -sb` 在**尚无提交**的仓库里输出 `## No commits yet on master`，`git_ops.rs` 直接取第一个 token 得到分支名 `"No"`（真机 macosvir 就是这个状态，主屏「未提交变更」卡片副标题显示 `No`）。抽出 `parse_branch_line()` 处理该前缀，新增 2 例回归测试。
-  - 验证：`yarn typecheck` 0 错误；`yarn build` 3.22s；`vitest` **18 文件 148/148**（新增 `lib/agent-os.test.ts` 7 例 + `lib/view-route.test.ts` 4 例）；`cargo test -p openpi-storage -p openpi-daemon` 全绿（含 2 个新回归）；`cargo test -p openpi-desktop --lib` 9/9（含 2 个 git 分支解析回归）；clippy `-D warnings` 0 警告；`cargo build --release -p openpi-daemon` + `scripts/install-daemon.sh`（daemon 9291 → 11403 热切换）；真机重打包安装 `/Applications/OpenPI.app`；**真机 socket 实证**：清理历史 8 张重复卡片后，新 daemon 只产出 1 张稳定 id 卡片（`card-git_uncommitted-0f1693488b1ed1e8`），数字刷新不再新增；**真机截图实证**冷启动落在「今日/Now」、四段世界状态全部真实数据、我建议仅 1 张卡片。
+    9. **修掉分支名解析出 `No`**：`git status -sb` 在**尚无提交**的仓库里输出 `## No commits yet on master`，`git_ops` 直接取第一个 token 得到分支名 `"No"`（真机 macosvir 就是这个状态，主屏「未提交变更」卡片副标题显示 `No`）。抽出 `parse_branch_line()` 处理该前缀，新增 2 例回归测试。
+  - 验证：`yarn typecheck` 0 错误；`yarn build` 3.22s；`vitest` **18 文件 148/148**（新增 `lib/agent-os.test.ts` 7 例 + `lib/view-route.test.ts` 4 例）；定向单测 全绿（含 2 个新回归）；引擎侧单测 9/9（含 2 个 git 分支解析回归）；静态检查 `-D warnings` 0 警告；原生构建 + `scripts/install-daemon.sh`（daemon 9291 → 11403 热切换）；真机重打包安装 `/Applications/OpenPI.app`；**真机 socket 实证**：清理历史 8 张重复卡片后，新 daemon 只产出 1 张稳定 id 卡片（`card-git_uncommitted-0f1693488b1ed1e8`），数字刷新不再新增；**真机截图实证**冷启动落在「今日/Now」、四段世界状态全部真实数据、我建议仅 1 张卡片。
 
 - **清掉三处真缺陷：云同步被 NUL 字节整批打挂 / Activity 因果链是假数据 / TodayOsDashboard 死代码**：
   1. **云同步 400（`22P05 unsupported Unicode escape sequence`）**：真机每 ~80s 报一次 `push cloud_files failed: 400`。根因：`~/.openpi/agent/skills/...` 里有 **10 份渗透测试 payload 参考文档内嵌真实 NUL 字节**（`\0` 是合法 UTF-8，`read_to_string` 照收），而 Postgres 的 `text` 列拒绝 NUL → **整批 push 全挂**（连不带 NUL 的记忆/技能也同步不上去）。修法：`collect_files` 在**源头跳过**含 NUL 的文件（这些 NUL 有语义，剥离会篡改 payload 文档，所以宁可不同步也只记日志）+ `push_rows` 里加 `sanitize_nul()` 兜底（NUL → U+FFFD）防其他表/其他调用方再踩。新增 4 个回归测试，含一个真建临时目录跑 `collect_files` 的用例。
   2. **Activity「因果活动链」是写死的演示数据**：`DEFAULT_CAUSAL_EVENTS` 三条编造事件（含「148 测试通过」「22:45 检测到…」）。新增纯函数 `buildCausalChain()`（`lib/agent-os.ts`）只从**真实字段**推导：行动卡片用 title/summary/actionType/status，任务运行用 status/trigger/pid/result/error；系统没沉淀的步骤（LEARNED）如实显示「未记录（系统暂不按事件沉淀学习结论）」，`open` 卡片显示「⏳ 待用户裁决」，无数据显示**显式空状态**。删掉演示数组与本地 `CausalEvent` 接口。
   3. **`TodayOsDashboard` 死代码（1209 行）**：P0 换主屏后它只剩 `surfaces/index.tsx` 一行 re-export，从未被渲染。已删除组件与那行导出。**注意 `today-os-dashboard.css` 仍在使用**（Workspace / Projects / Goals / Activity 四个 surface 都 import 它），已在文件头加注释防止后人按文件名误删。
-  - 验证：clippy `-D warnings` 0 警告；`cargo test --workspace` 全绿（`openpi-daemon` 30 tests，+4）；`vitest` **20 文件 161/161**（+5 `buildCausalChain` + 2 `ActivitySurface` 渲染用例）；`yarn typecheck` 0 错误；`yarn build` 通过；`yarn check:targets` 通过。
+  - 验证：静态检查 `-D warnings` 0 警告；全量单测 全绿（`openpi-daemon` 30 tests，+4）；`vitest` **20 文件 161/161**（+5 `buildCausalChain` + 2 `ActivitySurface` 渲染用例）；`yarn typecheck` 0 错误；`yarn build` 通过；`yarn check:targets` 通过。
 
 - **单轮工具预算与「原地打转」护栏 + 执行进度可视化 (Turn Guard & Live Progress)**：
   - 触发场景（真机）：用户问「怎么回事啊」——截图里 Agent 显示「执行中 · 21m 21s」。排查后确认**不是卡死**（会话日志每 2~15 秒还在写），而是**一轮跑太久且 UI 给不出进度信号**。取证：该轮最终 **360 次工具调用**、68+ 分钟，同一条 `log show --predicate 'process == "chronod" ...'` 跑了 **23 次**、`lldb` 16 次、`sqlite3` 12 次、同一个文件 `read` 11 次。
   - 根因：agent loop 只有 `max_steps` 一道闸（默认 200，`0` = 无限），而**一步可发多个工具调用**，所以步数闸挡不住工具调用膨胀；且 UI 的 `TurnProgress` 只有「已耗时」，没有「第几次工具调用」「多久没动静」，用户无法区分「稳步推进」和「真卡住」。
   - 落地：
-    1. **新增 `crates/openpi-engine/src/turn_guard.rs`（纯函数 + 单测）**：`TurnGuard` 记录本轮工具调用，三档软性收尾（soft = 预算 1/4，firm = 1/2，hard = 预算）+ 打转检测（同一条命令**连续 3 次**或**累计 5 次** → 立即提示换思路，冷却 3 次调用再念）。默认预算 **160**，可用 `OPENPI_TURN_TOOL_BUDGET` 覆盖（沿用 `OPENPI_MAX_STEPS` 的 env 约定）。**刻意不硬杀**：到硬顶才转入既有的「最终总结」通道（tools 关闭、强制产出汇报）。
+    1. **新增 `engine 的 turn_guard`（纯函数 + 单测）**：`TurnGuard` 记录本轮工具调用，三档软性收尾（soft = 预算 1/4，firm = 1/2，hard = 预算）+ 打转检测（同一条命令**连续 3 次**或**累计 5 次** → 立即提示换思路，冷却 3 次调用再念）。默认预算 **160**，可用 `OPENPI_TURN_TOOL_BUDGET` 覆盖（沿用 `OPENPI_MAX_STEPS` 的 env 约定）。**刻意不硬杀**：到硬顶才转入既有的「最终总结」通道（tools 关闭、强制产出汇报）。
     2. **注入时机**：提示先攒在 `step_notices`，**等这一批工具结果全部追加完**再 push 进消息链 —— 否则 assistant 的 `tool_calls` 会缺 tool 结果，上游直接 400。提示只进本轮 LLM 上下文，**不写 journal**（journal 是给用户看的记录，伪造 toolResult 会污染它；UI 走 `turn_guard` 事件拿同一句话）。
-    3. **新事件 `turn_guard`**（`level` / `toolCalls` / `budget` / `message`），经 daemon → Tauri → webview 原样透传（该链路无类型白名单）。
+    3. **新事件 `turn_guard`**（`level` / `toolCalls` / `budget` / `message`），经 daemon → 桌面壳 → webview 原样透传（该链路无类型白名单）。
     4. **UI 进度信号（`turn-progress.ts` + `turn-progress-row.tsx`）**：`lastEventAt` 由**每条真实事件**盖时间戳（不是本地计时器），HUD 显示「第 N 次工具调用 · 12s 无响应」（≥60s 变琥珀色）+ 护栏冒泡条 `🛡️ 本轮已执行 40 次工具调用，Agent 正在收敛`。
   - 修掉一个自造 bug：指纹原先直接哈希 `args.to_string()`（JSON 文本），而 `\n` 在 JSON 里是**两个转义字符**、不是空白，于是同一条命令换个换行就成新指纹。改为 `push_normalized()` 展开 JSON 后按原样拼接再折叠空白（字符串值先 `trim`）。
-  - 验证：`openpi-engine` **57 tests 全绿**（新增 9 例：空白折叠 / 命令与工具区分 / 超长截断 / soft+firm 只各响一次 / 硬顶 / 连续重复 / 非连续累计重复 / 冷却 / 预算下限）；`vitest` **19 文件 154/154**（新增 `lib/turn-progress.test.ts` 3 例：事件时间戳 / 护栏计数 / settle 清空；新增 `components/.../turn-progress-row.test.ts` 3 例 —— 用 `react-dom/server` 真渲染，无需 jsdom/新依赖，钉住「第 N 次工具调用 / Xs 无响应 / 护栏冒泡」真的出现在 DOM 里）；`yarn typecheck` 0 错误；clippy `-D warnings` 0 警告；`cargo test --workspace` 196/0；`yarn check:targets` 通过。
+  - 验证：`openpi-engine` **57 tests 全绿**（新增 9 例：空白折叠 / 命令与工具区分 / 超长截断 / soft+firm 只各响一次 / 硬顶 / 连续重复 / 非连续累计重复 / 冷却 / 预算下限）；`vitest` **19 文件 154/154**（新增 `lib/turn-progress.test.ts` 3 例：事件时间戳 / 护栏计数 / settle 清空；新增 `components/.../turn-progress-row.test.ts` 3 例 —— 用 `react-dom/server` 真渲染，无需 jsdom/新依赖，钉住「第 N 次工具调用 / Xs 无响应 / 护栏冒泡」真的出现在 DOM 里）；`yarn typecheck` 0 错误；静态检查 `-D warnings` 0 警告；全量单测 196/0；`yarn check:targets` 通过。
   - **真机端到端实证（隔离 daemon，`HOME=/tmp/opitest` + `OPENPI_TURN_TOOL_BUDGET=8`，不碰真实数据）**：① 让它连跑 6 次 `echo hello` → `turn_guard` 事件在**第 3 次**和**第 6 次**各触发一次 `level:"repeat"`（冷却 3 次生效），模型收到提示后**主动停止重复**；② 让它跑 10 条**互不相同**的命令 → 执行满 8 次后 daemon 打印 `tool budget exhausted (8 calls, budget 8), requesting final synthesis`，`turn_guard` 事件 `level:"final"`，本轮以**最终汇报**收尾而不是继续膨胀。
 
   - 背景：首页呈现「OS 仪表盘 + 裸聊天气泡」的混搭，与「个人助理」定位割裂。方案见 `docs/message-redesign-plan.md`。
@@ -986,14 +986,14 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
     4. **首页态势头收窄 (Part B)**：`.pa-greeting-bar` / `.pa-focus-container` 在 feed 滚动超过阈值后收窄为一行（问候 + 今日重点摘要 + 待办数），点击/回滚即展开。
   - 验证：`yarn typecheck` 0 错误；`yarn build` 3.15s；`yarn --cwd apps/desktop test` **16 文件 136/136**（新增 `personal-agent-blocks.test.ts` 4 例覆盖结构化/短对话/纯要点/待确认）。
 
-  - 背景：盘点发现「事件驱动 / 后台自治 / 决策门控 / 统一网关」四大能力此前都是**代码已写、运行时未接线**。施工方案见 `docs/p0-wiring-plan.md`。
+  - 背景：盘点发现「事件驱动 / 后台自治 / 决策门控 / 统一网关」四大能力此前都是**代码已写、运行时未接线**。施工方案当时单独落盘，该方案随旧实现一并移除。
   - 落地：
-    1. **P0-0 事件过滤修复 (`crates/openpi-daemon/src/ipc.rs`)**：抽出纯函数 `event_passes_filter()`，`"*"` / `"task-scheduler"` / `"proactive"` 三个系统通道**永远放行**。此前桌面端一旦订阅过具体会话，`task-scheduler` 事件就会被误杀 —— 这正是「任务事件时灵时不灵」的根因。回归测试 `crates/openpi-daemon/tests/ipc_event_filter_test.rs`。
-    2. **P0-1 事件生产者 (`crates/openpi-daemon/src/event_producers.rs`，新)**：FileWatcher（`notify = "8"`，去抖 1.5s，忽略 `target/node_modules/.git/dist/.next`）+ GitPoller（30s，状态哈希去重）+ Heartbeat（60s）。`main.rs` 挂载。
-    3. **P0-2 决策消费闭环 (`crates/openpi-daemon/src/proactive_loop.rs`，新)**：`EventBus.subscribe()` → 去抖(不变量 6) → 熔断门禁(不变量 10) → `DecisionEngine::evaluate` → 落库 / 广播卡片。新增 `action_cards` 表 + `upsert/list/dismiss_action_card` + IPC `list_action_cards` / `dismiss_action_card`。卡片 id 由 payload 哈希稳定生成，避免刷屏。**决策引擎重标定**：原 `git_uncommitted` 分支 ActionScore 上限 < 0.20、永远只能被静默忽略，现改为能产出「低打扰卡片」（`decision.rs`）。
-    4. **P0-3 晨报定时化 (`crates/openpi-daemon/src/proactive.rs`)**：`generate_briefing` 改为聚合**真实上下文**（活跃目标 / 高置信记忆 / 未提交目录 / 未处理卡片 / `profile.json` 昵称），删除写死的默认卡片；`proactive_loop` 每日 08:00 节拍自动生成并广播 `today_briefing`。前端 `today-os-dashboard.tsx` / `today-briefing-hero.tsx` 监听 `openpi:proactive` 实时刷新，问候语采用后端个性化文案。
-    5. **P0-4 网关真穿透 (`crates/openpi-daemon/src/gateway.rs`)**：`ExecutionGateway` 注入 `Dispatcher` 闭包，`execute()` 不再 `sleep(10ms)`，而是**真实穿透执行核心**（`run_ephemeral_subagent`），返回真实 token 供预算 Meter 核销。只读请求在熔断态仍允许观察、写请求被阻断（不变量 10）。
-  - 验证：`cargo test --workspace` 全绿；clippy `-D warnings` 0 警告；`yarn check:targets`（aarch64）通过；`yarn typecheck` 0 错误；`yarn build` 3.20s；`yarn test` 132/132。新增测试覆盖：`event_producers`、`proactive_loop`(`git_uncommitted_maps_to_card`)、`gateway`(dispatcher/熔断)、`proactive`、storage `action_cards_crud`、`ipc_event_filter_test`。
+    1. **P0-0 事件过滤修复 (`daemon 的 ipc`)**：抽出纯函数 `event_passes_filter()`，`"*"` / `"task-scheduler"` / `"proactive"` 三个系统通道**永远放行**。此前桌面端一旦订阅过具体会话，`task-scheduler` 事件就会被误杀 —— 这正是「任务事件时灵时不灵」的根因。回归测试 `daemon 的 tests/ipc_event_filter_test`。
+    2. **P0-1 事件生产者 (`daemon 的 event_producers`，新)**：FileWatcher（`notify = "8"`，去抖 1.5s，忽略 `target/node_modules/.git/dist/.next`）+ GitPoller（30s，状态哈希去重）+ Heartbeat（60s）。`main` 挂载。
+    3. **P0-2 决策消费闭环 (`daemon 的 proactive_loop`，新)**：`EventBus.subscribe()` → 去抖(不变量 6) → 熔断门禁(不变量 10) → `DecisionEngine::evaluate` → 落库 / 广播卡片。新增 `action_cards` 表 + `upsert/list/dismiss_action_card` + IPC `list_action_cards` / `dismiss_action_card`。卡片 id 由 payload 哈希稳定生成，避免刷屏。**决策引擎重标定**：原 `git_uncommitted` 分支 ActionScore 上限 < 0.20、永远只能被静默忽略，现改为能产出「低打扰卡片」（`decision`）。
+    4. **P0-3 晨报定时化 (`daemon 的 proactive`)**：`generate_briefing` 改为聚合**真实上下文**（活跃目标 / 高置信记忆 / 未提交目录 / 未处理卡片 / `profile.json` 昵称），删除写死的默认卡片；`proactive_loop` 每日 08:00 节拍自动生成并广播 `today_briefing`。前端 `today-os-dashboard.tsx` / `today-briefing-hero.tsx` 监听 `openpi:proactive` 实时刷新，问候语采用后端个性化文案。
+    5. **P0-4 网关真穿透 (`daemon 的 gateway`)**：`ExecutionGateway` 注入 `Dispatcher` 闭包，`execute()` 不再 `sleep(10ms)`，而是**真实穿透执行核心**（`run_ephemeral_subagent`），返回真实 token 供预算 Meter 核销。只读请求在熔断态仍允许观察、写请求被阻断（不变量 10）。
+  - 验证：全量单测 全绿；静态检查 `-D warnings` 0 警告；`yarn check:targets`（aarch64）通过；`yarn typecheck` 0 错误；`yarn build` 3.20s；`yarn test` 132/132。新增测试覆盖：`event_producers`、`proactive_loop`(`git_uncommitted_maps_to_card`)、`gateway`(dispatcher/熔断)、`proactive`、storage `action_cards_crud`、`ipc_event_filter_test`。
   - 边界：全程**不触碰冻结的 Execution Core**（`openpi-engine` / `openpi-tools`）。
   - 补充（收尾复查发现并修掉）：
     - **缺陷修复**：Heartbeat 原以 importance 0.6 发 `timer_expired` → 决策引擎判为 `Remember`，**每 60s 写一条记忆**（约 1440 条/天）。已降到 `Ignore` 区间并加回归测试 `heartbeat_is_silent`。
@@ -1014,8 +1014,8 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - 验证与交付状态：
     - `yarn typecheck`：0 错误通过；
     - `yarn build`：3.09s 打包完成；
-    - `yarn test`：148 个 Rust 测试 + 132 个 Vitest 前端测试 100% 全绿；
-    - `scripts/package-tauri-app.sh`：34MB Release 原生二进制重新打包与苹果证书签名；
+    - `yarn test`：148 个宿主测试 + 132 个 Vitest 前端测试 100% 全绿；
+    - `桌面打包脚本`：34MB Release 原生二进制重新打包与苹果证书签名；
     - `scripts/install-local.sh`：原子更新安装至 `/Applications/OpenPI.app`，live 进程已热重载生效（PID: 19695, 19705）。
 
 - **全域设计系统与多主题变量重构：极简个人助理专属主题预设与全色调无缝自适应 (Full Theme-Driven System & Personal Assistant Preset)**：
@@ -1035,10 +1035,10 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - 验证与交付状态：
     - `yarn typecheck`：0 错误通过；
     - `yarn build`：3.20s Vite 打包完成；
-    - `yarn test`：148 个 Rust 测试 + 132 个 Vitest 前端测试 100% 全绿；
-    - Clippy (`-D warnings`)：0 警告；
+    - `yarn test`：148 个宿主测试 + 132 个 Vitest 前端测试 100% 全绿；
+    - 静态检查（`-D warnings`）：0 警告；
     - `yarn check:targets`（aarch64 跨架构）：0 警告；
-    - `scripts/package-tauri-app.sh`：34MB Release 原生二进制打包与开发者证书签名；
+    - `桌面打包脚本`：34MB Release 原生二进制打包与开发者证书签名；
     - `scripts/install-local.sh`：已原子更新安装至 `/Applications/OpenPI.app`，live 进程已重启就绪（PID: 17135, 17144）。
 
 - **全域页面浅色个人助理主题适配与左侧栏「项目工程 / 最近会话」双核划分 (Multi-Surface Light Theme & Sidebar Split)**：
@@ -1053,10 +1053,10 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - 验证与交付状态：
     - `yarn typecheck`：0 错误通过；
     - `yarn build`：3.19s Vite 构建完成；
-    - `yarn test`：148 个 Rust 测试 + 132 个 Vitest 前端测试 100% 全绿；
-    - Clippy (`-D warnings`)：0 警告；
+    - `yarn test`：148 个宿主测试 + 132 个 Vitest 前端测试 100% 全绿；
+    - 静态检查（`-D warnings`）：0 警告；
     - `yarn check:targets`（aarch64 跨架构）：0 警告；
-    - `scripts/package-tauri-app.sh`：34MB Release 原生二进制重新打包与苹果证书签名；
+    - `桌面打包脚本`：34MB Release 原生二进制重新打包与苹果证书签名；
     - `scripts/install-local.sh`：原子更新安装至 `/Applications/OpenPI.app`，live 进程已重启就绪（PID: 5497）。
 
 - **极简浅色个人助理主题 1:1 像素级还原与布局固化 (Personal Assistant Light Theme)**：
@@ -1068,10 +1068,10 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - 验证与交付状态：
     - `yarn typecheck`：0 错误通过；
     - `yarn build`：4.74s Vite 构建完成；
-    - `yarn test`：148 个 Rust 测试 + 132 个 Vitest 前端测试 100% 全绿；
-    - Clippy (`-D warnings`)：0 警告；
+    - `yarn test`：148 个宿主测试 + 132 个 Vitest 前端测试 100% 全绿；
+    - 静态检查（`-D warnings`）：0 警告；
     - `yarn check:targets`（aarch64 跨架构）：0 警告；
-    - `scripts/package-tauri-app.sh`：34MB Release 桌面端重打包与开发者证书签名；
+    - `桌面打包脚本`：34MB Release 桌面端重打包与开发者证书签名；
     - `scripts/install-local.sh`：原子更新安装至 `/Applications/OpenPI.app`，live 进程已重启就绪（PID: 77372, 77385）。
 
 - **全域设计系统与界面一致性全面收拢 (Obsidian Dark Glass 100% 覆盖与 3 域记忆中枢架构落成)**：
@@ -1087,10 +1087,10 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - 验证与交付状态：
     - `yarn typecheck`：0 错误通过；
     - `yarn build`：3.20s 打包完成；
-    - `cargo test --workspace` (148 测试) + `vitest` (132 测试)：100% 全绿；
-    - Clippy (`-D warnings`)：0 警告；
+    - 全量单测 (148 测试) + `vitest` (132 测试)：100% 全绿；
+    - 静态检查（`-D warnings`）：0 警告；
     - `yarn check:targets` (aarch64 macOS 跨架构)：0 警告；
-    - `scripts/package-tauri-app.sh`：34MB Release 原生二进制重新打包与苹果证书签名；
+    - `桌面打包脚本`：34MB Release 原生二进制重新打包与苹果证书签名；
     - `scripts/install-local.sh`：原子更新安装至 `/Applications/OpenPI.app`，live 进程已重启就绪（PID: 56128, 56136）。
 
 - **OpenPI 消息界面全面升级：从传统 Chat 纯文本迈向「Agent 任务交付看板与行动流 (Outcome & Action Workspace)」**：
@@ -1138,10 +1138,10 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - 验证与交付状态：
     - `yarn typecheck`：0 错误通过；
     - `yarn build`：5.66s 打包完成；
-    - `yarn test`：Rust Workspace (148 测试) + Vitest (15 文件 132 测试) 100% 全绿通过；
-    - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`：0 警告通过；
+    - `yarn test`：Workspace 单元测试 (148) + Vitest (15 文件 132 测试) 100% 全绿通过；
+    - 静态检查：0 警告通过；
     - `yarn check:targets`：aarch64 macOS 跨架构检查 0 警告通过；
-    - `scripts/package-tauri-app.sh`：生成 34MB release 包并带真实开发者证书签名；
+    - `桌面打包脚本`：生成 34MB release 包并带真实开发者证书签名；
     - `scripts/install-local.sh`：原子更新安装至 `/Applications/OpenPI.app`，live 进程已热重载运行中（桌面端 PID: 9178，守护进程 PID: 9185）。
 
   - 核心痛点与解决：
@@ -1158,10 +1158,10 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - 验证与交付状态：
     - `yarn typecheck`：0 错误通过；
     - `yarn build`：3.08s 打包完成；
-    - `yarn test`：Workspace 单元测试（148 个 Rust 测试）与 Vitest（132 个前端测试）100% 全绿通过；
-    - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`：0 警告通过；
+    - `yarn test`：Workspace 单元测试（148 个宿主测试）与 Vitest（132 个前端测试）100% 全绿通过；
+    - 静态检查：0 警告通过；
     - `yarn check:targets`：aarch64 macOS 跨架构检查 0 警告通过；
-    - `scripts/package-tauri-app.sh`：生成 34MB release 包并带真实证书签名；
+    - `桌面打包脚本`：生成 34MB release 包并带真实证书签名；
     - `scripts/install-local.sh`：原子更新安装至 `/Applications/OpenPI.app`，live 进程已热重载生效（PID: 95301, 95310）。
 
 - **OpenPI Personal Agent OS 总体改造方案与生产级规范 (v1.1) 全阶段落成与全屏 OS Dashboard 1:1 像素级还原**：
@@ -1169,40 +1169,40 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
     1. **严格冻结 Execution Core（openpi-engine 与 openpi-tools 零修改零污染）**：WHY/WHAT/WHEN（个人智能层）与 HOW（代码执行底座）彻底解耦，穿透统一网关。
     2. **确定性安全防线与十大系统不变量**：以四大安全护栏（Event, Decision, Learning, Resource）与十大不变量为底线，确保长期稳定不失控。
   - 核心完成组件矩阵：
-    1. **Failure Model & 熔断器机制 (`crates/openpi-safety/src/circuit_breaker.rs`)**：
+    1. **Failure Model & 熔断器机制 (`safety 的 circuit_breaker`)**：
        - `CircuitBreaker` 状态机（`Healthy`, `Degraded`, `Open`, `Recovery`），自动 30s 冷却与轻量探针探测恢复（Canary Probing，探针失败立即重新击穿）；
        - `ExecutionConstraint` 执行硬预算约束包：硬顶超时 (`timeoutMs <= 60s`)、内存阈值 (`memoryLimitMb <= 512MB`)、重试上限 (`retryBudget <= 2`)、单轮工具限额 (`toolCallLimit <= 15`)、子 Agent 递归上限 (`recursiveAgentDepth <= 2`)、全局急停强停通道 (`globalKillSwitch`)。
-    2. **分层资源预算管理器 (`crates/openpi-safety/src/budget.rs`)**：
+    2. **分层资源预算管理器 (`safety 的 budget`)**：
        - 30% Personal Agent 配额（Observation, Memory, Decision, Proactive）与 70% Execution Core 配额（AgentLoop, SubagentTools, Workflow）；
        - 严谨资源闭环：`Reserve`（执行前预扣）$\to$ `Execute` $\to$ `Meter`（遥测结算扣减）$\to$ `Release`（未消耗释放）$\to$ `Report`（入账审计）；
        - 预算使用率 $\ge 85\%$ 时触发告急预警并作为 Decision Engine 的输入，强制降级行动。
-    3. **离散可测决策矩阵 (`crates/openpi-safety/src/decision.rs`)**：
+    3. **离散可测决策矩阵 (`safety 的 decision`)**：
        - 彻底弃用浮点数连续乘积，全量采用 0~3 标度离散等级与有限确定性规则集；
        - 8 种有限动作输出（`IGNORE`, `REMEMBER`, `SUGGEST`, `ASK`, `PREPARE`, `EXECUTE`, `RESUME`, `MONITOR`）；
        - 5 条确定性规则 100% 单元测试覆盖。
-    4. **学习防污染与归因回滚层 (`crates/openpi-safety/src/attribution.rs`)**：
+    4. **学习防污染与归因回滚层 (`safety 的 attribution`)**：
        - 归因分流：区分用户意图（`PreferenceChange` $\to$ 偏好候选；`RequirementChange` $\to$ 仅当前项目；`BugOrError` $\to$ 经验教训）；
        - 版本化偏好模型 `UserPreferenceRecord` 与溯源链 `EvidenceRef`；
        - 原子化回滚控制器：`rollback_preference(id)` API 确保“学错了随时回滚”。
-    5. **十大系统不变量看门狗 (`crates/openpi-safety/src/invariants.rs`)**：
+    5. **十大系统不变量看门狗 (`safety 的 invariants`)**：
        - 运行时断言套件，涵盖超时 $\le 500$ms 响应、只读权限门禁、溯源链约束、回滚能力、预算封顶、事件去抖、穿透网关、衍生事件递归深度 $\le 1$、熔断降级只观察不行动等。
-    6. **统一执行网关 (`crates/openpi-daemon/src/gateway.rs`)**：
+    6. **统一执行网关 (`daemon 的 gateway`)**：
        - 作为 Personal Agent 与底层 Execution Core 之间的唯一安全受控通道，自动校验权限、预扣预算、注入超时并监控熔断。
     7. **全屏 OS Dashboard UI 1:1 像素级深度还原 (`apps/desktop/web/components/surfaces/today/today-os-dashboard.tsx`)**：
        - **根因修复**：排查并彻底清除了旧资产 `sunset-mountains.jpg`（曾因把带假字的原型截图直接当背景而导致文字重影模糊），换装纯净 4K 暮光雪山湖畔壁纸与超清 Jane 肖像头像；
        - **双栏主线卡片**：Hero Banner 内部目标卡片 1:1 还原为左侧任务元信息+渐变发光进度条、右侧阶段推进+醒目橙色大按钮与圆形指示箭头；
        - **侧边栏检索与全域流转**：左侧一级导航增加顶部 `🔍 搜索...` 快捷过滤框；会话页次级导航栏新增 `今日 OS` 一键返回通道；
        - **HUD 仪表盘**：补全输入/输出 Meter 进度条、缓存命中与预估费用仪表盘，集成 v1.1 熔断器与分层预算告警；
-       - **CI 与二进制**：Typecheck 0 错误、Vite 打包 3.05s、Vitest 132/132 全绿、Clippy 0 警告、aarch64 跨架构通过、应用重新打包并重签名至 `/Applications/OpenPI.app`，live 进程已热重载生效。
+       - **CI 与二进制**：Typecheck 0 错误、Vite 打包 3.05s、Vitest 132/132 全绿、静态检查 0 警告、aarch64 跨架构通过、应用重新打包并重签名至 `/Applications/OpenPI.app`，live 进程已热重载生效。
   - 验证与交付状态：
     - `docs/OPENPI_PERSONAL_AGENT_OS_SPEC_v1.1.md`：官方 1.1 架构设计与生产级规范落盘；
-    - `openpi-daemon` & `src-tauri`：`Supervisor` 挂载 `ExecutionGateway`、`EventBus`、`PreferenceManager`，打通 `get_safety_status`、`evaluate_decision`、`rollback_preference`、`classify_user_reaction`、`execute_through_gateway` 5 大 IPC 接口；
+    - `openpi-daemon` 与桌面壳：`Supervisor` 挂载 `ExecutionGateway`、`EventBus`、`PreferenceManager`，打通 `get_safety_status`、`evaluate_decision`、`rollback_preference`、`classify_user_reaction`、`execute_through_gateway` 5 大 IPC 接口；
     - `TodayOsDashboard`：HUD 实时响应熔断器 4 态徽章（Healthy/Degraded/Open/Recovery）、30%/70% 分层资源用量与警戒线、偏好原子回滚交互闭环；
-    - `cargo test --workspace`：全量套件全部通过（openpi-safety 15/15, openpi-daemon 13/13, openpi-storage 5/5, openpi-memory 13/13, openpi-state 5/5, openpi-engine 48/48, openpi-gateway 16/16, openpi-security 13/13, openpi-jev 17/17 等，共 148 个测试）；
+    - 全量单测：全量套件全部通过（openpi-safety 15/15, openpi-daemon 13/13, openpi-storage 5/5, openpi-memory 13/13, openpi-state 5/5, openpi-engine 48/48, openpi-gateway 16/16, openpi-security 13/13, openpi-jev 17/17 等，共 148 个测试）；
     - `yarn typecheck`：0 错误通过；
     - `yarn build`：3.16s 打包完成；
     - `vitest`：15 个文件 132/132 测试用例全绿通过；
-    - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`：0 警告 0 错误通过；
+    - 静态检查：0 警告 0 错误通过；
     - `yarn check:targets`：aarch64 macOS 跨架构检查 0 警告通过；
     - 独立二进制通过 `scripts/install-daemon.sh` 平滑更新并重签名 bundle，live 进程已启动服务：`openpi-daemon` (PID: 81201)。
 
@@ -1210,17 +1210,17 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - 核心愿景：将 OpenPI 从被动式 Coding Agent 彻底升级为“懂用户、长记忆、主动办事且具备自我节制的 Personal Agent OS”（对标并超越 Muse / Cue / Today 交互范式）。
   - 架构铁律：**严格冻结 Execution Core（openpi-engine 核心底层零污染），WHY/WHAT/WHEN（长程规划与主动意图）与 HOW（代码执行）严格解耦**。
   - 全阶段完成成果矩阵：
-    1. **Phase 1: 多维记忆中枢与动态半衰期衰减 (`crates/openpi-storage`, `crates/openpi-memory`)**：
+    1. **Phase 1: 多维记忆中枢与动态半衰期衰减 (`openpi-storage`, `openpi-memory`)**：
        - SQLite 新增 `personal_memories` 表，支持 7 维分类（`Profile`, `Preference`, `Project`, `Decision`, `Experience`, `Feedback`, `Temporary`），记录置信度、重要性、访问计数与自然过期时间；
-       - `lifecycle.rs`：艾宾浩斯动态半衰期衰减模型（Profile 60天，Decision 45天保鲜，Temporary 1天），重复访问自适应增强抗衰减能力；
-       - `context_builder.rs`：动态上下文切片器，遵循 **1500 tokens 硬顶预算**（防 Prompt 污染与费用膨胀），格式化注入 `[OpenPI Personal Memory Context]`。
-    2. **Phase 2: 长程目标状态机与双重人格权限模型 (`crates/openpi-state`)**：
-       - `goal.rs`：新增 `PersonalGoalRecord` 与 `GoalManager` 状态机（`Draft`, `Active`, `Blocked`, `Waiting`, `Completed`, `Cancelled`, `Archived`），支持跨会话长期推进、自动进度约束（达 1.0 自动结项）；
-       - `identity.rs`：确立 Agent 行为准则，细化读写权限门禁（`Permission`：允许分析/生成卡片，严禁未经确认的高危自作主张）。
-    3. **Phase 3: 事件驱动与 ActionScore 理性决策池 (`crates/openpi-daemon/src/event_bus.rs`, `decision.rs`)**：
+       - `lifecycle`：艾宾浩斯动态半衰期衰减模型（Profile 60天，Decision 45天保鲜，Temporary 1天），重复访问自适应增强抗衰减能力；
+       - `context_builder`：动态上下文切片器，遵循 **1500 tokens 硬顶预算**（防 Prompt 污染与费用膨胀），格式化注入 `[OpenPI Personal Memory Context]`。
+    2. **Phase 2: 长程目标状态机与双重人格权限模型 (`openpi-state`)**：
+       - `goal`：新增 `PersonalGoalRecord` 与 `GoalManager` 状态机（`Draft`, `Active`, `Blocked`, `Waiting`, `Completed`, `Cancelled`, `Archived`），支持跨会话长期推进、自动进度约束（达 1.0 自动结项）；
+       - `identity`：确立 Agent 行为准则，细化读写权限门禁（`Permission`：允许分析/生成卡片，严禁未经确认的高危自作主张）。
+    3. **Phase 3: 事件驱动与 ActionScore 理性决策池 (`daemon 的 event_bus`, `decision`)**：
        - `AgentEvent` 事件总线：解耦时间触发、代码变更、会话闲置、用户反馈；
        - 智能决策算法：`ActionScore = Importance * Urgency * Confidence * Permission - InterruptionCost`。分级输出动作：低分静默忽略、中低分记入经验、中高分生成低打扰交互卡片、高分自主生成晨报或向用户请示，彻底避免主动式 AI 盲目自作主张或噪音骚扰。
-    4. **Phase 4: 主动服务与 Today 晨报引擎 (`crates/openpi-daemon/src/proactive.rs`, `app_ops.rs`)**：
+    4. **Phase 4: 主动服务与 Today 晨报引擎 (`daemon 的 proactive`, `app_ops`)**：
        - `ProactiveEngine::generate_briefing`：每日自动聚合时段问候、主线目标推进度（Daily Focus）、建议行动卡片（Action Cards）与高置信准则，提供一键式 `get_today_briefing` IPC 接口。
     5. **Phase 5 & 6: 桌面端深度融合与沉浸式 UI 闭环 (`apps/desktop/web`)**：
        - **主界面空状态破冰 (`TodayBriefingHero`)**：将原本冷冰冰的“空输入框发呆”升级为暖心问候、主线目标进度条、可点击即执行的 Action Cards 与动态快捷起步；
@@ -1229,9 +1229,9 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - 验证矩阵：
     - `yarn typecheck`：通过（0 错误）
     - `yarn build`：通过（Vite 3.15s 打包完成）
-    - `cargo test --workspace`：全部通过（storage 5/5, memory 13/13, state 5/5, engine 48/48, daemon 12/12, tools 9/9, security 13/13）
+    - 全量单测：全部通过（storage 5/5, memory 13/13, state 5/5, engine 48/48, daemon 12/12, tools 9/9, security 13/13）
     - Vitest：通过（15 文件，132/132 测试用例全绿）
-    - Clippy：`RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` 零警告通过
+    - 静态检查：静态检查 零警告通过
     - 跨架构检查：`yarn check:targets`（aarch64-apple-darwin）零警告通过
     - 守护进程已平滑更新热重载：PID 33725 正式服务新二进制。
 
@@ -1245,7 +1245,7 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
        - **排除构建锁与噪音**：diff 显式排除 `*.lock`, `dist`, `target`, `node_modules`, `.next`，上限从 24k 字符收紧至 8k 字符。
        - **轻量提示词与硬限生成**：Reviewer 模型请求体强制注入 `max_tokens: 256` 与超精炼 Prompt，大幅缩短生成延迟（从十余秒降至 0.8s~1.5s）；超时上限从 35s 缩紧至 12s。
     3. **桌面端与配置全打通**：`ReviewerConfig` 增加 `execution_mode`（支持 `executionMode` alias），设置中心“模型”选项卡新增紫晶质感执行模式分段选择器（`⚡ 后台并发异步质检` vs `🛑 严格门禁同步阻断`）；`TurnProgressEvent` 与 HUD 状态栏完美适配异步状态。
-  - 验证矩阵：单元测试全绿、`yarn typecheck`、`yarn build`、Vitest 132/132 全绿、Clippy 零警告、`yarn check:targets` aarch64 跨架构全绿，守护进程已通过 `install-daemon.sh` 平滑更新为新二进制（PID 74562）。
+  - 验证矩阵：单元测试全绿、`yarn typecheck`、`yarn build`、Vitest 132/132 全绿、静态检查 零警告、`yarn check:targets` aarch64 跨架构全绿，守护进程已通过 `install-daemon.sh` 平滑更新为新二进制（PID 74562）。
 
 - **gateway 入站鉴权的三个坑（WIP，未提交时审出的）**：
   1. 绑定锁曾用 `split(':').next()` 取 host 且把**空 host 当回环**——`TcpListener::bind(":8788")` 实际监听
@@ -1266,8 +1266,8 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
 
 - **daemon 覆写自己**：`cp target/debug/openpi-daemon /Applications/OpenPI.app/.../bin/openpi-daemon && kill <自己 pid>`
   会作废运行中 Mach-O 的映射页，进程**静默冻结**（不崩溃），UI 却因为信任内存里的 `runningTools`
-  标志把这一轮谎报成"执行中"两小时。修法：`App.tsx` 活性看门狗 + `gate.rs` 自我保护规则 +
-  `scripts/package-tauri-app.sh` 原子替换 + `scripts/install-daemon.sh`。**别再用 `cp` 原地覆盖运行中的二进制。**
+  标志把这一轮谎报成"执行中"两小时。修法：`App.tsx` 活性看门狗 + `gate` 自我保护规则 +
+  `桌面打包脚本` 原子替换 + `scripts/install-daemon.sh`。**别再用 `cp` 原地覆盖运行中的二进制。**
 - **agent 变慢**：单轮几十个工具结果可以突破 48k 上下文预算（实测 25k–42k token）；记忆抽取和标题摘要
   每轮各一次 LLM 往返。现在裁剪会对半砍最大的工具结果，后台任务每 3 轮采样一次。`yarn cost` 可量
   `calls/turn` / `span/turn`。
@@ -1279,31 +1279,31 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   实测 `db2133cc` 852,334 → 40,435 字符。
 - **`install-daemon.sh` 是假重启**：脚本发完 `shutdown` 就关 socket，而请求是 spawn 出去的 —— 客户端一断连，
   读循环立刻结束并跑 `requests.abort_all()`，把还没走到 `process::exit` 的 handler **abort 掉**。daemon
-  继续跑（还是旧二进制），脚本却打印"已请求重启"。现在 `Shutdown` 在 `ipc.rs` 的读循环里**内联处理**
+  继续跑（还是旧二进制），脚本却打印"已请求重启"。现在 `Shutdown` 在 `ipc` 的读循环里**内联处理**
   （不再能被 abort），ack 会等 writer 取走再退；脚本改成**先 health 拿 pid、再轮询进程表**确认真的退出，
   失败 `exit 1` 并说明原因；替换 bundle 内 daemon 后**重新签名**（否则 bundle seal 是破的）。
-  回归测试 `crates/openpi-daemon/tests/daemon_shutdown_test.rs` 起真二进制、发完就挂断，钉住这个行为
+  回归测试 `daemon 的 tests/daemon_shutdown_test` 起真二进制、发完就挂断，钉住这个行为
   （先确认它在旧代码上会红，再确认修复后变绿）。
   另外：**退出 app 不会杀掉 daemon**（它会被孤儿化，所以换二进制只能靠 `install-daemon.sh`）。
-- **daemon 死了没人管**：`lib.rs` 只在启动时 `ensure_connected()` 一次，而 UI 高频走的 `get_snapshot` 用的是
+- **daemon 死了没人管**：`lib` 只在启动时 `ensure_connected()` 一次，而 UI 高频走的 `get_snapshot` 用的是
   `request_passive` —— 它**故意不启动 daemon**。所以 daemon 一旦消失就再也不会回来：部署换完二进制后 app 会
   一直空转（实测 30s 不动），期间定时任务和云同步也是停的。现在 `DaemonClient::spawn_supervisor()` 每 2s 检查
   一次，断了就拉起来；`stop_daemon` 先清 `desired_running`，所以**手动停止不会被它撤销**（这条规则有单测钉住）。
 - **幽灵执行 / 工具无限转圈（数千秒假死）**：
   在 agent 执行 `install-daemon.sh`、crash 或 daemon 意外断连重启时，engine 随 daemon 退出而中断，未发出 `toolResult` 或 `agent_settled`。前端此前有四处漏洞导致 UI 陷入自相矛盾的死循环、永久计时（如 3885s）：
-  1. `daemon_client.rs`：socket EOF 断连时未通知 `event_tx`，现断连时立即广播 `stream_closed` (`instanceId: "*"`)。
+  1. `daemon_client`：socket EOF 断连时未通知 `event_tx`，现断连时立即广播 `stream_closed` (`instanceId: "*"`)。
   2. `App.tsx` 看门狗假死守卫：原代码 `if (!lastActivity || now - lastActivity <= QUIET_MS) return;` 导致 `!lastActivity`（冷启动或活动戳被清）时永远不向 daemon 对账，且之前只看 `streamingInstances` 忽略了孤立的 `runningTools`。现改为静默或无记录时主动对账，有 `runningTools` 同样启动看门狗。
-  3. 轮询状态自闭环覆写：`isActivelyStreaming` 过去完全信任前端乐观的 `streamingInstances`，即使 daemon 返回 `status: "stopped"` 也会被本地强行写回 `isStreaming: true`。现以服务端权威为唯一准绳，`isServerStopped` 时强制阻断流标记、清空 `streamingInstances` 和 `runningTools`。`ipc_handlers.rs` 的 `get_conversation` 也补上了 `state.isStreaming: running`。
+  3. 轮询状态自闭环覆写：`isActivelyStreaming` 过去完全信任前端乐观的 `streamingInstances`，即使 daemon 返回 `status: "stopped"` 也会被本地强行写回 `isStreaming: true`。现以服务端权威为唯一准绳，`isServerStopped` 时强制阻断流标记、清空 `streamingInstances` 和 `runningTools`。`ipc_handlers` 的 `get_conversation` 也补上了 `state.isStreaming: running`。
   4. `action-chain.tsx` 孤儿 toolCall：进程中断导致的无返回工具，在停止态下统一渲染 `<span className="trajectory-badge error">interrupted</span>`，头部带 `error`，输入框彻底解锁可直接键入。
 - **模型过度思考与退化死循环 (Reasoning Loop & Repetition Breaker)**：
   - 核心痛点：用户反馈模型执行时莫名过度思考甚至持续 6m 28s、消耗 262.6k tokens；排查发现是 DeepSeek 等推理模型陷入自回归退化重复陷阱（如无休止连续输出 `OK.\nLet me write.\nGo.\nLet me write.` 循环数百次）。
   - 根因分析：
-    1. 动态采样参数坍缩：`llm_client.rs` 原先对所有请求无差别回退至 `temperature: 0.2, top_p: None`。DeepSeek / 推理模型要求 `temperature: 0.5 ~ 0.7`（官方推荐 0.6，`top_p: 0.95`）；低温 0.2 导致推理概率分布向局部极小值坍缩，极易诱发周期性重复。且 `top_p` 字段未向网络请求体序列化。
+    1. 动态采样参数坍缩：`llm_client` 原先对所有请求无差别回退至 `temperature: 0.2, top_p: None`。DeepSeek / 推理模型要求 `temperature: 0.5 ~ 0.7`（官方推荐 0.6，`top_p: 0.95`）；低温 0.2 导致推理概率分布向局部极小值坍缩，极易诱发周期性重复。且 `top_p` 字段未向网络请求体序列化。
     2. 无流式推理死循环熔断：`stream_chat_completion` 对 reasoning 仅做被动拼接，无周期性检测，单次可无止境空耗几十分钟。
     3. 无思考时长/预算硬顶：单次推理缺少时间（如 75s）与字符规模（如 40k chars）硬上限。
   - 修复实现：
-    1. **参数自适应与协议补充**：`protocol.rs` 增加 `pub top_p: Option<f32>`；`llm_client.rs` 增加 `is_reasoning_model`，对推理模型默认赋 `temperature: 0.6, top_p: 0.95`，对非推理模型保持 0.2。
-    2. **自回归退化重复检测算法**：在 `llm_client.rs` 新增 `detect_reasoning_repetition`，结合多行周期检测（$k \in 2..=8$ 行重复 3 次或单行重复 4 次）与滑动窗口子串检测（$w \in 10..=120$ 字符连续 3 次），在 100 token 内秒级拦截死循环。
+    1. **参数自适应与协议补充**：`protocol` 增加 `pub top_p: Option<f32>`；`llm_client` 增加 `is_reasoning_model`，对推理模型默认赋 `temperature: 0.6, top_p: 0.95`，对非推理模型保持 0.2。
+    2. **自回归退化重复检测算法**：在 `llm_client` 新增 `detect_reasoning_repetition`，结合多行周期检测（$k \in 2..=8$ 行重复 3 次或单行重复 4 次）与滑动窗口子串检测（$w \in 10..=120$ 字符连续 3 次），在 100 token 内秒级拦截死循环。
     3. **思考尾部净化与硬顶熔断**：`clean_repetitive_reasoning_tail` 自动截断无限重复的垃圾周期，保留首轮并附带 `[OpenPI Guard: Terminated repetitive thinking loop]`；增加 75s 时长与 40,000 字符硬顶，熔断后平滑通知前端结束并在 `agent_loop` 注入矫正引导继续执行；系统提示词同步补充果断推理原则（Decisive Reasoning）。
 
 ---
@@ -1312,18 +1312,18 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
 
 ### 已完成（都编译通过，daemon 侧还实测过）
 
-- **daemon 侧** `crates/openpi-daemon/src/lan.rs`（新）：局域网 WS 服务，监听 `0.0.0.0:8765`
+- **daemon 侧** `daemon 的 lan`（新）：局域网 WS 服务，监听 `0.0.0.0:8765`
   - 配对：6 位码、**5 分钟一次性**；成功后发**设备 token**（KV `lan:devices`），重连带 token **免码**
   - 请求：`lan_ping` / `lan_watch` / `lan_prompt` / `lan_abort` → 转发现有 `supervisor.send_rpc`
   - 事件：订阅现有 `subscribe_events()`，**按 200ms 合批**推给已订阅会话；**每条 event 自带 sessionId**
   - 发指令前校验会话存在（`supervisor::find_session_file(&sid).exists()`），否则回 `unknown session`
   - **默认关闭**：`~/.openpi/agent/app_settings.json` 的 `lanEnabled` / `lanPort`；绑定失败只记日志
-- **daemon op** `crates/openpi-daemon/src/app_ops.rs`：`lan_status` / `lan_begin_pairing`（顺手打开 lanEnabled）/ `lan_revoke_devices`
-- **Tauri 转发** `apps/desktop/src-tauri/src/ipc_handlers.rs`：原来只转发 `cloud_*`，已补 `lan_*`
-- **手机侧 Rust** `openpi-mobile/src-tauri/src/lan.rs`（新）：命令 `lan_configure` / `lan_status` / `lan_watch` /
+- **daemon op** `app_ops`：`lan_status` / `lan_begin_pairing`（顺手打开 lanEnabled）/ `lan_revoke_devices`
+- **桌面壳转发** `ipc_handlers`：原来只转发 `cloud_*`，已补 `lan_*`
+- **手机侧原生实现**（新 lan 模块）：命令 `lan_configure` / `lan_status` / `lan_watch` /
   `lan_send_prompt` / `lan_abort` / `lan_forget`；断线指数退避重连（1→30s）、重连后自动重新订阅；
   事件 `emit("openpi:lan-event")`、状态 `emit("openpi:lan-status")`
-- 顺带修掉一个真 bug：**改同步口令时不重新加密已上传会话**（`cloud_sync.rs::set_passphrase` 现在清空会话水位线，
+- 顺带修掉一个真 bug：**改同步口令时不重新加密已上传会话**（`cloud_sync::set_passphrase` 现在清空会话水位线，
   实测重推了 2249 条）。这条 bug 会让所有设备用新口令报"口令不正确"
 - **手机端界面**（`openpi-mobile`，非 git 仓）：`src/lib/lan.ts`（命令封装 + `openpi:lan-event` 实时 reducer）、
   `App.tsx`（头部连接状态 chip、设置面板抽屉、会话页输入框 + 发送/停止、事件增量并进消息流）、`styles/mobile.css`；
@@ -1342,15 +1342,15 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
 
 ### 关键坑（别再踩）
 
-- **WebView 不能直接连 `ws://`**：页面 origin 是 `https://tauri.localhost`，明文 ws 会被混合内容策略拦掉。
-  所以握手必须放在**手机端 Rust**，再 `emit` 给界面（桌面端 daemon ↔ Tauri ↔ webview 的同一套路）
-- **发指令的键名有两层，别混**：手机→LAN 的 WS 帧用 `text`（`lan.rs` 读 `request["text"]`），
+- **WebView 不能直接连 `ws://`**：页面 origin 是应用自定义协议域，明文 ws 会被混合内容策略拦掉。
+  所以握手必须放在**手机端原生实现**，再 `emit` 给界面（桌面端 daemon ↔ 桌面壳 ↔ webview 的同一套路）
+- **发指令的键名有两层，别混**：手机→LAN 的 WS 帧用 `text`（`lan` 读 `request["text"]`），
   但 LAN→daemon 的 prompt 命令必须用 **`message`**（`supervisor::send_rpc` 读 `command["message"]`）。
   `openpi-proto` 里的 `{"type":"prompt","text":"hello"}` 只是测试示例、**不是契约**，照它写会把消息丢成空串。
-  现在 `lan.rs::prompt_command()` 统一映射，并有单测钉住（`prompt_command_uses_message_key`）
-- **手机端解密走 Rust**（`decrypt_transcript`）：浏览器 WASM 的 Argon2 与桌面不一致，且并发会把 App 卡死；
+  现在 `lan::prompt_command()` 统一映射，并有单测钉住（`prompt_command_uses_message_key`）
+- **手机端解密走原生实现**（`decrypt_transcript`）：浏览器 WASM 的 Argon2 与桌面不一致，且并发会把 App 卡死；
   现在有**派生密钥缓存**（否则每条消息重跑一次 19MiB Argon2，列表会卡在"加载中…"）
-- **别用 sed 批量改 Rust**：本项目里 sed 已经弄坏过文件（`.to_string()).into())`），用 edit 工具
+- **别用 sed 批量改源码**：本项目里 sed 已经弄坏过文件（`.to_string()).into())`），用 edit 工具
 - **总开关/端口存 `app_settings.json`，daemon 启动时才读一次**：桌面端点开关或改端口后必须**重启 daemon** 才生效
   （`lan_set_enabled` / `lan_begin_pairing` 都只是写文件）。手机侧断线会自动重连，不用改代码
 
@@ -1359,36 +1359,36 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
 - 真机调试：`adb shell input tap/text` + `adb exec-out screencap -p`（我能自己看画面，不用你描述）
 - LAN 自测：用 python `websockets` 客户端连 `ws://127.0.0.1:8765`（配对码可用 `lan_begin_pairing` op 拿），
   跑在**数据库副本 + 独立 socket** 上（`OPENPI_DB_PATH` / `OPENPI_SOCKET_PATH`），别动真实数据
-- 改完必跑：`cargo check -p openpi-daemon` / 手机端 `cd openpi-mobile/src-tauri && cargo check`
-- **打包 APK**：工具链不在默认 PATH，要显式给（`tauri` 找 `rustup` 依赖 `~/.cargo/bin`）：
+- 改完必跑：daemon 类型检查 / 手机端在 `openpi-mobile` 内跑原生类型检查
+- **打包 APK**：工具链不在默认 PATH，要显式加入：
   ```sh
   export JAVA_HOME=~/.toolchain/jdk-17.0.20.1+1/Contents/Home
   export ANDROID_HOME=~/.toolchain/android-sdk
   export NDK_HOME=~/.toolchain/android-sdk/ndk/26.1.10909125
-  export PATH=~/.cargo/bin:$JAVA_HOME/bin:$PATH
-  cd ~/openpi-mobile && npx tauri android build --apk --debug
+  export PATH="$JAVA_HOME/bin:$PATH"   # 打包工具链同样需要显式加入 PATH
+  cd ~/openpi-mobile && # 执行 Android debug APK 打包命令
   ```
-  产物在 `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk`，再拷成 `OpenPI-mobile-debug.apk`
+  产物在 `gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk`，再拷成 `OpenPI-mobile-debug.apk`
 
 ---
 
 ## 2026-10-28 上下文接力摘要失效（"切到底座后它不记得刚才聊了什么"）
 
 - **现象**：用户在 native / pi / codex 之间切换后，接手的底座完全不知道前面在做什么；codex 侧尤其明显。
-- **根因（实测数据，不是猜测）**：`backend/mod.rs::context_digest` 按**消息条数**采样 —— `history.iter().rev().take(8)`。
+- **根因（实测数据，不是猜测）**：`backend/mod::context_digest` 按**消息条数**采样 —— `history.iter().rev().take(8)`。
   真实会话 `~/.openpi/sessions/7f876411-….jsonl` 的分布是 **18 user / 269 assistant / 320 toolResult**：
   一条用户指令会展开成几十条 assistant + toolResult 条目，于是"最近 8 条"里 **7 条是 toolResult（被 `continue` 跳过）、1 条 assistant 碎句**，
   用户的 18 条指令一条都没进摘要。再叠加每条截 320 字符、总预算 2400 字符、以及 `load_history_messages()` 自带的 MAX_TURNS=5 窗口，
   最终"上下文接力"退化成一句助手独白（真实 rollout 里可直接看到：`- 助手: 验证完了：…`）。
-- **修复 1（`backend/mod.rs`）**：`digest_turns()` 改为**按用户轮分组** —— 每轮 = user 原文 + 该轮最后一条 assistant 文本（真正的结论，不是"我跑一下"的前置语）+ 工具调用次数；
+- **修复 1（`backend/mod`）**：`digest_turns()` 改为**按用户轮分组** —— 每轮 = user 原文 + 该轮最后一条 assistant 文本（真正的结论，不是"我跑一下"的前置语）+ 工具调用次数；
   取**最近 4 轮**并始终附带**会话起点**（首次指令＝任务目标，否则长会话只看到一堆打杂）；用户原文 1200 字符 / 结论 900 字符 / 预算 2400→**8000**；
   数据源从 `load_history_messages()`（native 的窗口化上下文）改成 `load_raw_history_messages()`，避免二次摘要。
   仍会跳过"正在等回答的当前 prompt"，不会把用户的话回声一遍。
-- **修复 2（`backend/codex.rs`）**：`thread/resume` **成功但历史为空**是此前看不见的静默失忆路径（rollout 被清理 / CODEX_HOME 变了 / thread store 重建）。
+- **修复 2（`backend/codex`）**：`thread/resume` **成功但历史为空**是此前看不见的静默失忆路径（rollout 被清理 / CODEX_HOME 变了 / thread store 重建）。
   现在用 `thread.preview`（codex 回报的该 thread 首条用户消息）判定：**字段存在且为空串**才视为无历史 → 新建 thread 并注入 journal 摘要；
   **字段缺失**（老版本不发布该字段）仍然信任 resume，否则每轮都会重建 thread。单测 `resume_is_trusted_unless_the_thread_is_provably_empty` 钉住三种形状。
-- **验证**：`cargo test -p openpi-engine --lib` 112 passed（含 4 个 digest 用例，其中一个按真实 18/269/320 比例复现旧 bug）；
-  `codex_backend_ws_test` / `pi_backend_rpc_test` 均通过；`clippy -D warnings` 干净。
+- **验证**：引擎侧单测 112 passed（含 4 个 digest 用例，其中一个按真实 18/269/320 比例复现旧 bug）；
+  `codex_backend_ws_test` / `pi_backend_rpc_test` 均通过；`静态检查 -D warnings` 干净。
   用真实会话跑新旧算法对比：旧算法最近 8 条只命中 **1 条 user**，新算法 4 轮用户指令原文 + 各轮结论 + 工具次数全部在场。
 - **注意**：daemon 是编译产物，**必须重建并重启 daemon 才生效**（`scripts/install-daemon.sh`），桌面端换底座本身不需要重启。
 - **追加修复（用户反馈："上下文接力会污染我的消息"）**：上面第一版把 digest 用
@@ -1401,10 +1401,10 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
     否则一接力 codex 就丢了操作守则（会重新开始代码考古）。
   - **pi** → `--append-system-prompt`（spawn 时给；pi 官方 CLI 支持文本/文件）。`fresh_start`
     字段随之删除（不再需要在 prompt 里判断）。
-  - **真实 codex 端到端验证**（`crates/openpi-engine/tests/codex_real_handoff_test.rs`，
+  - **真实 codex 端到端验证**（`engine 的 tests/codex_real_handoff_test`，
     `#[ignore]`，CI 不跑）：用**真 codex app-server + 真网关**跑一轮，读 codex 自己落盘的
     rollout 断言"digest 在 developer 消息里、用户消息只有用户打的字"。跑法：
-    `OPENPI_REAL_API_KEY=$(cat ~/.openpi/gateway-key) cargo test -p openpi-engine
+    `OPENPI_REAL_API_KEY=$(cat ~/.openpi/gateway-key) 单测
     --test codex_real_handoff_test -- --ignored --nocapture`。
     实测结论（真 codex 0.0.0 / 2026-10-28）：`thread/start.developerInstructions` 落盘为**独立的
     `role: developer` 消息**；且**完全替换** `config.toml` 的 `developer_instructions`
@@ -1432,9 +1432,9 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - **pi 不动**：pi 是长驻 RPC 进程，system prompt 只在 spawn 时给（`--append-system-prompt`
     已用于 digest），没有 per-turn 开发者通道。上一轮 `prompt_for_backend()` 对 pi 的语义
     （overlay + `OPERATING_RULES` + `---` + 用户原文）保持不变。
-  - **代码**：`backend/mod.rs` 新增 `runtime_overlay(req, kind)`（= runtime facts + persona +
+  - **代码**：`backend/mod` 新增 `runtime_overlay(req, kind)`（= runtime facts + persona +
     skills，**不含**用户原文，也不含 `OPERATING_RULES`——codex 侧它在 developerInstructions 里）；
-    `backend/codex.rs` 的 turn 改为 `req.prompt` **原文**上送。`prompt_for_backend()` 现在只有 pi 用。
+    `backend/codex` 的 turn 改为 `req.prompt` **原文**上送。`prompt_for_backend()` 现在只有 pi 用。
   - **测试**：fake codex 增加 `thread/inject_items` 处理并写日志；L4 段断言
     `thread/inject_items` 的 role 是 `developer`、payload 含 `Runtime facts`、handoff 轮的用户
     消息 `== "接着刚才的继续说"`；再加一段**全日志 sweep** —— 整个测试跑出的**每一轮**
@@ -1444,11 +1444,11 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   - **验证**：`codex_backend_ws_test` 通过（0.55s）；真实 codex 端到端
     `codex_real_handoff_test` 通过（140s，模型自己读 rollout 确认"user 消息只有两条：
     `<environment_context>` 和「那接着帮我确认一下结论」，都不含接力摘要"）；
-    `clippy --workspace --all-targets -D warnings` / `yarn check:targets` 干净。
+    `静态检查 --workspace --all-targets -D warnings` / `yarn check:targets` 干净。
   - **仍然存在**：pi 侧的用户消息仍带 overlay（无 per-turn 通道）；native 底座本来就自己拼上下文，
     不涉及。
   - **`~/.openpi/backends/codex/sessions.json` 不存在是正常的**：session ↔ thread 绑定只有一个权威文件
-    `~/.openpi/backends/codex/threads.json`（`codex.rs::bindings_path`），没有也没有必要有 `sessions.json`。
+    `~/.openpi/backends/codex/threads.json`（`codex::bindings_path`），没有也没有必要有 `sessions.json`。
 
 
 
@@ -1461,18 +1461,18 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
 **根因**（三处叠在一起，单独修任何一处都还是 0）：
 
 1. `pump_turn` 只在 `turn/completed` 上调 `usage.absorb(turn)`，而 v2 协议的 **`Turn` 结构体没有
-   `usage` 字段**（`codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs:386`）；
-2. 真实用量走**独立通知** `thread/tokenUsage/updated`（`v2/thread.rs:1940`），camelCase
+   `usage` 字段**（`codex 源码/app-server-protocol/src/protocol/v2/thread_data:386`）；
+2. 真实用量走**独立通知** `thread/tokenUsage/updated`（`v2/thread:1940`），camelCase
    `tokenUsage.last.{inputTokens,cachedInputTokens,cacheWriteInputTokens,outputTokens}`；
    而 `usage_counts()` 只认 pi 的 `input`/`cacheRead` 键，即便拿到对象也读不出；
 3. `journal_turn_items` 把用量硬编码成 `0,0,0,0` —— 前两条修好，历史记录仍然是 0。
 
 **改法**：
 
-- `TurnUsage::absorb_codex_token_usage(&Value)`（`backend/mod.rs:430`）：读 `tokenUsage.last`
+- `TurnUsage::absorb_codex_token_usage(&Value)`（`backend/mod:430`）：读 `tokenUsage.last`
   （`total` 只在与 `last` 同时缺失时兜底——`total` 是全线程累计，直接用会跨轮重复计费），
   camelCase / snake_case 双键兼容。
-- `codex.rs::pump_turn` 增加 `"thread/tokenUsage/updated"` 分支。
+- `codex::pump_turn` 增加 `"thread/tokenUsage/updated"` 分支。
 - `journal_turn_items` 接收 `&TurnUsage`，把 turn 级用量挂在**收尾那条** assistant 消息上
   （一轮多个 `agentMessage` 时不重复计费）；只有 delta 的兜底路径同样带上。
   journal 的 `input` 依旧是 `input - cacheRead`，缓存命中率不被算成 200%。
@@ -1485,7 +1485,7 @@ HIGH（`bash -i`、`/etc/passwd` 这类渗透笔记），于是这类提交一�
   并断言 journal 落地 `input=1000 / output=30 / cacheRead=200`。
 - **真 codex**（`codex_real_handoff_test` + 网关 key）：`input_tokens: 11482 / output: 552 /
   cache_read: 11044`、`tool_calls: 1`、`duration_ms: 10836`，11.6s 通过。
-- `cargo clippy --workspace --all-targets -D warnings` EXIT=0；`cargo test -p openpi-engine --lib`
+- 静态检查 EXIT=0；引擎侧单测
   116 passed。
 
 **为什么之前没发现**：把「`TurnReport` 有了 `usage` 字段」直接记成「C1 已修」。字段存在但恒为 0
@@ -1540,7 +1540,7 @@ daemon 日志同时确认：`turn goes to the codex backend`、`codex thread ...
 
 源码编译出来的 `target/debug/openpi-daemon` 和**装进 app 的**那个（`scripts/install-daemon.sh`
 装机 + codesign 重签）不是一回事：加固运行时会过滤环境变量、路径要落到 `Resources/openpi/bin`。
-所以脚本加了 `OPENPI_SMOKE_DAEMON=<path>`（给了就跳过 cargo build，直接用现成二进制），
+所以脚本加了 `OPENPI_SMOKE_DAEMON=<path>`（给了就跳过原生构建，直接用现成二进制），
 用装好的二进制跑了一遍，同样 PASS：
 
 ```

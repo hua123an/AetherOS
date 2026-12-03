@@ -19,8 +19,8 @@
 		"build": "yarn --cwd ../node-daemon build && vite build && yarn build:electron && yarn stage:node-daemon",
 		"package:electron": "yarn build && electron-builder",
 		"package:electron:dir": "yarn build && electron-builder --mac --dir --publish never",
-		"package:electron:x64": "yarn build && electron-builder --mac --x64 --publish never",
-		"package:electron:arm64": "yarn build && electron-builder --mac --arm64 --publish never",
+		"package:electron:x64": "AETHER_TARGET_ARCH=x64 yarn build && electron-builder --mac --x64 --publish never",
+		"package:electron:arm64": "AETHER_TARGET_ARCH=arm64 yarn build && electron-builder --mac --arm64 --publish never",
 		"typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json",
     "test": "vitest --run"
   },

@@ -88,6 +88,12 @@ export const Lock = (props: IconProps) => (
 		<path d={"M7 11V7a5 5 0 0 1 10 0v4"} />
 	</Icon>
 );
+export const Mail = (props: IconProps) => (
+	<Icon {...props}>
+		<rect width="20" height="16" x="2" y="4" rx="2" />
+		<path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+	</Icon>
+);
 export const Bell = (props: IconProps) => (
 	<Icon {...props}>
 		<path d={"M10.268 21a2 2 0 0 0 3.464 0"} />

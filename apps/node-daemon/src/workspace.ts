@@ -327,19 +327,17 @@ export async function applyDiffHunks(cwd: string, filename: string, inputHunks: 
 type CodeSymbol = { name: string; kind: string; filePath: string; line: number; signature?: string; exportScope?: string };
 
 function declarations(line: string, language: string): Array<{ name: string; kind: string; signature: string; exported: boolean }> {
-	const patterns: Array<[RegExp, string]> = language === "rs"
-		? [[/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?:r#)?([\w$]+)/, "function"], [/^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([\w$]+)/, "struct"], [/^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([\w$]+)/, "enum"], [/^\s*(?:pub(?:\([^)]*\))?\s+)?trait\s+([\w$]+)/, "trait"], [/^\s*(?:pub(?:\([^)]*\))?\s+)?type\s+([\w$]+)/, "type"]]
-		: language === "go"
-			? [[/^\s*func\s+(?:\([^)]*\)\s*)?([\w$]+)/, "function"], [/^\s*type\s+([\w$]+)\s+(?:struct|interface)/, "struct"]]
-			: [[/^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([\w$]+)/, "function"], [/^\s*(?:export\s+)?(?:abstract\s+)?class\s+([\w$]+)/, "class"], [/^\s*(?:export\s+)?interface\s+([\w$]+)/, "interface"], [/^\s*(?:export\s+)?type\s+([\w$]+)/, "type"], [/^\s*(?:export\s+)?enum\s+([\w$]+)/, "enum"], [/^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)/, "variable"]];
+	const patterns: Array<[RegExp, string]> = language === "go"
+		? [[/^\s*func\s+(?:\([^)]*\)\s*)?([\w$]+)/, "function"], [/^\s*type\s+([\w$]+)\s+(?:struct|interface)/, "struct"]]
+		: [[/^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([\w$]+)/, "function"], [/^\s*(?:export\s+)?(?:abstract\s+)?class\s+([\w$]+)/, "class"], [/^\s*(?:export\s+)?interface\s+([\w$]+)/, "interface"], [/^\s*(?:export\s+)?type\s+([\w$]+)/, "type"], [/^\s*(?:export\s+)?enum\s+([\w$]+)/, "enum"], [/^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)/, "variable"]];
 	for (const [pattern, kind] of patterns) {
 		const match = pattern.exec(line);
-		if (match?.[1]) return [{ name: match[1], kind, signature: line.trim().slice(0, 240), exported: /^\s*export\b/.test(line) || language === "rs" && /^\s*pub\b/.test(line) || language === "go" && /^[A-Z]/.test(match[1]) }];
+		if (match?.[1]) return [{ name: match[1], kind, signature: line.trim().slice(0, 240), exported: /^\s*export\b/.test(line) || language === "go" && /^[A-Z]/.test(match[1]) }];
 	}
 	return [];
 }
 
-const languageForExtension: Record<string, string> = { ts: "ts", tsx: "ts", js: "ts", jsx: "ts", mjs: "ts", cjs: "ts", rs: "rs", go: "go" };
+const languageForExtension: Record<string, string> = { ts: "ts", tsx: "ts", js: "ts", jsx: "ts", mjs: "ts", cjs: "ts", go: "go" };
 
 export async function searchCodeSymbols(cwd: string, query: string, kind?: string, limit = 50): Promise<Record<string, unknown>> {
 	const root = await realpath(resolve(cwd));

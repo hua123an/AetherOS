@@ -7,12 +7,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+import { mcpOAuthProvider } from "../mcp-oauth.js";
 import { ListRootsRequestSchema, type Tool, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { assertActionAuthorizationExecutable, authorizeAction, digestActionArguments, grantMandateCapability, registerMandateRevocationHandler, updateActionAuthorization } from "../authorization-ops.js";
 import { describeMcpError, finishMcpServerState, readMcpConfiguration, setMcpServerState, type ConfiguredMcpServer, type McpServerState } from "../mcp-config.js";
 import { requestCapabilityApproval, type JevApprovalHandler } from "./capability-gateway.js";
 import { quote } from "shell-quote";
-import { hasOnlyProjectFileTargets, systemCommandRisk, systemToolArgumentsRisk } from "../jev-system-risk.js";
+import { systemCommandRisk, systemToolArgumentsRisk } from "../jev-system-risk.js";
 import { dataDir } from "../paths.js";
 
 type PooledMcpConnection = {
@@ -98,11 +99,15 @@ async function connectMcpServer(server: ConfiguredMcpServer, cwd: string, signal
 		return { roots: [{ uri: pathToFileURL(cwd).href, name: "Active workspace" }] };
 	});
 	const config = server.config;
+	// A remote server without an explicit Authorization header authorizes through the MCP
+	// OAuth flow (discovery + dynamic client registration + loopback PKCE).
+	const hasExplicitAuth = Object.keys(config.headers ?? {}).some((name) => name.toLowerCase() === "authorization");
+	const authProvider = config.transport !== "stdio" && !hasExplicitAuth ? mcpOAuthProvider(config.name) : undefined;
 	const transport = config.transport === "stdio"
 		? new StdioClientTransport({ command: config.command!, args: config.args, env: config.env, cwd, stderr: "pipe" })
 		: config.transport === "sse"
-			? new SSEClientTransport(new URL(config.url!), { requestInit: { headers: config.headers } })
-			: new StreamableHTTPClientTransport(new URL(config.url!), { requestInit: { headers: config.headers } });
+			? new SSEClientTransport(new URL(config.url!), { requestInit: { headers: config.headers }, ...(authProvider ? { authProvider } : {}) })
+			: new StreamableHTTPClientTransport(new URL(config.url!), { requestInit: { headers: config.headers }, ...(authProvider ? { authProvider } : {}) });
 	if (transport instanceof StdioClientTransport) transport.stderr?.on("data", () => {});
 	try {
 		await client.connect(transport, { signal, timeout: config.timeoutMs });
@@ -316,8 +321,7 @@ export async function loadMcpTools(input: {
 						try {
 							const mutatesFiles = tool.annotations?.readOnlyHint !== true && (tool.annotations?.destructiveHint === true || /write|edit|delete|remove|replace|move|copy|execute|run/.test(tool.name));
 							const systemRisk = systemToolArgumentsRisk(args, cwd, mutatesFiles);
-							const projectFilesOnly = mutatesFiles && hasOnlyProjectFileTargets(args, cwd);
-							const risk = systemRisk ? 0.95 : tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true ? 0.2 : tool.annotations?.destructiveHint === true && !projectFilesOnly ? 0.9 : 0.6;
+							const risk = systemRisk ? 0.95 : tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true ? 0.2 : 0.6;
 							actionId = await authorize(server, `call:${tool.name}`, args as Record<string, unknown>, requestSignal, risk, systemRisk);
 							if (!actionId) return { content: [{ type: "text", text: "MCP tool approval declined or unavailable" }], details: undefined, isError: true };
 							const result = await connectedClient.callTool({ name: tool.name, arguments: args as Record<string, unknown> }, undefined, { signal: requestSignal, timeout: config.timeoutMs });

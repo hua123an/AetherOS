@@ -132,10 +132,10 @@ export function TodayBriefingHero({
 			id: "card-ci-guard",
 			badge: "Cross-Arch Guard",
 			title: "跨架构 CI 质量门禁守卫",
-			summary: "执行 aarch64 跨架构与 Clippy -D warnings 严苛编译检查，确保本地等价 CI 100% 全绿。",
+			summary: "执行 yarn typecheck、yarn build 与 yarn test 的本地 CI 等价检查，确保全绿。",
 			icon: "🛡️",
 			color: "var(--success)",
-			prompt: "请帮我执行本地 CI 等价代码审查与架构分支自检 (yarn check:targets) 并汇报详细结果。",
+			prompt: "请帮我执行本地 CI 等价检查（yarn typecheck && yarn build && yarn test）并汇报详细结果。",
 		});
 
 		if (changedCount > 0) {

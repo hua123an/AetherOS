@@ -86,7 +86,7 @@ import {
 	normalizeConversationModels,
 	getHighestThinkingLevel,
 } from "./lib/helpers";
-import { isDuplicateTurnSettlement, isTerminalTurnEvent, reduceTurnProgress, submittedTurnProgress, type TurnProgress } from "./lib/turn-progress";
+import { isDuplicateTurnSettlement, isTerminalTurnEvent, reconcileStaleTurnStreak, reduceTurnProgress, submittedTurnProgress, type TurnProgress } from "./lib/turn-progress";
 import { hashForView, initialView, isView, normalizeView, VIEW_STORAGE_KEY, viewFromHash } from "./lib/view-route";
 import { draftStore } from "./lib/draft-store";
 import { messageWithDocuments } from "./lib/attachment-prompt";
@@ -98,11 +98,29 @@ import { useGlobalKeybindings } from "./lib/keybindings";
 import { initTheme, toggleThemeMode } from "./lib/theme-manager";
 import { supabase } from "./lib/supabase-client";
 import { JevConfirmationCard, type JevConfirmationRequest } from "./components/jev-confirmation-card";
+import { mergePendingApprovals } from "./lib/pending-approvals";
 
 const SELECTED_INSTANCE_KEY = "aether-selected-instance";
 const SNAPSHOT_CACHE_KEY = "aether-snapshot-cache";
 
 const CONVERSATION_CACHE_PREFIX = "aether-conv-cache:";
+
+function parseJevConfirmationRequest(sessionId: string, event: Record<string, unknown>): JevConfirmationRequest | undefined {
+	const requestId = typeof event.requestId === "string" ? event.requestId : "";
+	if (!requestId || typeof event.prompt !== "string") return undefined;
+	const parsedExpiry = typeof event.expiresAt === "string" ? Date.parse(event.expiresAt) : Number.NaN;
+	return {
+		requestId,
+		sessionId,
+		toolName: typeof event.toolName === "string" ? event.toolName : "tool",
+		prompt: event.prompt,
+		reasons: Array.isArray(event.reasons) ? event.reasons.filter((reason): reason is string => typeof reason === "string") : [],
+		arguments: event.arguments,
+		riskScore: typeof event.riskScore === "number" ? event.riskScore : 0,
+		allowRemember: event.allowRemember !== false,
+		expiresAt: Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 60_000,
+	};
+}
 
 import type {
 	AgentInstance,
@@ -350,6 +368,9 @@ export function App() {
 		}, []);
 		const refreshCurrentViewRef = useRef<() => Promise<void>>(async () => undefined);
 	const turnStartTimesRef = useRef<Record<string, number>>({});
+	// A final daemon settlement wins over a stale `isStreaming` bit from a later
+	// snapshot. The next accepted turn start clears this fence for the session.
+	const settledTurnInstancesRef = useRef(new Set<string>());
 	const settledTurnKeysRef = useRef<Record<string, string>>({});
 	const lastStreamActivityRef = useRef<Record<string, number>>({});
 	const conversationReadVersionsRef = useRef<Record<string, number>>({});
@@ -394,12 +415,51 @@ export function App() {
 		setRunningTools([]);
 		setSettledTools([]);
 	}, []);
+	/**
+	 * Drop every local "this turn is running" marker for one instance. The daemon
+	 * owns the authoritative run state, so both the settlement event and the
+	 * reconciliation sweeper funnel through here.
+	 */
+	const settleLocalTurn = useCallback((instanceId: string, next?: Awaited<ReturnType<typeof desktopApi.getConversation>>): void => {
+		delete lastStreamActivityRef.current[instanceId];
+		clearRunningTools(instanceId);
+		setStreamingInstances((prev) => {
+			const remaining = new Set(prev);
+			remaining.delete(instanceId);
+			return remaining;
+		});
+		setDispatchingInstances((prev) => {
+			const remaining = new Set(prev);
+			remaining.delete(instanceId);
+			return remaining;
+		});
+		setTurnProgress((current) => current?.instanceId === instanceId ? undefined : current);
+		setOptimisticMessage((current) => current?.instanceId === instanceId ? undefined : current);
+		setBusy((current) => current === "send-message" ? undefined : current);
+		setPendingConversationUiRequests((current) => {
+			const filtered = current.filter((item) => item.instanceId !== instanceId);
+			return filtered.length === current.length ? current : filtered;
+		});
+		setConversation((current) => {
+			if (current?.instance?.id !== instanceId) return current;
+			if (!next) return { ...current, state: { ...current.state, isStreaming: false } };
+			return { ...next, state: { ...next.state, isStreaming: false }, messages: settleInterruptedToolCalls(next.messages) };
+		});
+	}, [clearRunningTools]);
 
-	const activeConversationUiRequest = pendingConversationUiRequests[0];
+	const selectedConversationUiRequest = selectedInstanceId
+		? pendingConversationUiRequests.find((item) => item.instanceId === selectedInstanceId)
+		: undefined;
+	const activeConversationUiRequest =
+		(view === "chat" ? selectedConversationUiRequest : undefined) ?? pendingConversationUiRequests[0];
+	const hasActiveOptimisticMessage = Boolean(
+		optimisticMessage &&
+		(optimisticMessage.instanceId === undefined || optimisticMessage.instanceId === selectedInstanceId),
+	);
 	const isStreaming = Boolean(
 		(turnProgress && turnProgress.instanceId === selectedInstanceId && turnProgress.stage !== "settled" && turnProgress.stage !== "error") ||
 		conversation?.state?.isStreaming ||
-		optimisticMessage ||
+		hasActiveOptimisticMessage ||
 		(selectedInstanceId && (streamingInstances.has(selectedInstanceId) || dispatchingInstances.has(selectedInstanceId))),
 	);
 	const isWorking = Boolean(isStreaming || busy === "send-message" || runningTools.length > 0);
@@ -764,30 +824,51 @@ export function App() {
 	useEffect(() => {
 		if (!desktopApi.isNative) return;
 		let disposed = false;
+		let polling = false;
+		const recoverPendingConfirmations = async () => {
+			if (polling || disposed) return;
+			polling = true;
+			try {
+				const result = await desktopApi.jevPendingConfirmations();
+				if (disposed || !Array.isArray(result.confirmations)) return;
+				const recovered = result.confirmations.flatMap(({ sessionId, event }) =>
+					isRecord(event) ? [parseJevConfirmationRequest(sessionId, event)].filter((request): request is JevConfirmationRequest => Boolean(request)) : [],
+				);
+				setJevConfirmations((current) => {
+					const active = current.filter((request) => request.expiresAt > Date.now());
+					const known = new Set(active.map((request) => request.requestId));
+					return [...active, ...recovered.filter((request) => request.expiresAt > Date.now() && !known.has(request.requestId))];
+				});
+			} catch {
+				// The event stream remains primary; polling only recovers approvals missed during startup/reconnect.
+			} finally {
+				polling = false;
+			}
+		};
+		void recoverPendingConfirmations();
+		const recoveryTimer = window.setInterval(() => {
+			if (typeof document === "undefined" || !document.hidden) void recoverPendingConfirmations();
+		}, 1_000);
 		const unlisten = desktopApi.onConversationEvent((payload) => {
 			if (disposed || !isRecord(payload.event)) return;
 			const event = payload.event;
 			const eventType = typeof event.type === "string" ? event.type : undefined;
+			if (eventType === "agent_start" || eventType === "turn_start") {
+				settledTurnInstancesRef.current.delete(payload.instanceId);
+			}
+			if (eventType === "jev_confirmation_resolved") {
+				setJevConfirmations((current) => current.filter((request) => request.requestId !== event.requestId));
+				return;
+			}
 			if (eventType === "jev_confirmation_requested") {
-				const requestId = typeof event.requestId === "string" ? event.requestId : "";
-				if (!requestId || typeof event.prompt !== "string") return;
-				const reasons = Array.isArray(event.reasons)
-					? event.reasons.filter((reason): reason is string => typeof reason === "string")
-					: [];
-				const parsedExpiry = typeof event.expiresAt === "string" ? Date.parse(event.expiresAt) : Number.NaN;
-				setJevConfirmations((current) => current.some((request) => request.requestId === requestId)
+				const request = parseJevConfirmationRequest(payload.instanceId, event);
+				if (!request) return;
+				setTurnProgress((current) => current?.instanceId === payload.instanceId
+					? { ...current, label: "等待安全审批，请在确认卡片中选择允许或拒绝。" }
+					: current);
+				setJevConfirmations((current) => current.some((item) => item.requestId === request.requestId)
 					? current
-					: [...current, {
-						requestId,
-						sessionId: payload.instanceId,
-						toolName: typeof event.toolName === "string" ? event.toolName : "tool",
-						prompt: event.prompt as string,
-						reasons,
-						arguments: event.arguments,
-						riskScore: typeof event.riskScore === "number" ? event.riskScore : 0,
-						allowRemember: event.allowRemember !== false,
-						expiresAt: Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 300_000,
-					}]);
+					: [...current, request]);
 				return;
 			}
 			if (payload.instanceId === "task-scheduler") {
@@ -900,7 +981,65 @@ export function App() {
 				return;
 			}
 			const isMatch = currentId && (payload.instanceId === currentId || payload.instanceId.includes(currentId) || currentId.includes(payload.instanceId));
-			if (!isMatch) return;
+			if (!isMatch) {
+				// Keep sidebar streaming/dispatching indicators and UI request queue accurate
+				// for background sessions even while the user views another page or chat.
+				if (eventType === "agent_start" || eventType === "turn_retrying") {
+					if (eventType === "agent_start") {
+						clearQueuedFollowUp(payload.instanceId);
+						syncQueuedFollowUps(payload.instanceId);
+					}
+					setStreamingInstances((prev) => new Set(prev).add(payload.instanceId));
+				} else if (eventType === "dispatch_member_start") {
+					const dispatchRequestId = dispatchRequestByInstanceRef.current[payload.instanceId];
+					if (!dispatchRequestId || !sendStopGateRef.current.isRequested(dispatchRequestId)) {
+						setDispatchingInstances((current) => new Set(current).add(payload.instanceId));
+					}
+				} else if (eventType === "dispatch_done") {
+					setDispatchingInstances((current) => {
+						const next = new Set(current);
+						next.delete(payload.instanceId);
+						return next;
+					});
+				} else if (eventType === "extension_ui_request") {
+					const request = blockingConversationUiRequest(payload.event);
+					if (request) {
+						setPendingConversationUiRequests((current) =>
+							current.some((pending) => pending.request.id === request.id)
+								? current
+								: [...current, { instanceId: payload.instanceId, request }],
+						);
+					}
+				} else if (isTerminalTurnEvent(eventType, event.status)) {
+					settledTurnInstancesRef.current.add(payload.instanceId);
+					const turnKey = typeof payload.event.turnKey === "string" ? payload.event.turnKey : undefined;
+					if (!isDuplicateTurnSettlement(turnKey, settledTurnKeysRef.current[payload.instanceId])) {
+						if (turnKey) settledTurnKeysRef.current[payload.instanceId] = turnKey;
+						delete liveStreamRef.current[payload.instanceId];
+						delete turnStartTimesRef.current[payload.instanceId];
+						delete lastStreamActivityRef.current[payload.instanceId];
+						resyncPendingInstancesRef.current.delete(payload.instanceId);
+						setStreamingInstances((prev) => {
+							const next = new Set(prev);
+							next.delete(payload.instanceId);
+							return next;
+						});
+						setDispatchingInstances((prev) => {
+							const next = new Set(prev);
+							next.delete(payload.instanceId);
+							return next;
+						});
+						setTurnProgress((current) => current?.instanceId === payload.instanceId ? undefined : current);
+						setOptimisticMessage((current) => current?.instanceId === payload.instanceId ? undefined : current);
+						setPendingConversationUiRequests((current) => {
+							const filtered = current.filter((pending) => pending.instanceId !== payload.instanceId);
+							return filtered.length === current.length ? current : filtered;
+						});
+						void refresh(false);
+					}
+				}
+				return;
+			}
 			const assistantMessageEvent = isRecord(event.assistantMessageEvent)
 				? {
 						type:
@@ -1276,6 +1415,7 @@ export function App() {
 				return;
 			}
 			if (isTerminalTurnEvent(eventType, event.status)) {
+				settledTurnInstancesRef.current.add(payload.instanceId);
 				const turnKey = typeof payload.event.turnKey === "string" ? payload.event.turnKey : undefined;
 				if (isDuplicateTurnSettlement(turnKey, settledTurnKeysRef.current[payload.instanceId])) return;
 				if (turnKey) settledTurnKeysRef.current[payload.instanceId] = turnKey;
@@ -1287,12 +1427,27 @@ export function App() {
 				}).catch(() => {});
 				// The authoritative message arrives via the fetch below.
 				delete liveStreamRef.current[payload.instanceId];
+				// Settlement is authoritative for the whole conversation turn. A
+				// dispatch can fail before `dispatch_done` is emitted, so clearing only
+				// streaming state leaves the composer stuck in its dispatching state.
+				resyncPendingInstancesRef.current.delete(payload.instanceId);
 				clearRunningTools(payload.instanceId);
+				setTurnProgress((current) => current?.instanceId === payload.instanceId ? undefined : current);
+				setPendingConversationUiRequests((current) => {
+					const filtered = current.filter((pending) => pending.instanceId !== payload.instanceId);
+					return filtered.length === current.length ? current : filtered;
+				});
 				setStreamingInstances((prev) => {
 					const next = new Set(prev);
 					next.delete(payload.instanceId);
 					return next;
 				});
+				setDispatchingInstances((prev) => {
+					const next = new Set(prev);
+					next.delete(payload.instanceId);
+					return next;
+				});
+				setBusy((current) => current === "send-message" ? undefined : current);
 				setOptimisticMessage((current) =>
 					current?.instanceId === payload.instanceId || !current?.instanceId ? undefined : current,
 				);
@@ -1321,6 +1476,7 @@ export function App() {
 					.then((next) => {
 							if (!disposed && selectedInstanceIdRef.current === payload.instanceId && isLatestConversationRead(conversationReadVersionsRef, payload.instanceId, readVersion)) {
 								next.messages = settleInterruptedToolCalls(next.messages);
+								next.state = { ...next.state, isStreaming: false };
 								setConversation(next);
 							}
 					})
@@ -1519,9 +1675,72 @@ export function App() {
 		});
 		return () => {
 			disposed = true;
+			window.clearInterval(recoveryTimer);
 			unlisten();
 		};
 	}, []);
+	// Safety net: a pending confirmation must never block a turn invisibly, so the
+	// renderer polls the daemon even though the daemon also pushes the event.
+	useEffect(() => {
+		if (!desktopApi.isNative) return;
+		let disposed = false;
+		const poll = async () => {
+			try {
+				const result = await desktopApi.listPendingApprovals(selectedInstanceIdRef.current ?? undefined);
+				if (disposed || !Array.isArray(result?.approvals)) return;
+				const incoming = result.approvals.flatMap((approval) => {
+					const expiresAt = Date.parse(approval.expiresAt);
+					if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return [];
+					return [{
+						requestId: approval.requestId,
+						sessionId: approval.sessionId,
+						toolName: approval.toolName,
+						prompt: approval.prompt,
+						reasons: Array.isArray(approval.reasons) ? approval.reasons.filter((reason): reason is string => typeof reason === "string") : [],
+						arguments: approval.arguments,
+						riskScore: typeof approval.riskScore === "number" ? approval.riskScore : 0,
+						allowRemember: approval.allowRemember !== false,
+						expiresAt,
+					}];
+				});
+				setJevConfirmations((current) => mergePendingApprovals(current, incoming));
+			} catch {
+				// The daemon may be mid-restart; the next tick retries.
+			}
+			// `ask_user` and extension dialogs block the turn the same way, and their event can
+			// be missed too, so they are recovered (and pruned once closed) through the same poll.
+			try {
+				const requestedScope = selectedInstanceIdRef.current ?? undefined;
+				const pendingUi = await desktopApi.listPendingUiRequests(requestedScope);
+				if (disposed || !Array.isArray(pendingUi?.requests)) return;
+				const recovered = pendingUi.requests.flatMap(({ sessionId: owner, event }) => {
+					const request = blockingConversationUiRequest(event);
+					return request ? [{ instanceId: owner, request }] : [];
+				});
+				const recoveredIds = new Set(recovered.map((item) => item.request.id));
+				setPendingConversationUiRequests((current) => {
+					const next = current.filter((pending) => {
+						if (requestedScope && pending.instanceId !== requestedScope) return true;
+						return recoveredIds.has(pending.request.id);
+					});
+					for (const item of recovered) {
+						if (next.some((pending) => pending.request.id === item.request.id)) continue;
+						next.push(item);
+					}
+					const unchanged =
+						next.length === current.length &&
+						next.every((item, index) => item.request.id === current[index]?.request.id);
+					return unchanged ? current : next;
+				});
+			} catch {
+				// Ignored: the event path may still deliver it.
+			}
+		};
+		void poll();
+		const timer = window.setInterval(poll, 3000);
+		return () => { disposed = true; window.clearInterval(timer); };
+	}, []);
+
 	useEffect(() => {
 		if (jevConfirmations.length === 0) return;
 		const interval = setInterval(() => {
@@ -1570,18 +1789,30 @@ export function App() {
 			const activeId = selectedInstanceIdRef.current ?? selectedInstanceId;
 			if (!activeId) return;
 
+			const now = Date.now();
 			const hasRunningTools = runningTools.length > 0;
+			const pendingStartedAt = optimisticMessage?.instanceId === activeId
+				? optimisticMessage.message.timestamp
+				: undefined;
+			const hasStaleSendBusy = busy === "send-message" && pendingStartedAt !== undefined &&
+				now - pendingStartedAt > QUIET_MS;
+			const hasActiveProgress = Boolean(
+				turnProgress &&
+				turnProgress.instanceId === activeId &&
+				turnProgress.stage !== "settled" &&
+				turnProgress.stage !== "error",
+			);
 			const isMarkedStreaming = streamingInstances.has(activeId) ||
 				dispatchingInstances.has(activeId) ||
-				Boolean(conversation?.state?.isStreaming);
+				Boolean(conversation?.state?.isStreaming) ||
+				hasActiveProgress ||
+				hasStaleSendBusy;
 			if (!isMarkedStreaming && !hasRunningTools) return;
-
-			const now = Date.now();
 
 			// Otherwise ask the daemon (which owns the real run state): a quiet
 			// stream is not proof the run ended — a model or a tool can stay silent
 			// for a long time while still working.
-			const lastActivity = lastStreamActivityRef.current[activeId];
+			const lastActivity = lastStreamActivityRef.current[activeId] ?? pendingStartedAt;
 			if (lastActivity && now - lastActivity <= QUIET_MS) return;
 
 			// Re-arm first so overlapping ticks cannot pile up requests.
@@ -1599,34 +1830,52 @@ export function App() {
 					reconcileDispatchingFromSnapshot(activeId, next.state?.isDispatching);
 					const isAliveAndStreaming = Boolean(next?.state?.isStreaming && next?.instance?.status !== "stopped");
 					if (isAliveAndStreaming) return; // still running — leave the UI alone
-					delete lastStreamActivityRef.current[activeId];
-					setStreamingInstances((prev) => {
-						const remaining = new Set(prev);
-						remaining.delete(activeId);
-						return remaining;
-					});
-					setDispatchingInstances((prev) => {
-						const remaining = new Set(prev);
-						remaining.delete(activeId);
-						return remaining;
-					});
-					clearRunningTools(activeId);
-					setTurnProgress((current) => current?.instanceId === activeId ? undefined : current);
-					setConversation((curr) =>
-						curr?.instance?.id === activeId
-							? {
-								...next,
-								state: { ...next.state, isStreaming: false },
-								messages: settleInterruptedToolCalls(next.messages),
-							}
-							: curr,
-					);
+					settleLocalTurn(activeId, next);
 				})
 				.catch(() => {});
 		}, 1500);
 
 		return () => clearInterval(interval);
-	}, [streamingInstances, dispatchingInstances, conversation, runningTools.length, busy, selectedInstanceId, clearRunningTools]);
+	}, [streamingInstances, dispatchingInstances, conversation, runningTools.length, busy, optimisticMessage, selectedInstanceId, turnProgress, clearRunningTools, settleLocalTurn]);
+
+	// A settlement event can be lost (daemon restart, dropped socket, aborted turn),
+	// and the quiet-time watchdog above only reconciles the selected instance. Sweep
+	// every instance the UI still marks as running and let the daemon settle it.
+	useEffect(() => {
+		const activeProgressInstanceId =
+			turnProgress && turnProgress.stage !== "settled" && turnProgress.stage !== "error"
+				? turnProgress.instanceId
+				: undefined;
+		if (streamingInstances.size === 0 && dispatchingInstances.size === 0 && !activeProgressInstanceId) return;
+		let disposed = false;
+		const misses = new Map<string, number>();
+		const sweep = async () => {
+			const candidates = new Set([
+				...streamingInstancesRef.current,
+				...dispatchingInstancesRef.current,
+				...(activeProgressInstanceId ? [activeProgressInstanceId] : []),
+			]);
+			for (const instanceId of candidates) {
+				if (disposed) return;
+				try {
+					const next = await desktopApi.getConversation(instanceId);
+					if (disposed) return;
+					const streak = reconcileStaleTurnStreak(misses.get(instanceId), Boolean(next.state?.isStreaming));
+					if (!streak.settle) {
+						if (streak.misses === 0) misses.delete(instanceId);
+						else misses.set(instanceId, streak.misses);
+						continue;
+					}
+					misses.delete(instanceId);
+					settleLocalTurn(instanceId, next);
+				} catch {
+					// The daemon may be restarting; the next sweep retries.
+				}
+			}
+		};
+		const timer = window.setInterval(() => { void sweep(); }, 4000);
+		return () => { disposed = true; window.clearInterval(timer); };
+	}, [streamingInstances, dispatchingInstances, turnProgress, settleLocalTurn]);
 
 	useEffect(() => {
 		if (!activeConversationUiRequest) return;
@@ -1644,9 +1893,9 @@ export function App() {
 		let disposed = false;
 		void desktopApi
 			.watchConversation(selectedInstanceId)
-			.then(() => {
+			.then((connected) => {
 				if (!disposed) {
-					setStreamConnectedInstanceId(selectedInstanceId);
+					setStreamConnectedInstanceId(connected ? selectedInstanceId : undefined);
 				}
 			})
 			.catch((caught: unknown) => {
@@ -1737,17 +1986,23 @@ export function App() {
 					)
 					: false;
 				const streamConnected = streamConnectedInstanceId === instanceId;
-				delay = (pending && !messageAccepted) || (next.state?.isStreaming && !streamConnected) ? 250 : 15_000;
+				const settledSinceLastStart = settledTurnInstancesRef.current.has(instanceId);
+				const serverStreaming = Boolean(next.state?.isStreaming) && !settledSinceLastStart;
+				delay = (pending && !messageAccepted) || (serverStreaming && !streamConnected) ? 250 : 15_000;
 				if (!disposed) {
-					reconcileDispatchingFromSnapshot(instanceId, next.state?.isDispatching);
+					reconcileDispatchingFromSnapshot(instanceId, settledSinceLastStart ? false : next.state?.isDispatching);
 					const isServerStopped = next.instance?.status === "stopped";
+					if (settledSinceLastStart && next.state?.isStreaming) {
+						next.state = { ...next.state, isStreaming: false };
+					}
 					const isActivelyStreaming = shouldShowConversationStreaming({
-						serverStreaming: Boolean(next.state?.isStreaming),
+						serverStreaming,
 						serverStopped: isServerStopped,
 						locallyStreaming: streamingInstances.has(instanceId) ||
 							dispatchingInstances.has(instanceId) ||
 							resyncPendingInstancesRef.current.has(instanceId),
 						awaitingSubmission: Boolean(pending && !messageAccepted),
+						settledSinceLastStart,
 					});
 					if (isServerStopped || !isActivelyStreaming) {
 						next.messages = settleInterruptedToolCalls(next.messages);
@@ -1867,10 +2122,25 @@ export function App() {
 								return nextSet;
 							});
 						}
+						if (isServerStopped || next.state?.isDispatching !== true) {
+							setDispatchingInstances((prev) => {
+								if (!prev.has(instanceId)) return prev;
+								const nextSet = new Set(prev);
+								nextSet.delete(instanceId);
+								return nextSet;
+							});
+						}
 						clearRunningTools(instanceId);
+						setTurnProgress((current) => current?.instanceId === instanceId ? undefined : current);
 						setOptimisticMessage((current) =>
 							current?.instanceId === instanceId || !current?.instanceId ? undefined : current,
 						);
+						if (isServerStopped) {
+							setPendingConversationUiRequests((current) => {
+								const filtered = current.filter((item) => item.instanceId !== instanceId);
+								return filtered.length === current.length ? current : filtered;
+							});
+						}
 					}
 					if (messageAccepted) {
 						setOptimisticMessage((current) => (current === pending ? undefined : current));
@@ -2311,6 +2581,7 @@ export function App() {
 		setTurnMeta(undefined);
 		setBusy("send-message");
 		setError(undefined);
+		if (targetInstanceId) settledTurnInstancesRef.current.delete(targetInstanceId);
 		const prompt = messageWithDocuments(message, documents);
 		const selectedConversation = conversation?.instance?.id === targetInstanceId ? conversation : undefined;
 		const retryCandidate = targetInstanceId ? ambiguousSendRetriesRef.current[targetInstanceId] : undefined;
@@ -2345,6 +2616,7 @@ export function App() {
 				}
 				const instance = await desktopApi.createConversation({ mode: newMode, cwd: workspace });
 				instanceId = instance.id;
+				settledTurnInstancesRef.current.delete(instance.id);
 				sendStopGateRef.current.attach(pending.submissionId, instance.id);
 				selectedInstanceIdRef.current = instance.id;
 				setSnapshot((current) => ({
@@ -2396,8 +2668,8 @@ export function App() {
 				}));
 			}
 			if (desktopApi.isNative) {
-				await desktopApi.watchConversation(activeInstanceId);
-				setStreamConnectedInstanceId(activeInstanceId);
+				const connected = await desktopApi.watchConversation(activeInstanceId);
+				setStreamConnectedInstanceId(connected ? activeInstanceId : undefined);
 			}
 			// Stop may have arrived while creating the session or subscribing to its
 			// event stream. Do not admit a prompt after that request has completed.
@@ -2505,6 +2777,7 @@ export function App() {
 		const rollbackCursor = entryCursorRef.current[instanceId];
 		const rollbackCache = conversationCacheRef.current[instanceId];
 		const submissionId = crypto.randomUUID();
+		settledTurnInstancesRef.current.delete(instanceId);
 		setTurnMeta(undefined);
 		setBusy("send-message");
 		setError(undefined);
@@ -2527,8 +2800,8 @@ export function App() {
 		setTurnProgress(submittedTurnProgress(instanceId));
 		try {
 			if (desktopApi.isNative) {
-				await desktopApi.watchConversation(instanceId);
-				setStreamConnectedInstanceId(instanceId);
+				const connected = await desktopApi.watchConversation(instanceId);
+				setStreamConnectedInstanceId(connected ? instanceId : undefined);
 			}
 			if (sendStopGateRef.current.isRequested(submissionId)) {
 				throw new Error("重试已停止。");
@@ -2618,6 +2891,7 @@ export function App() {
 	async function dispatchConversation(message: string, targets: { label: string; model: string }[]): Promise<void> {
 		const instanceId = selectedInstanceIdRef.current ?? selectedInstanceId;
 		if (!instanceId) throw new Error("未选择对话。");
+		settledTurnInstancesRef.current.delete(instanceId);
 		const requestId = crypto.randomUUID();
 		dispatchRequestByInstanceRef.current[instanceId] = requestId;
 		sendStopGateRef.current.begin(requestId, instanceId);
@@ -3759,11 +4033,7 @@ return deleted;
 	}
 
 	const inlineConversationUiRequest =
-		view === "chat" &&
-		activeConversationUiRequest &&
-		activeConversationUiRequest.instanceId === selectedInstanceId
-			? activeConversationUiRequest
-			: undefined;
+		view === "chat" ? selectedConversationUiRequest : undefined;
 
 	mainContent = (
 		<ReferenceWorkspacePreview

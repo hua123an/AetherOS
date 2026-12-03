@@ -73,6 +73,19 @@ export function createRunGovernance(budget: PiRunBudget = {}, startedAt = Date.n
 	let malformedToolCalls = 0;
 	let lastMalformedTool = "";
 	let violation: string | undefined;
+	/**
+	 * Time a run spends blocked on a human (`ask_user`, approval cards) is not agent work.
+	 * Charge it to nobody: the budget clock keeps counting the model and the tools only.
+	 */
+	let blockDepth = 0;
+	let blockedSince = 0;
+	let blockedMs = 0;
+	const beginBlock = (now = Date.now()): void => { if (blockDepth++ === 0) blockedSince = now; };
+	const endBlock = (now = Date.now()): void => {
+		if (blockDepth === 0) return;
+		if (--blockDepth === 0) { blockedMs += Math.max(0, now - blockedSince); blockedSince = 0; }
+	};
+	const elapsedMs = (now = Date.now()): number => Math.max(0, now - startedAt - blockedMs - (blockDepth > 0 ? Math.max(0, now - blockedSince) : 0));
 	const repeatLimit = Math.max(2, Math.min(20, Math.trunc(budget.maxRepeatedToolCalls ?? 3)));
 	const oscillationCycles = Math.max(2, Math.min(6, Math.trunc(budget.maxOscillationCycles ?? 3)));
 	const expire = (reason: string): void => { violation ??= reason; };
@@ -163,14 +176,56 @@ export function createRunGovernance(budget: PiRunBudget = {}, startedAt = Date.n
 				}
 			}
 		}
-		if (!violation && budget.maxDurationMs !== undefined && Date.now() - startedAt > budget.maxDurationMs) violation = `Pi run exceeded the ${budget.maxDurationMs}ms time budget`;
+		if (!violation && budget.maxDurationMs !== undefined && elapsedMs() > budget.maxDurationMs) violation = `Pi run exceeded the ${budget.maxDurationMs}ms time budget`;
 		return violation;
 	};
 
 	return {
 		observe,
 		expire,
+		beginBlock,
+		endBlock,
+		isBlocked: () => blockDepth > 0,
+		elapsedMs,
 		get violation() { return violation; },
-		usage(now = Date.now()): PiRunUsage { return { toolCalls, totalTokens, elapsedMs: Math.max(0, now - startedAt) }; },
+		usage(now = Date.now()): PiRunUsage { return { toolCalls, totalTokens, elapsedMs: elapsedMs(now) }; },
+	};
+}
+
+/**
+ * A run's wall-clock budget that stops charging while the run waits on a human.
+ *
+ * `beginWait`/`endWait` are reference-counted: nested dialogs extend one block instead of
+ * releasing it early, and every release re-arms the deadline from the time actually used.
+ */
+export function createBudgetClock(
+	governance: Pick<ReturnType<typeof createRunGovernance>, "expire" | "elapsedMs" | "beginBlock" | "endBlock">,
+	maxDurationMs: number | undefined,
+	onExpire: () => void,
+): { beginWait(): void; endWait(): void; dispose(): void } {
+	let timer: NodeJS.Timeout | undefined;
+	let depth = 0;
+	const arm = (): void => {
+		if (timer) { clearTimeout(timer); timer = undefined; }
+		if (maxDurationMs === undefined) return;
+		const remaining = maxDurationMs - governance.elapsedMs();
+		if (remaining <= 0) { governance.expire(`Pi run exceeded the ${maxDurationMs}ms time budget`); onExpire(); return; }
+		timer = setTimeout(() => { governance.expire(`Pi run exceeded the ${maxDurationMs}ms time budget`); onExpire(); }, remaining);
+		timer.unref?.();
+	};
+	arm();
+	return {
+		beginWait: () => {
+			if (depth++ > 0) return;
+			governance.beginBlock();
+			if (timer) { clearTimeout(timer); timer = undefined; }
+		},
+		endWait: () => {
+			if (depth === 0) return;
+			if (--depth > 0) return;
+			governance.endBlock();
+			arm();
+		},
+		dispose: () => { if (timer) clearTimeout(timer); timer = undefined; },
 	};
 }

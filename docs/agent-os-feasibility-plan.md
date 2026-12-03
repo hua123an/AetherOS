@@ -37,16 +37,16 @@
 
 | 能力 | 落点 | 状态 |
 |---|---|---|
-| 常驻守护进程（关窗也在跑、崩溃自拉起） | `crates/openpi-daemon` + `daemon_client.rs::spawn_supervisor` | ✅ |
-| 事件总线 + 生产者（文件/Git/心跳/会话闲置） | `event_bus.rs` / `event_producers.rs` | ✅ |
-| 主动决策（去抖 → 熔断门禁 → 决策矩阵 → 落库/广播） | `proactive_loop.rs` / `decision.rs` | ✅ |
+| 常驻守护进程（关窗也在跑、崩溃自拉起） | 原生 daemon + `daemon_client::spawn_supervisor` | ✅ |
+| 事件总线 + 生产者（文件/Git/心跳/会话闲置） | `event_bus` / `event_producers` | ✅ |
+| 主动决策（去抖 → 熔断门禁 → 决策矩阵 → 落库/广播） | `proactive_loop` / `decision` | ✅ |
 | 行动卡片（稳定 ID、可 dismiss、可一键执行） | `action_cards` 表 + `list/dismiss_action_card` | ✅ |
-| 统一执行网关（权限 + 预算预扣 + 超时 + 熔断） | `gateway.rs` + `Dispatcher` 注入 | ✅ |
+| 统一执行网关（权限 + 预算预扣 + 超时 + 熔断） | `gateway` + `Dispatcher` 注入 | ✅ |
 | 熔断器 / 分层预算 / 十大不变量看门狗 | `openpi-safety` | ✅ |
 | 7 维记忆 + 半衰期衰减 + 1500 token 切片 | `openpi-memory` | ✅ |
 | 长程目标状态机（7 态、进度、跨会话） | `openpi-state::goal` | ✅ |
 | 调度器（定时任务 → 运行记录 PID/exit/结果） | `openpi-scheduler` + `snapshot.runs` | ✅ |
-| 多 agent 实例 + 局域网遥控 + 云同步 | `supervisor` / `lan.rs` / `cloud_sync` | ✅ |
+| 多 agent 实例 + 局域网遥控 + 云同步 | `supervisor` / `lan` / `cloud_sync` | ✅ |
 
 **判定：Agent OS 的"内核"已经存在，缺口几乎全在"外壳（Shell）"和"状态收敛"。**
 
@@ -86,7 +86,7 @@
 ├──────────┤  └───────────────┴──────────┴────────┴────────────────────┘  │
 │ 事件流    │  ≡ 事件流（真实数据，非演示）                                  │
 │ 21:09 ⚡  │  21:09 感知 · 检测到 73 个文件未提交 → 决策 SUGGEST           │
-│ 21:06 ✓   │  21:06 行动 · 运行 cargo test → 148 通过                      │
+│ 21:06 ✓   │  21:06 行动 · 运行 engine测试 → 148 通过                      │
 └──────────┴───────────────────────────────────────────────────────────────┘
 ```
 
@@ -175,11 +175,11 @@ Layer 1  Execution Core（openpi-engine / openpi-tools）—— 冻结，零修�
 | 左栏语义拆分：`今日`（Now）/ `对话`（Chat） | `workspace-preview.tsx` | ✅ |
 | 首屏不渲染 Context Inspector，主屏全宽 | `workspace-preview.tsx` | ✅ |
 | **修掉 `{goals}` / `{memories}` 被当裸数组解析的缺陷** | `goals-surface.tsx` / `today-os-dashboard.tsx` / `workspace-preview.tsx` | ✅ |
-| **修掉行动卡片刷屏**（去重身份改为「情境」而非含数字的整个 payload） | `crates/openpi-daemon/src/proactive_loop.rs::card_identity` | ✅ |
-| **修掉「忽略等于没点」**（upsert 不再覆盖 status，被 dismiss 的卡片不复活） | `crates/openpi-storage/src/lib.rs::upsert_action_card` | ✅ |
+| **修掉行动卡片刷屏**（去重身份改为「情境」而非含数字的整个 payload） | `proactive_loop::card_identity` | ✅ |
+| **修掉「忽略等于没点」**（upsert 不再覆盖 status，被 dismiss 的卡片不复活） | `storage::upsert_action_card` | ✅ |
 | **冷启动第一屏恒为 Now**（hash 路径也不恢复 `chat`） | `lib/view-route.ts::initialView` | ✅ |
 | **执行后归档卡片**（避免同一条建议反复催）+ 落地页滚动归零 | `lib/agent-os.ts` / `now-surface.tsx` | ✅ |
-| **修掉分支名被解析成 `No`**（无提交仓库的 `No commits yet on X`） | `apps/desktop/src-tauri/src/git_ops.rs::parse_branch_line` | ✅ |
+| **修掉分支名被解析成 `No`**（无提交仓库的 `No commits yet on X`） | `git_ops::parse_branch_line` | ✅ |
 
 **仍待拍板（第 7 节的 4 个决策点）**：
 1. Chat 归宿：当前实现为「左栏 `对话` 一级入口 + Now 底部指令条」，**尚未**做 `⌘K` 浮层 / 右栏可折叠。

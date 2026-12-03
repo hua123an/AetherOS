@@ -167,7 +167,7 @@ test("service: a worker that cannot start keeps the reason on the roster", async
 			},
 		});
 		await service.initialize();
-		await service.add({ name: "parser", brief: "You own src/parser.rs." });
+		await service.add({ name: "parser", brief: "You own src/parser.ts." });
 		const deadline = Date.now() + 2_000;
 		while ((service.snapshot().members.parser.failures ?? 0) < 3 && Date.now() < deadline) await settle();
 		// The member must not look idle: a worker whose first turn never ran is silent work loss.
@@ -261,10 +261,10 @@ test("service: add briefs publicly, parks the worker, and wakes it only when nam
 		});
 		await service.initialize();
 
-		const added = await service.add({ name: "parser", brief: "You own src/parser.rs. Post the test output." });
+		const added = await service.add({ name: "parser", brief: "You own src/parser.ts. Post the test output." });
 		assert.equal(added.briefSeq, 1);
 		assert.equal(spawned.length, 1);
-		assert.equal(spawned[0].brief.includes("You own src/parser.rs"), true);
+		assert.equal(spawned[0].brief.includes("You own src/parser.ts"), true);
 
 		// The brief is public on the board and addressed to the worker.
 		const board = service.snapshot();
@@ -287,7 +287,7 @@ test("service: add briefs publicly, parks the worker, and wakes it only when nam
 		assert.equal(resumed.length, 1);
 
 		// An unnamed post is read later, not a doorbell.
-		await service.post({ agent: "coordinator", text: "the API moved to src/api.rs:40" });
+		await service.post({ agent: "coordinator", text: "the API moved to src/api.ts:40" });
 		await settle();
 		assert.equal(resumed.length, 1);
 
@@ -390,7 +390,7 @@ test("tools: four descriptors with JSON Schema parameters, wired to the service"
 			runtime: { spawn: async (input) => ({ conversationId: `conv-${input.name}` }), resume: async () => {} },
 		});
 		await service.initialize();
-		await service.add({ name: "parser", brief: "own src/parser.rs" });
+		await service.add({ name: "parser", brief: "own src/parser.ts" });
 
 		const tools = createSwarmTools({ service, self: "coordinator" });
 		assert.deepEqual(tools.map((tool) => tool.name), ["swarm", "post_message", "read_board", "swarm_wait"]);

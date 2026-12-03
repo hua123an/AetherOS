@@ -1583,6 +1583,7 @@ export async function extractAndReconcileTurnMemory(input: {
 			providerId: chosen.providerId,
 			modelId: chosen.modelId,
 			config: config!,
+			purpose: "background",
 			...(chosen.apiKey ? { apiKey: chosen.apiKey } : {}),
 			context: {
 				systemPrompt,

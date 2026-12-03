@@ -1,4 +1,4 @@
-import { appendFile, mkdir, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -159,7 +159,106 @@ type ActiveBranchResolution = {
  * we walk `parentId` from the active leaf back to root so superseded attempts
  * remain on disk for audit while staying invisible to active context & UI.
  */
+/**
+ * Incremental journal reads.
+ *
+ * Journals are append-only, and the desktop polls `get_conversation` every few seconds (250ms while
+ * it waits for the event stream to attach). Re-reading and re-parsing the whole file each time made
+ * an idle-looking UI burn CPU proportional to history: a 1 MB session costs ~30ms of JSON parsing
+ * per poll, and the largest allowed tail is 8 MB.
+ *
+ * The cache is keyed by path and validated with (size, mtime): unchanged files are served from
+ * memory, growth reads only the appended bytes, and anything else (truncation, replacement, a read
+ * window that drifted past `MAX_TAIL_BYTES`) falls back to a full read with the original semantics.
+ */
+type JournalCacheEntry = {
+	size: number;
+	mtimeMs: number;
+	/** Byte offset of the first cached line, so the `MAX_TAIL_BYTES` window stays honest. */
+	windowStart: number;
+	entries: Record<string, unknown>[];
+	/** Trailing bytes of an unterminated final line; completed on the next append. */
+	partial: string;
+};
+
+const journalCache = new Map<string, JournalCacheEntry>();
+const JOURNAL_CACHE_MAX_FILES = 16;
+
+function rememberJournal(path: string, entry: JournalCacheEntry): Record<string, unknown>[] {
+	journalCache.delete(path);
+	journalCache.set(path, entry);
+	while (journalCache.size > JOURNAL_CACHE_MAX_FILES) {
+		const oldest = journalCache.keys().next().value;
+		if (oldest === undefined) break;
+		journalCache.delete(oldest);
+	}
+	return entry.entries;
+}
+
+function parseCompleteLines(text: string): { entries: Record<string, unknown>[]; partial: string } {
+	const newline = text.lastIndexOf("\n");
+	if (newline < 0) return { entries: [], partial: text };
+	const entries: Record<string, unknown>[] = [];
+	for (const line of text.slice(0, newline).split(/\r?\n/)) {
+		if (!line.trim()) continue;
+		const entry = parseLine(line);
+		if (entry) entries.push(entry);
+	}
+	return { entries, partial: text.slice(newline + 1) };
+}
+
+async function readJournalEntries(path: string): Promise<Record<string, unknown>[]> {
+	let stats: { size: number; mtimeMs: number };
+	try { stats = await stat(path); } catch { journalCache.delete(path); return []; }
+	const cached = journalCache.get(path);
+	if (cached && cached.size === stats.size && cached.mtimeMs === stats.mtimeMs) {
+		// Touch the key so it is not evicted ahead of colder journals.
+		return rememberJournal(path, cached);
+	}
+	if (cached && stats.size > cached.size && stats.size - cached.windowStart <= MAX_TAIL_BYTES) {
+		const file = await open(path, "r");
+		try {
+			const buffer = Buffer.alloc(stats.size - cached.size);
+			await file.read(buffer, 0, buffer.length, cached.size);
+			const appended = cached.partial + buffer.toString("utf8");
+			const parsed = parseCompleteLines(appended);
+			return rememberJournal(path, {
+				size: stats.size,
+				mtimeMs: stats.mtimeMs,
+				windowStart: cached.windowStart,
+				entries: [...cached.entries, ...parsed.entries],
+				partial: parsed.partial,
+			});
+		} finally { await file.close(); }
+	}
+	const text = await readTail(path);
+	const parsed = parseCompleteLines(text);
+	return rememberJournal(path, {
+		size: stats.size,
+		mtimeMs: stats.mtimeMs,
+		windowStart: Math.max(0, stats.size - MAX_TAIL_BYTES),
+		entries: parsed.entries,
+		partial: parsed.partial,
+	});
+}
+
+/** Drop a session's cached parse (test hooks and explicit invalidation). */
+export function forgetJournalCache(path?: string): void {
+	if (path) journalCache.delete(path);
+	else journalCache.clear();
+}
+
 function resolveActiveBranch(lines: string[]): ActiveBranchResolution {
+	const entries: Record<string, unknown>[] = [];
+	for (const line of lines) {
+		if (!line.trim()) continue;
+		const entry = parseLine(line);
+		if (entry) entries.push(entry);
+	}
+	return resolveActiveBranchFromEntries(entries);
+}
+
+function resolveActiveBranchFromEntries(entries: Record<string, unknown>[]): ActiveBranchResolution {
 	const allEntries: Record<string, unknown>[] = [];
 	const byId = new Map<string, { entry: Record<string, unknown>; index: number }>();
 	const seenParents = new Set<string>();
@@ -167,10 +266,7 @@ function resolveActiveBranch(lines: string[]): ActiveBranchResolution {
 	let activeLeafId: string | null = null;
 	let hasBranching = false;
 
-	for (const line of lines) {
-		if (!line.trim()) continue;
-		const entry = parseLine(line);
-		if (!entry) continue;
+	for (const entry of entries) {
 		const index = allEntries.length;
 		allEntries.push(entry);
 		const id = typeof entry.id === "string" && entry.id ? entry.id : undefined;
@@ -362,7 +458,7 @@ export async function forkJournalAtEntry(
 export async function readAgentHistory(sessionId: string): Promise<AgentMessage[]> {
 	const path = await findJournal(sessionId);
 	if (!path) return [];
-	const { activeEntries } = resolveActiveBranch((await readTail(path)).split(/\r?\n/));
+	const { activeEntries } = resolveActiveBranchFromEntries(await readJournalEntries(path));
 	const messages: AgentMessage[] = [];
 	let compaction: { summary: string; droppedUserTurns: number } | undefined;
 	for (const entry of activeEntries) {
@@ -527,8 +623,9 @@ function parseLine(line: string): Record<string, unknown> | undefined {
 export async function getConversation(sessionId: string, sinceEntryId?: string): Promise<Record<string, unknown>> {
 	if (!sessionId.trim()) throw new Error("Missing instanceId");
 	const journalPath = await findJournal(sessionId);
-	const lines = journalPath ? (await readTail(journalPath)).split(/\r?\n/) : [];
-	const { allEntries, activeEntries, hasBranching, allMessageIds } = resolveActiveBranch(lines);
+	const { allEntries, activeEntries, hasBranching, allMessageIds } = resolveActiveBranchFromEntries(
+		journalPath ? await readJournalEntries(journalPath) : [],
+	);
 	const messageEntries: Array<{ id: string; message: Record<string, unknown> }> = [];
 	let model: Record<string, unknown> | null = null;
 	let thinkingLevel = "medium";

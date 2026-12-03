@@ -54,14 +54,7 @@ Reports and per-variant logs/artifacts are saved in
 `~/.aether/harness-lab/official-runs/<run-id>/`. Running an official comparison
 does not automatically adopt the candidate.
 
-The native CLI exposes task discovery and grading:
-
-```sh
-cargo run -p aether-bench -- official-tasks /absolute/path/config.json
-cargo run -p aether-bench -- official-grade /absolute/path/config.json occupation/task1 /absolute/path/run
-```
-
-Example configuration:
+The official benchmark panel passes this configuration to the selected adapter:
 
 ```json
 {

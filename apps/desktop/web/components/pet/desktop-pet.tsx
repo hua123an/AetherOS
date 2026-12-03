@@ -87,10 +87,14 @@ function getAetherBridge() {
 	}).aether;
 }
 
+/** Label that identifies the pet window's own durable conversation. */
+const COMPANION_SESSION_LABEL = "小窗对话";
+
 export function DesktopPet() {
 	const [agentStatus, setAgentStatus] = useState<PetStatus>("idle");
 	const [overridePose, setOverridePose] = useState<PetStatus | null>("greeting");
 	const [statusLabel, setStatusLabel] = useState<string>("");
+	const interactiveHoverRef = useRef(false);
 	useEffect(() => {
 		const bridge = getAetherBridge();
 		if (bridge?.platform !== "macos" && bridge?.platform !== "windows") return;
@@ -103,9 +107,16 @@ export function DesktopPet() {
 		const move = (event: globalThis.MouseEvent) => {
 			if (event.buttons) return;
 			const target = document.elementFromPoint(event.clientX, event.clientY);
-			setIgnoring(!target?.closest(".aether-pet-sprite-stack, .aether-pet-pill.is-visible, .aether-proactive-card, .aether-companion-card"));
+			interactiveHoverRef.current = Boolean(target?.closest(".aether-pet-sprite-stack, .aether-pet-pill.is-visible, .aether-proactive-card, .aether-companion-card"));
+			setIgnoring(!interactiveHoverRef.current);
 		};
-		const leave = () => setIgnoring(true);
+		const leave = () => {
+			interactiveHoverRef.current = false;
+			setIgnoring(true);
+			// Hand the keyboard back to whatever the user moved on to, so a stray Escape or
+			// ⌥Space keeps going there instead of collapsing the card they are still reading.
+			if (expandedRef.current) void bridge.invoke?.("pet_release_keyboard_focus").catch(() => undefined);
+		};
 		document.addEventListener("mousemove", move);
 		document.documentElement.addEventListener("mouseleave", leave);
 		return () => {
@@ -195,13 +206,15 @@ export function DesktopPet() {
 		);
 	}, []);
 
-	const resolveRealSessionId = useCallback(async (preferredId?: string | null): Promise<string | null> => {
-		if (isValidSessionId(preferredId)) return preferredId;
-		if (isValidSessionId(sessionIdRef.current)) return sessionIdRef.current;
+	const companionSessionRef = useRef<string | null>(null);
+	const perceptionSessionRef = useRef<string | null>(null);
+
+	// The pet owns its sessions. The main window's active conversation is never read or
+	// written here, so the user's chat is neither polluted nor mirrored into the bubble.
+	const refreshCompanionContext = useCallback(async () => {
 		try {
 			const ctx = await getAetherBridge()?.invoke?.("get_pet_companion_context") as
 				| {
-						activeSessionId?: string | null;
 						ambientContext?: DesktopAmbientContext | null;
 						proactiveEnabled?: boolean;
 						proactiveSnoozeUntil?: number;
@@ -221,26 +234,94 @@ export function DesktopPet() {
 				setProactiveNudge(ctx.proactiveNudge);
 				setNudgeRemainingMs(Math.max(6_000, ctx.proactiveNudge.expiresAt - Date.now()));
 			}
-			if (isValidSessionId(ctx?.activeSessionId)) return ctx.activeSessionId;
-		} catch { /* ignore */ }
+		} catch { /* the main process may not be ready yet */ }
+	}, [applyAmbientContext]);
+
+	/** Find the pet's own long-lived conversation; never falls back to a user session. */
+	const resolveCompanionSessionId = useCallback(async (): Promise<string | null> => {
+		if (isValidSessionId(companionSessionRef.current)) return companionSessionRef.current;
 		try {
 			const snap = await desktopApi.getSnapshot({ includeStopped: true });
-			const sorted = [...(snap.instances ?? [])]
-				.filter((inst) => isValidSessionId(inst?.id))
+			const match = [...(snap.instances ?? [])]
+				.filter((inst) => isValidSessionId(inst?.id) && inst.label === COMPANION_SESSION_LABEL)
 				.sort((a, b) =>
 					String(b.lastSeenAt ?? b.createdAt ?? "").localeCompare(String(a.lastSeenAt ?? a.createdAt ?? "")),
-				);
-			return sorted[0]?.id ?? null;
-		} catch {
-			return null;
+				)[0];
+			if (match) {
+				companionSessionRef.current = match.id;
+				return match.id;
+			}
+		} catch { /* ignore */ }
+		return null;
+	}, []);
+
+	const ensureCompanionSession = useCallback(async (forceNew = false): Promise<string> => {
+		if (!forceNew) {
+			const existing = await resolveCompanionSessionId();
+			if (isValidSessionId(existing)) {
+				sessionIdRef.current = existing;
+				setSessionId(existing);
+				return existing;
+			}
 		}
-	}, [applyAmbientContext]);
+		companionSessionRef.current = null;
+		const created = await desktopApi.createConversation({ mode: "work", label: COMPANION_SESSION_LABEL, pet: true });
+		companionSessionRef.current = created.id;
+		sessionIdRef.current = created.id;
+		setSessionId(created.id);
+		return created.id;
+	}, [resolveCompanionSessionId]);
+
+	/** Perception prompts ("智能感知") get a throwaway session that dies with its answer. */
+	const disposePerceptionSession = useCallback(async () => {
+		const id = perceptionSessionRef.current;
+		perceptionSessionRef.current = null;
+		if (!isValidSessionId(id)) return;
+		if (sessionIdRef.current === id) {
+			sessionIdRef.current = null;
+			setSessionId(companionSessionRef.current);
+		}
+		// The daemon emits `agent_settled` before it unregisters the finished turn, so the
+		// first delete can be refused as "still running"; retry briefly instead of leaking
+		// the throwaway thread. Daemon startup prunes anything a crash leaves behind.
+		for (const delayMs of [0, 400, 1_200]) {
+			if (delayMs) await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+			try {
+				await desktopApi.deleteConversation(id);
+				return;
+			} catch { /* the finished turn is still registered; try again shortly */ }
+		}
+	}, []);
+
+	const ensurePerceptionSession = useCallback(async (forceNew = false): Promise<string> => {
+		const existing = perceptionSessionRef.current;
+		if (!forceNew && isValidSessionId(existing)) {
+			sessionIdRef.current = existing;
+			setSessionId(existing);
+			return existing;
+		}
+		if (isValidSessionId(existing)) {
+			// The cached id was deleted or the daemon restarted: drop it before rebuilding.
+			perceptionSessionRef.current = null;
+			if (sessionIdRef.current === existing) {
+				sessionIdRef.current = null;
+				setSessionId(companionSessionRef.current);
+			}
+			void desktopApi.deleteConversation(existing).catch(() => undefined);
+		}
+		const created = await desktopApi.createConversation({ mode: "work", label: "感知会话", ephemeral: true });
+		perceptionSessionRef.current = created.id;
+		sessionIdRef.current = created.id;
+		setSessionId(created.id);
+		return created.id;
+	}, []);
 
 	const sessionLoadGeneration = useRef(0);
 	const loadSessionLatest = useCallback(async (preferredId?: string | null) => {
 		const generation = ++sessionLoadGeneration.current;
 		try {
-			const targetId = await resolveRealSessionId(preferredId);
+			void refreshCompanionContext();
+			const targetId = isValidSessionId(preferredId) ? preferredId : await resolveCompanionSessionId();
 			if (generation !== sessionLoadGeneration.current || !isValidSessionId(targetId)) return;
 			setSessionId(targetId);
 			const conv = await desktopApi.getConversation(targetId);
@@ -269,7 +350,7 @@ export function DesktopPet() {
 				setSessionId(null);
 			}
 		}
-	}, [resolveRealSessionId]);
+	}, [refreshCompanionContext, resolveCompanionSessionId]);
 
 	const refreshAmbientContext = useCallback(async (forceRefresh = false) => {
 		try {
@@ -436,8 +517,9 @@ export function DesktopPet() {
 			if (!event || typeof event !== "object") return;
 			// Ignore wildcard "*" runtime events — never treat "*" as a chat session!
 			if (!isValidSessionId(instId)) return;
-			if (isValidSessionId(sessionIdRef.current) && instId !== sessionIdRef.current) return;
-			if (!isValidSessionId(sessionIdRef.current)) setSessionId(instId);
+			// Only the session the bubble is showing: adopting foreign ids would mirror the
+			// user's own conversation into the pet.
+			if (!isValidSessionId(sessionIdRef.current) || instId !== sessionIdRef.current) return;
 
 			const type = typeof event.type === "string" ? event.type : "";
 			if (type === "turn_start" || type === "agent_start") {
@@ -474,9 +556,19 @@ export function DesktopPet() {
 				if (event.severity === "warning" && typeof event.message === "string" && event.message.trim()) {
 					setLiveMurmur(event.message.trim().slice(0, 68));
 				}
-			} else if (type === "turn_end" || type === "agent_end" || type === "agent_settled") {
+			} else if (
+				type === "agent_settled" ||
+				type === "agent_end" ||
+				(type === "turn_end" && ["succeeded", "failed", "cancelled", "interrupted"].includes(String(event.status)))
+			) {
 				setIsStreaming(false);
-				void loadSessionLatest(instId);
+				if (instId === perceptionSessionRef.current) {
+					// One prompt per perception session: destroy the thread as soon as it answers.
+					// The reply stays in `replyText`, so the bubble keeps what the user just read.
+					void disposePerceptionSession();
+				} else {
+					void loadSessionLatest(instId);
+				}
 			} else if (type === "send_error" || type === "error" || type === "pi_error") {
 				setIsStreaming(false);
 				const msg = typeof event.message === "string" ? event.message : typeof event.error === "string" ? event.error : "发送失败";
@@ -486,14 +578,17 @@ export function DesktopPet() {
 
 		// Theme synchronization is owned by initTheme(), including system mode and flavor. 
 
+		// Restore the pet's own last exchange so the small window reopens where it left off.
+		void loadSessionLatest();
 		void aether?.invoke?.("pet_renderer_ready").catch(() => undefined);
 		return () => {
 			unsubState?.();
 			unsubSelect?.();
 			unsubConv?.();
 			if (doneTimerRef.current !== undefined) window.clearTimeout(doneTimerRef.current);
+			void disposePerceptionSession();
 		};
-	}, [applyAmbientContext, loadSessionLatest, refreshAmbientContext]);
+	}, [applyAmbientContext, disposePerceptionSession, loadSessionLatest, refreshAmbientContext]);
 
 	// Voice narration when enabled and turn settles in expanded mode
 	const lastSpokenRef = useRef("");
@@ -510,6 +605,10 @@ export function DesktopPet() {
 		if (!expanded) return;
 		const onKeyDown = (e: KeyboardEvent) => {
 			if (e.key === "Escape") {
+				// Only a pointer that is actually on the small window counts as intent: the HUD
+				// keeps keyboard focus after the cursor leaves, and an Escape aimed at another app
+				// used to close the card mid-read.
+				if (!interactiveHoverRef.current) return;
 				e.preventDefault();
 				toggleExpanded(false);
 			}
@@ -557,20 +656,6 @@ export function DesktopPet() {
 		return () => window.clearInterval(interval);
 	}, [agentStatus, hovered, expanded, proactiveNudge]);
 
-	const ensureSessionId = useCallback(async (forceNew = false): Promise<string> => {
-		if (!forceNew) {
-			const existing = await resolveRealSessionId();
-			if (isValidSessionId(existing)) {
-				setSessionId(existing);
-				return existing;
-			}
-		}
-		const created = await desktopApi.createConversation({ mode: "work", label: "桌面伴侣对话" });
-		setSessionId(created.id);
-		getAetherBridge()?.emitSelectConversation?.(created.id);
-		return created.id;
-	}, [resolveRealSessionId]);
-
 	const captureScreenNow = useCallback(async (): Promise<{ mimeType: string; data: string; previewUrl: string } | null> => {
 		setCapturingScreen(true);
 		setErrorMsg(null);
@@ -603,6 +688,8 @@ export function DesktopPet() {
 				forceAppContext?: boolean;
 				skipAmbient?: boolean;
 				overrideAmbient?: DesktopAmbientContext | null;
+				/** Set for perception dispatches: one throwaway thread instead of the pet's own chat. */
+				perception?: boolean;
 			},
 		) => {
 			const trimmed = rawText.trim();
@@ -660,7 +747,7 @@ export function DesktopPet() {
 			};
 
 			try {
-				const targetId = await ensureSessionId(false);
+				const targetId = opts?.perception ? await ensurePerceptionSession(false) : await ensureCompanionSession();
 				try {
 					await dispatchToSession(targetId);
 				} catch (firstErr) {
@@ -668,7 +755,7 @@ export function DesktopPet() {
 					// Auto-recover if cached session was deleted/invalid
 					if (/unknown session/i.test(msg)) {
 						setSessionId(null);
-						const freshId = await ensureSessionId(true);
+						const freshId = opts?.perception ? await ensurePerceptionSession(true) : await ensureCompanionSession(true);
 						await dispatchToSession(freshId);
 					} else {
 						throw firstErr;
@@ -681,7 +768,7 @@ export function DesktopPet() {
 				setSending(false);
 			}
 		},
-		[ambient, attachAppContext, attachClipboard, droppedHint, ensureSessionId, isStreaming, screenShot],
+		[ambient, attachAppContext, attachClipboard, droppedHint, ensureCompanionSession, ensurePerceptionSession, isStreaming, screenShot],
 	);
 
 	const runAmbientSuggestion = useCallback(async (suggestion: AmbientSuggestion) => {
@@ -717,6 +804,7 @@ export function DesktopPet() {
 		await sendCompanionPrompt(suggestion.prompt, {
 			extraImages,
 			forceClipboard: suggestion.attachClipboard,
+			perception: true,
 		});
 	}, [captureScreenNow, screenShot, sendCompanionPrompt]);
 
@@ -893,14 +981,17 @@ export function DesktopPet() {
 			forceClipboard: Boolean(action.attachClipboard),
 			forceAppContext: Boolean(capturedCtx && !capturedCtx.isSelf),
 			overrideAmbient: capturedCtx,
+			perception: true,
 		});
 	}, [ambient, applyAmbientContext, captureScreenNow, sendCompanionPrompt]);
 
 	const openMain = () => {
 		const aether = getAetherBridge();
-		if (isValidSessionId(sessionIdRef.current)) aether?.emitSelectConversation?.(sessionIdRef.current);
+		// Open the pet's own conversation; a perception thread is disposable and already gone.
+		const targetId = isValidSessionId(companionSessionRef.current) ? companionSessionRef.current : null;
+		if (targetId) aether?.emitSelectConversation?.(targetId);
 		void aether?.invoke?.("open_main_from_pet", {
-			...(isValidSessionId(sessionIdRef.current) ? { instanceId: sessionIdRef.current } : {}),
+			...(targetId ? { instanceId: targetId } : {}),
 		});
 	};
 

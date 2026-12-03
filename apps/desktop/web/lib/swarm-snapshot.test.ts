@@ -13,7 +13,7 @@ function snapshot(overrides: Partial<SwarmSnapshot> = {}): SwarmSnapshot {
 			parser: { name: "parser", conversationId: "c2", role: "worker", phase: "waiting", wakeMode: "mentions", model: "sv5", channels: ["parser"], lastReadSeq: 2 },
 		},
 		posts: [
-			{ seq: 1, agent: "coordinator", text: "@parser You own src/parser.rs.\nSecond line", at: "2026-11-21T00:00:01.000Z", kind: "brief" },
+			{ seq: 1, agent: "coordinator", text: "@parser You own src/parser.ts.\nSecond line", at: "2026-11-21T00:00:01.000Z", kind: "brief" },
 			{ seq: 2, agent: "parser", text: "Tests pass: 544 cases", at: "2026-11-21T00:00:02.000Z", kind: "post" },
 			{ seq: 3, agent: "coordinator", text: "[channel create] #ui — visuals", at: "2026-11-21T00:00:03.000Z", kind: "control", channel: "ui" },
 		],

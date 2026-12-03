@@ -18,6 +18,7 @@ import {
 } from "../../icons.tsx";
 import type { GitStatusResult } from "../../../types.ts";
 import type { PersonalGoalRecord, TodayBriefing, View } from "../../../lib/app-types.ts";
+import type { HomeDigest } from "../../../types.ts";
 import {
 	desktopApi,
 	type TechFeedCategory,
@@ -28,6 +29,7 @@ import { useAgentOS } from "../../../lib/agent-os.ts";
 import { draftStore } from "../../../lib/draft-store";
 import { activeTools, goalPercent, projectGoals, workspaceFacts } from "./now-model";
 import { WorldStateCard } from "./world-state-card.tsx";
+import { HomeDigestCard } from "./home-digest-card.tsx";
 import "./now-workbench.css";
 
 // Separate from per-chat drafts, including when navigation unmounts Today mid-send.
@@ -185,6 +187,41 @@ export function NowSurface({
 	useEffect(() => {
 		void loadTechFeed(feedTopic, false);
 	}, [feedTopic]);
+	const [digest, setDigest] = useState<HomeDigest | null>(null);
+	const [digestLoading, setDigestLoading] = useState(false);
+	const [digestError, setDigestError] = useState<string>();
+	const loadDigest = async (forceRefresh = false) => {
+		setDigestLoading(true);
+		setDigestError(undefined);
+		try {
+			setDigest(await desktopApi.getHomeDigest({ forceRefresh }));
+		} catch (error) {
+			setDigestError(error instanceof Error ? error.message : String(error));
+		} finally {
+			setDigestLoading(false);
+		}
+	};
+	// The daemon watches the same perception loop as the world model: it pushes a fresh
+	// digest whenever a world observation lands and the snapshot went stale.
+	useEffect(() => {
+		void loadDigest(false).finally(() => void desktopApi.watchHomeDigest().catch(() => undefined));
+		// Push events are best-effort; a slow poll keeps the card honest if one is dropped.
+		const poll = setInterval(() => void loadDigest(false), 60_000);
+		const unlisten = desktopApi.onConversationEvent(({ event }) => {
+			if (!event || typeof event !== "object") return;
+			const payload = event as { type?: string; digest?: HomeDigest };
+			if (payload.type === "home_digest" && payload.digest) {
+				setDigest(payload.digest);
+				setDigestError(undefined);
+			}
+		});
+		return () => {
+			clearInterval(poll);
+			unlisten();
+			void desktopApi.unwatchHomeDigest().catch(() => undefined);
+		};
+	}, []);
+
 
 	const userName = userProfile?.nickname?.trim() || "用户";
 	const hour = now.getHours();
@@ -741,6 +778,14 @@ export function NowSurface({
 					<WorldStateCard onFillPrompt={fillPrompt} />
 
 					{/* Full-Width 2-Column Editorial Tech Feed Row */}
+					<HomeDigestCard
+						digest={digest}
+						loading={digestLoading}
+						error={digestError}
+						onRefresh={() => void loadDigest(true)}
+						onOpenUrl={openUrl}
+						onComposePrompt={fillPrompt}
+					/>
 					<section className="now-card now-feed-section" aria-labelledby="now-feed-title">
 						<div className="now-card-head">
 							<h2 id="now-feed-title">

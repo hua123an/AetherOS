@@ -27,8 +27,8 @@ describe("tech-feed-ops", () => {
 						},
 						{
 							objectID: "2",
-							title: "Rust 1.92 released",
-							url: "https://example.com/rust",
+							title: "TypeScript 6.0 released",
+							url: "https://example.com/typescript",
 							points: 95,
 							created_at: "2026-11-19T07:00:00Z",
 						},

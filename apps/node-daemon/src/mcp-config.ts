@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { assertNodeWritesEnabled, dataDir } from "./paths.js";
 import { McpServerConfigSchema, type McpServerConfig } from "./contracts.js";
+export type { McpServerConfig };
 
 export const mcpConfigPath = join(dataDir, "agent", "mcp_servers.json");
 export type ConfiguredMcpServer = { config: McpServerConfig; digest: string };

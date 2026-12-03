@@ -8,8 +8,7 @@ import { promisify } from "node:util";
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { dataDir } from "../paths.js";
-import { authorizeAction, digestActionArguments, updateActionAuthorization } from "../authorization-ops.js";
-
+import { assertActionAuthorizationExecutable, authorizeAction, digestActionArguments, updateActionAuthorization } from "../authorization-ops.js";
 const execFile = promisify(execFileCallback);
 
 export const GUI_TOOL_INFOS = [
@@ -17,14 +16,14 @@ export const GUI_TOOL_INFOS = [
 		name: "gui_screenshot",
 		label: "Capture a screenshot",
 		description:
-			"Capture the current screen, a window, or a region to a PNG file and return the saved path. Use it to see what is on screen before or after GUI actions.",
+			"Capture the current screen, a window, or a region to a PNG file and return the saved path plus the display scale factor. Screenshots are in backing-store pixels; divide pixel coordinates by screenScale before passing them to gui_click, which uses logical points. Use it to see what is on screen before or after GUI actions.",
 		promptSnippet: "Capture a screenshot of the current screen",
 	},
 	{
 		name: "gui_click",
 		label: "Click at screen coordinates",
 		description:
-			"Click the mouse at screen coordinates. Supports left, double, and right clicks on the frontmost application UI.",
+			"Click the mouse at logical screen coordinates (not screenshot pixels). Supports left and double clicks on the frontmost application UI.",
 		promptSnippet: "Click the mouse at screen coordinates",
 	},
 	{
@@ -152,6 +151,43 @@ function macosOnlyError() {
 	};
 }
 
+/**
+ * Point coordinates follow the System Events / CGEvent logical space, while screencapture produces
+ * backing-store pixels; on a 2x Retina display a screenshot pixel fed back as a click coordinate
+ * lands at half the intended position.
+ */
+export function screenScalePercent(scale: number): number {
+	const percent = Math.round(scale * 100);
+	if (!Number.isFinite(percent) || percent < 100) throw new Error(`Unsupported screen scale factor: ${scale}`);
+	return percent;
+}
+
+/** Turn the integer percent reported by the scale script back into a scale factor, falling back to 1. */
+export function parseScreenScale(stdout: string): number {
+	const percent = Number.parseInt(stdout.trim(), 10);
+	return Number.isFinite(percent) && percent >= 100 ? percent / 100 : 1;
+}
+
+/** Build the AppleScript that reports the primary display's backing scale factor as an integer percent. */
+export function buildScreenScaleScript(): string {
+	return [
+		'set pixelSize to do shell script "system_profiler SPDisplaysDataType 2>/dev/null | awk \'/Resolution/ {print $2; exit}\'"',
+		"if pixelSize is \"\" then return \"100\"",
+		'set pixelWidth to (do shell script "echo " & quoted form of pixelSize & " | cut -dx -f1") as integer',
+		'tell application "Finder"',
+		"\tset logicalWidth to item 3 of (get bounds of window of desktop)",
+		"end tell",
+		"if logicalWidth is 0 then return \"100\"",
+		"return (((pixelWidth + (logicalWidth div 2)) div logicalWidth) * 100) as integer as text",
+	].join("\n");
+}
+
+/** Scale a captured PNG and everything measured on it back into click coordinates in one step. */
+export function toPointCoordinates(pixelX: number, pixelY: number, scale: number): { x: number; y: number } {
+	if (!Number.isFinite(scale) || scale <= 0) throw new Error(`Unsupported screen scale factor: ${scale}`);
+	return { x: Math.round(pixelX / scale), y: Math.round(pixelY / scale) };
+}
+
 export function createGuiTools(
 	cwd: string,
 	mandateId: string | (() => string),
@@ -162,6 +198,14 @@ export function createGuiTools(
 			return realpathSync.native(cwd);
 		} catch {
 			return resolve(cwd);
+		}
+	};
+	const readScreenScale = async (signal?: AbortSignal): Promise<number> => {
+		try {
+			const { stdout } = await execFile("/usr/bin/osascript", ["-e", buildScreenScaleScript()], { encoding: "utf8", timeout: 5000, ...(signal ? { signal } : {}) });
+			return parseScreenScale(stdout);
+		} catch {
+			return 1;
 		}
 	};
 
@@ -182,7 +226,7 @@ export function createGuiTools(
 			signal?.throwIfAborted();
 			const authorization = authorizeAction({
 				mandateId: resolveMandateId(),
-				capability: "system.memory.read",
+				capability: "system.screen.capture",
 				action: "tool:gui_screenshot",
 				resource: resourcePath(),
 				argumentsDigest: digestActionArguments(JSON.stringify(params ?? {})),
@@ -191,6 +235,8 @@ export function createGuiTools(
 				return { content: [{ type: "text", text: `Screenshot denied: ${authorization.reason}` }], details: undefined, isError: true };
 			}
 			try {
+				updateActionAuthorization(authorization.authorizationId, "authorized", "Screen capture grant accepted");
+				assertActionAuthorizationExecutable(authorization.authorizationId);
 				const dir = join(dataDir, "gui", "screenshots");
 				await mkdir(dir, { recursive: true });
 				const outPath = join(dir, `screenshot-${Date.now()}-${randomUUID().slice(0, 8)}.png`);
@@ -201,9 +247,10 @@ export function createGuiTools(
 				});
 				await execFile("/usr/sbin/screencapture", args, { encoding: "utf8", timeout: 8000, signal });
 				const info = await stat(outPath);
+				const screenScale = await readScreenScale(signal);
 				updateActionAuthorization(authorization.authorizationId, "succeeded", `Captured screenshot to ${outPath}`);
 				return {
-					content: [{ type: "text", text: JSON.stringify({ captured: true, path: outPath, bytes: info.size }, null, 2) }],
+					content: [{ type: "text", text: JSON.stringify({ captured: true, path: outPath, bytes: info.size, screenScale }, null, 2) }],
 					details: undefined,
 				};
 			} catch (error) {
@@ -227,7 +274,7 @@ export function createGuiTools(
 			signal?.throwIfAborted();
 			const authorization = authorizeAction({
 				mandateId: resolveMandateId(),
-				capability: "shell.execute",
+				capability: "system.ui.control",
 				action: "tool:gui_click",
 				resource: resourcePath(),
 				argumentsDigest: digestActionArguments(JSON.stringify(params ?? {})),
@@ -236,6 +283,8 @@ export function createGuiTools(
 				return { content: [{ type: "text", text: `Click denied: ${authorization.reason}` }], details: undefined, isError: true };
 			}
 			try {
+				updateActionAuthorization(authorization.authorizationId, "authorized", "UI control grant accepted");
+				assertActionAuthorizationExecutable(authorization.authorizationId);
 				const script = buildClickScript(params.x, params.y, params.button ?? "left");
 				await execFile("/usr/bin/osascript", ["-e", script], { encoding: "utf8", timeout: 5000, signal });
 				updateActionAuthorization(authorization.authorizationId, "succeeded", `Clicked at (${params.x}, ${params.y})`);
@@ -262,7 +311,7 @@ export function createGuiTools(
 			signal?.throwIfAborted();
 			const authorization = authorizeAction({
 				mandateId: resolveMandateId(),
-				capability: "shell.execute",
+				capability: "system.ui.control",
 				action: "tool:gui_type",
 				resource: resourcePath(),
 				argumentsDigest: digestActionArguments(JSON.stringify(params ?? {})),
@@ -271,6 +320,8 @@ export function createGuiTools(
 				return { content: [{ type: "text", text: `Type denied: ${authorization.reason}` }], details: undefined, isError: true };
 			}
 			try {
+				updateActionAuthorization(authorization.authorizationId, "authorized", "UI control grant accepted");
+				assertActionAuthorizationExecutable(authorization.authorizationId);
 				await execFile("/usr/bin/osascript", ["-e", buildKeystrokeScript(), params.text], { encoding: "utf8", timeout: 10000, signal });
 				updateActionAuthorization(authorization.authorizationId, "succeeded", `Typed ${params.text.length} characters`);
 				return {
@@ -302,7 +353,7 @@ export function createGuiTools(
 			signal?.throwIfAborted();
 			const authorization = authorizeAction({
 				mandateId: resolveMandateId(),
-				capability: "shell.execute",
+				capability: "system.ui.control",
 				action: "tool:gui_key",
 				resource: resourcePath(),
 				argumentsDigest: digestActionArguments(JSON.stringify(params ?? {})),
@@ -312,6 +363,8 @@ export function createGuiTools(
 			}
 			try {
 				const script = buildKeyScript(params.key, params.modifiers ?? []);
+				updateActionAuthorization(authorization.authorizationId, "authorized", "UI control grant accepted");
+				assertActionAuthorizationExecutable(authorization.authorizationId);
 				await execFile("/usr/bin/osascript", ["-e", script], { encoding: "utf8", timeout: 5000, signal });
 				updateActionAuthorization(authorization.authorizationId, "succeeded", `Pressed ${params.key}`);
 				return {
