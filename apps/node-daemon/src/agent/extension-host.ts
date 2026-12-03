@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
-import { lstat, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,28 @@ import { getDisabledExtensionIds, resolveInstalledPackageExtensionEntries } from
 import { dataDir } from "../paths.js";
 import type { JevApprovalHandler } from "./capability-gateway.js";
 import { enforceProcessTreeRssLimit, signalProcessTree } from "./process-memory.js";
+
+const FAILED_EXTENSION_COOLDOWN_MS = 5 * 60_000;
+const failedExtensionLoads = new Map<string, { failedAt: number; error: string }>();
+
+export function clearFailedExtensionLoadCache(): void {
+	failedExtensionLoads.clear();
+}
+
+async function extensionFailureKey(path: string): Promise<string> {
+	const info = await stat(path).catch(() => undefined);
+	return `${path}\0${info ? Math.trunc(info.mtimeMs) : 0}`;
+}
+
+function isRecentlyFailedExtension(key: string): boolean {
+	const record = failedExtensionLoads.get(key);
+	if (!record) return false;
+	if (Date.now() - record.failedAt > FAILED_EXTENSION_COOLDOWN_MS) {
+		failedExtensionLoads.delete(key);
+		return false;
+	}
+	return true;
+}
 
 function signalExtensionGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
 	signalProcessTree(child, signal);
@@ -414,13 +436,21 @@ export async function loadIsolatedPiExtensions(agentDir: string, mandateId: stri
 	const interceptors: IsolatedPiInterceptors[] = [];
 	if (!mandateId || candidates.length === 0) return { tools, commands, interceptors, dispatchEvent: async () => {}, dispose() {} };
 
-	const grantedRoots = new Set<string>();
+	const activeCandidates: Array<{ path: string; scopeRoot: string; catalogRoot?: string; failureKey: string }> = [];
 	for (const candidate of candidates) {
+		const failureKey = await extensionFailureKey(candidate.path);
+		if (isRecentlyFailedExtension(failureKey)) continue;
+		activeCandidates.push({ ...candidate, failureKey });
+	}
+	if (activeCandidates.length === 0) return { tools, commands, interceptors, dispatchEvent: async () => {}, dispose() {} };
+
+	const grantedRoots = new Set<string>();
+	for (const candidate of activeCandidates) {
 		if (grantedRoots.has(candidate.scopeRoot)) continue;
 		grantedRoots.add(candidate.scopeRoot);
 		await grantMandateCapability({ mandateId, capability: "extension.invoke", scopePath: candidate.scopeRoot, constraints: { approvalRequired: true, isolatedProcess: true } });
 	}
-	for (const { path, catalogRoot } of candidates) {
+	for (const { path, catalogRoot, failureKey } of activeCandidates) {
 		const authorization = authorizeAction({ mandateId, capability: "extension.invoke", action: "load", resource: path, argumentsDigest: digestActionArguments(path) });
 		if (!authorization.allowed) continue;
 		updateActionAuthorization(authorization.authorizationId, "authorized", "Installed extension scope and active mandate accepted");
@@ -443,6 +473,7 @@ export async function loadIsolatedPiExtensions(agentDir: string, mandateId: stri
 			decision = "approved";
 			updateActionAuthorization(authorization.authorizationId, "approved", "User approved isolated extension loading");
 			host = await PiExtensionProcess.start(path, sessionEntries);
+			failedExtensionLoads.delete(failureKey);
 			hosts.push(host);
 			const loadedHost = host;
 			tools.push(...await loadedHost.tools(mandateId, requestApproval));
@@ -462,8 +493,12 @@ export async function loadIsolatedPiExtensions(agentDir: string, mandateId: stri
 			if (catalogRoot) {
 				await updateCommandCatalog(catalogRoot, path, []).catch((catalogError) => console.error(`[pi-extension] could not update command catalog: ${String(catalogError)}`));
 			}
-			if (decision !== "denied") updateActionAuthorization(authorization.authorizationId, "failed", error instanceof Error ? error.message : String(error));
-			console.error(`[pi-extension] failed to isolate ${path}: ${error instanceof Error ? error.message : String(error)}`);
+			const message = error instanceof Error ? error.message : String(error);
+			if (decision !== "denied") {
+				failedExtensionLoads.set(failureKey, { failedAt: Date.now(), error: message });
+				updateActionAuthorization(authorization.authorizationId, "failed", message);
+			}
+			console.error(`[pi-extension] failed to isolate ${path}: ${message}`);
 		}
 	}
 	return {

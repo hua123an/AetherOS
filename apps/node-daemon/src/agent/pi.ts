@@ -41,7 +41,7 @@ import type { createBrowserTools } from "./browser-tools.js";
 import { createCalendarTools } from "./calendar-tools.js";
 import { searchSemanticMemory } from "../semantic-memory.js";
 import { memoryOverview } from "../memory-overview.js";
-import { loadMcpTools } from "./mcp-tools.js";
+import { loadMcpTools, resolveMcpTurnWaitMs } from "./mcp-tools.js";
 import { wrapJevTools } from "../jev-runtime.js";
 import { assertActionAuthorizationExecutable, authorizeAction, beginExecutionMandate, closeExecutionMandate, digestActionArguments, registerMandateRevocationHandler, updateActionAuthorization, type MandateOutcome } from "../authorization-ops.js";
 import { buildRuntimeContextAsync } from "../context-builder.js";
@@ -315,6 +315,8 @@ export function shouldDeferOptionalTools(): boolean {
  * skill is worth opening.
  */
 export const SKILL_CATALOG_MAX_BYTES = 4_000;
+/** Default byte budget for the skill catalog on unconstrained models so dozens of installed skills never bloat cold TTFT. */
+export const DEFAULT_SKILL_CATALOG_MAX_BYTES = 6_000;
 
 /** Build a Pi SDK `SettingsManager` populated with AetherOS's cache-warming, transport, and v1.6.1 notice settings. */
 export function buildPiSettingsManager(appSettings: Record<string, unknown> = {}): SettingsManager {
@@ -923,7 +925,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 		mkdir(piRuntimeDir, { recursive: true, mode: 0o700 }),
 	]);
 	const appSettingsPromise = getAppSettings();
-	const [appSettings, aetherModels, modelRuntime, isolatedExtensions, loadedMcp, browserModule, userProfile, codingTools, packageSkillDirs, disabledSkillNames] = await Promise.all([
+	const [appSettings, aetherModels, modelRuntime, isolatedExtensions, browserModule, userProfile, codingTools, packageSkillDirs, disabledSkillNames] = await Promise.all([
 		appSettingsPromise,
 		loadAetherPiModelConfig(),
 		ModelRuntime.create({
@@ -935,11 +937,6 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 		extensionsEnabled && !minimalContext
 			? loadIsolatedPiExtensions(agentDir, getMandateId(), approvalHandler, sessionEntries)
 			: Promise.resolve({ tools: [], commands: [], interceptors: [], dispatchEvent: async () => {}, dispose: () => {} }),
-		!minimalContext && extensionsEnabled && getMandateId() && !mcpLoadedByHost
-			// `pooled` reuses the daemon's warm MCP clients: an in-process turn no longer gets the
-			// host's pooled lease, and reconnecting every server each turn would undo the win.
-			? loadMcpTools({ cwd, mandateId: getMandateId(), signal, scope: uiSessionId, requestApproval: approvalHandler, onServerState: onMcpServerState, pooled: true })
-			: Promise.resolve({ tools: [], dispose: async () => {} }),
 		!minimalContext ? import("./browser-tools.js") : Promise.resolve(undefined),
 		getUserProfile(),
 		codingMode
@@ -951,6 +948,20 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 		minimalContext ? Promise.resolve([] as string[]) : resolveInstalledPackageSkillDirs().catch(() => [] as string[]),
 		minimalContext ? Promise.resolve(new Set<string>()) : getDisabledSkillNames().catch(() => new Set<string>()),
 	]);
+	// Load MCP tools AFTER isolated extension grants settle so `grantMandateCapability("extension.invoke")`
+	// cannot bump policy_revision and expire in-flight `mcp.invoke` connect authorizations.
+	const loadedMcp = !minimalContext && extensionsEnabled && getMandateId() && !mcpLoadedByHost
+		? await loadMcpTools({
+			cwd,
+			mandateId: getMandateId(),
+			signal,
+			scope: uiSessionId,
+			requestApproval: approvalHandler,
+			onServerState: onMcpServerState,
+			pooled: true,
+			connectBudgetMs: executionSource === "interactive_session" || !executionSource ? resolveMcpTurnWaitMs() : undefined,
+		})
+		: { tools: [], dispose: async () => {} };
 	registerAetherProviders(modelRuntime, aetherModels.providers);
 	let model: Model<any> | undefined;
 	const effectiveModelChoice = modelChoice ?? aetherModels.defaultModel;
@@ -1247,20 +1258,23 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 			...(toolSearchPlan.enableToolSearch ? [createToolSearchExtension()] : []),
 			createProviderResponseTelemetryExtension(() => activeTurnCtx.onProviderStatus, { dynamic: true }),
 			(pi) => {
-				pi.on("before_agent_start", (event, context) => {
+				const skillCatalogBudget = (provider?: string, modelId?: string): number => {
 					const configuredModel = aetherModels.providers
-						.find((provider) => provider.providerId === context.model?.provider)?.models
-						.find((entry) => entry.id === context.model?.id);
-					if (!configuredModel?.maxHistoryBytes) return;
-					const catalog = compactSkillCatalog(event.systemPromptOptions.skills, SKILL_CATALOG_MAX_BYTES);
+						.find((entry) => entry.providerId === provider)?.models
+						.find((entry) => entry.id === modelId);
+					return configuredModel?.maxHistoryBytes ? SKILL_CATALOG_MAX_BYTES : DEFAULT_SKILL_CATALOG_MAX_BYTES;
+				};
+				pi.on("before_agent_start", (event, context) => {
+					if (!event.systemPromptOptions.skills?.length) return;
+					const budget = skillCatalogBudget(context.model?.provider, context.model?.id);
+					const catalog = compactSkillCatalog(event.systemPromptOptions.skills, budget);
 					if (catalog) event.systemPromptOptions.sections.skills = catalog;
 				});
 				pi.on("context_with_system", (event, context) => {
-					const configuredModel = aetherModels.providers
-						.find((provider) => provider.providerId === context.model?.provider)?.models
-						.find((entry) => entry.id === context.model?.id);
-					if (!configuredModel?.maxHistoryBytes) return;
-					return { messages: compactRelaySkillMessages(event.messages, compactSkillCatalog(resourceLoader.getSkills().skills, SKILL_CATALOG_MAX_BYTES)) };
+					const skills = resourceLoader.getSkills().skills;
+					if (!skills.length) return;
+					const budget = skillCatalogBudget(context.model?.provider, context.model?.id);
+					return { messages: compactRelaySkillMessages(event.messages, compactSkillCatalog(skills, budget)) };
 				});
 			},
 			...(minimalContext ? [] : [createRuntimeContextRefreshExtension(cwd, activeTurnCtx.contextQuery, getMandateId() || undefined, uiSessionId, activeTurnCtx.precomputedRuntimeContext, activeTurnCtx)]),
@@ -1284,17 +1298,30 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 					...globalSkillPaths(join(homedir(), ".agents", "skills")),
 					...globalSkillPaths(join(cwd, ".agents", "skills")),
 				],
-			...(disabledSkillNames.size > 0
-				? {
-					skillsOverride: (base) => ({
-						skills: base.skills.filter((skill) => !disabledSkillNames.has(skill.name.toLowerCase())
-							&& !disabledSkillNames.has(basename(skill.baseDir).toLowerCase())),
-						diagnostics: base.diagnostics,
-					}),
-				}
-				: {}),
+			skillsOverride: (base) => {
+				const seenNames = new Set<string>();
+				const filtered = base.skills.filter((skill) => {
+					const lowerName = skill.name.toLowerCase();
+					if (disabledSkillNames.has(lowerName) || disabledSkillNames.has(basename(skill.baseDir).toLowerCase())) {
+						return false;
+					}
+					if (seenNames.has(lowerName)) return false;
+					seenNames.add(lowerName);
+					return true;
+				});
+				return { skills: filtered, diagnostics: base.diagnostics };
+			},
 		});
-		await resourceLoader.reload({ resolveProjectTrust: async () => false });
+		const precomputedContextPromise = !minimalContext && activeTurnCtx.precomputedRuntimeContext === undefined
+			? buildRuntimeContextAsync(cwd, activeTurnCtx.contextQuery, getMandateId() || undefined, uiSessionId).catch(() => undefined)
+			: Promise.resolve(activeTurnCtx.precomputedRuntimeContext);
+		const [, resolvedPreContext] = await Promise.all([
+			resourceLoader.reload({ resolveProjectTrust: async () => false }),
+			precomputedContextPromise,
+		]);
+		if (resolvedPreContext !== undefined && activeTurnCtx.precomputedRuntimeContext === undefined) {
+			activeTurnCtx.precomputedRuntimeContext = resolvedPreContext;
+		}
 		const created = await createAgentSession({
 			cwd,
 			agentDir,
@@ -1619,7 +1646,8 @@ export async function runPiTurnInProcess({ prompt, images, signal, onSession, on
 		const noticeObserver = createPiSessionNoticeObserver(created.settingsManager, (notice) => {
 			onEvent?.(notice as unknown as AgentSessionEvent);
 		});
-		if (onEvent || effectiveBudget || dispatchExtensionEvent) unsubscribe = session.subscribe((event) => {
+		if (onEvent || effectiveBudget || dispatchExtensionEvent || auditTimer) unsubscribe = session.subscribe((event) => {
+			if (auditTimer) auditTimer.observe(event as unknown as Record<string, unknown>);
 			if (event.type === "message_end" && onCheckpointMessage) {
 				if (event.message.role === "user" && skipInitialUserCheckpoint) skipInitialUserCheckpoint = false;
 				else {

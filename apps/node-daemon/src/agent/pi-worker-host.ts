@@ -13,7 +13,7 @@ import { buildRuntimeContextAsync } from "../context-builder.js";
 import { finishMcpServerState, setMcpServerState } from "../mcp-config.js";
 import { finishAutonomousAction, finishPiRunBudget, piWorkerCapacityError, recordPiRunBudgetUsage, registerKillSwitchHandler, reserveAutonomousAction, reservePiRunBudget, reservePiWorkerTree, type PiUsageCategory } from "../safety-ops.js";
 import { requestCapabilityApproval, type JevApprovalHandler } from "./capability-gateway.js";
-import { disposeMcpPool, loadMcpTools } from "./mcp-tools.js";
+import { disposeMcpPool, loadMcpTools, resolveMcpTurnWaitMs } from "./mcp-tools.js";
 import { loadAetherPiModelConfig } from "./model-config.js";
 import { fingerprintAetherModelConfig } from "./pi-completion.js";
 import { DEFAULT_PI_RUN_BUDGET, enforceHardRunLimits, INTERACTIVE_RUN_MS, INTERACTIVE_RUN_TOKENS, MAX_INTERACTIVE_TOOL_CALLS, interactiveRunBudget, type PiRunBudget } from "./run-governance.js";
@@ -877,6 +877,7 @@ async function runPiTurnWithReservedMemory(
 						signal: options.signal,
 						requestApproval: approvalHandler,
 						pooled: true,
+						connectBudgetMs: executionSource === "interactive_session" ? resolveMcpTurnWaitMs() : undefined,
 						onServerState: options.onMcpServerState,
 					})
 					: Promise.resolve({ tools: [], dispose: async () => {} }),
