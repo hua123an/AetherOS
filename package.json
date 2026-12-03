@@ -19,7 +19,7 @@
     "homepage:dev": "yarn --cwd apps/homepage dev",
     "homepage:build": "yarn --cwd apps/homepage build",
     "homepage:preview": "yarn --cwd apps/homepage preview",
-    "typecheck": "yarn --cwd apps/desktop typecheck && yarn --cwd apps/node-daemon typecheck",
+    "typecheck": "yarn --cwd packages/superagent build && yarn --cwd apps/desktop typecheck && yarn --cwd apps/node-daemon typecheck",
     "test": "yarn --cwd apps/desktop test",
     "cost": "python3 scripts/cost-baseline.py",
     "verify:chat-scroll": "node scripts/verify-chat-scroll.mjs",
