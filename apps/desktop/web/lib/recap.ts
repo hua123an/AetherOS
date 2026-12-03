@@ -16,7 +16,7 @@ function cleanMarkdown(str: string): string {
 }
 
 export function isCommandLike(str: string): boolean {
-	return /^(?:npm|pnpm|yarn|npx|git|cargo|pytest|python|node|docker|make|bun|go)\b/.test(str.trim());
+	return /^(?:npm|pnpm|yarn|npx|git|pytest|python|node|docker|make|bun|go)\b/.test(str.trim());
 }
 
 export function extractRecapAndSuggestions(

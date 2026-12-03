@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light" data-theme-flavor="light-default" class="light">
+<html lang="zh-CN" data-theme="light" class="light">
 	<head>
 		<meta charset="UTF-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-		<title>OpenPI</title>
+		<title>AetherOS</title>
+		<link rel="icon" type="image/png" href="./aetheros-icon.png" />
 		<style>
 			:root {
 				color-scheme: light dark;
@@ -25,21 +26,208 @@
 				height: 100%;
 				background: transparent;
 			}
+
+			/* ── Launch splash ──────────────────────────────────────────────
+			   Rendered by the HTML parser, before React or the bundle, so the
+			   first paint is the brand instead of a transparent/white window.
+			   `main.tsx` adds `.is-ready` after the app has mounted. */
+			#aether-splash {
+				position: fixed;
+				inset: 0;
+				z-index: 2147483647;
+				display: grid;
+				place-items: center;
+				background:
+					radial-gradient(520px 320px at 50% 42%, rgba(15, 118, 110, 0.08), transparent 72%),
+					#f1f3f6;
+				color: #111827;
+				opacity: 1;
+				visibility: visible;
+				transform: scale(1);
+				transition:
+					opacity 380ms cubic-bezier(0.22, 1, 0.36, 1),
+					transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+					visibility 380ms;
+				pointer-events: none;
+			}
+			[data-theme="dark"] #aether-splash {
+				background:
+					radial-gradient(520px 320px at 50% 42%, rgba(45, 212, 191, 0.10), transparent 72%),
+					#0d0f12;
+				color: #f3f5f8;
+			}
+			#aether-splash.is-ready {
+				opacity: 0;
+				transform: scale(1.015);
+				visibility: hidden;
+			}
+			html.no-splash #aether-splash {
+				display: none;
+			}
+			.aether-splash-stage {
+				display: flex;
+				flex-direction: column;
+				align-items: center;
+				gap: 16px;
+			}
+			.aether-splash-orbit {
+				position: relative;
+				width: 84px;
+				height: 84px;
+				display: grid;
+				place-items: center;
+				animation: aether-pop 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+			}
+			.aether-splash-ring {
+				position: absolute;
+				inset: 0;
+				border-radius: 24px;
+				padding: 1.5px;
+				background: conic-gradient(
+					from 0deg,
+					rgba(15, 118, 110, 0.55) 0deg,
+					rgba(3, 105, 161, 0.35) 90deg,
+					transparent 180deg,
+					rgba(15, 118, 110, 0.12) 270deg,
+					rgba(15, 118, 110, 0.55) 360deg
+				);
+				-webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+				-webkit-mask-composite: xor;
+				mask-composite: exclude;
+				animation: aether-orbit 2.4s linear infinite;
+			}
+			[data-theme="dark"] .aether-splash-ring {
+				background: conic-gradient(
+					from 0deg,
+					rgba(45, 212, 191, 0.65) 0deg,
+					rgba(96, 165, 250, 0.40) 90deg,
+					transparent 180deg,
+					rgba(45, 212, 191, 0.14) 270deg,
+					rgba(45, 212, 191, 0.65) 360deg
+				);
+			}
+			.aether-splash-icon {
+				position: relative;
+				z-index: 1;
+				width: 60px;
+				height: 60px;
+				border-radius: 15px;
+				object-fit: cover;
+				box-shadow:
+					0 10px 28px rgba(15, 23, 42, 0.16),
+					0 2px 6px rgba(15, 23, 42, 0.08);
+			}
+			[data-theme="dark"] .aether-splash-icon {
+				box-shadow:
+					0 12px 32px rgba(0, 0, 0, 0.55),
+					0 0 0 1px rgba(255, 255, 255, 0.08);
+			}
+			.aether-splash-word {
+				font-family: "Archivo Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+				font-size: 22px;
+				font-weight: 600;
+				letter-spacing: -0.03em;
+				line-height: 1;
+				animation: aether-rise 540ms 60ms cubic-bezier(0.22, 1, 0.36, 1) both;
+			}
+			.aether-splash-sub {
+				margin-top: -10px;
+				font-family: "Martian Mono Variable", "SF Mono", ui-monospace, Menlo, monospace;
+				font-size: 9.5px;
+				letter-spacing: 0.28em;
+				opacity: 0.46;
+				animation: aether-rise 540ms 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+			}
+			.aether-splash-line {
+				width: 112px;
+				height: 2px;
+				margin-top: 4px;
+				border-radius: 999px;
+				background: rgba(15, 23, 42, 0.08);
+				overflow: hidden;
+			}
+			[data-theme="dark"] .aether-splash-line {
+				background: rgba(255, 255, 255, 0.10);
+			}
+			.aether-splash-line span {
+				display: block;
+				width: 100%;
+				height: 100%;
+				border-radius: 999px;
+				background: linear-gradient(90deg, #0f766e, #0369a1);
+				transform-origin: left center;
+				animation: aether-line 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+			}
+			[data-theme="dark"] .aether-splash-line span {
+				background: linear-gradient(90deg, #2dd4bf, #60a5fa);
+			}
+			@keyframes aether-pop {
+				from {
+					opacity: 0;
+					transform: scale(0.88);
+				}
+				to {
+					opacity: 1;
+					transform: scale(1);
+				}
+			}
+			@keyframes aether-orbit {
+				to {
+					transform: rotate(360deg);
+				}
+			}
+			@keyframes aether-rise {
+				from {
+					opacity: 0;
+					transform: translateY(8px);
+				}
+				to {
+					opacity: 1;
+					transform: translateY(0);
+				}
+			}
+			@keyframes aether-line {
+				from {
+					transform: scaleX(0);
+				}
+				to {
+					transform: scaleX(1);
+				}
+			}
+			@media (prefers-reduced-motion: reduce) {
+				.aether-splash-orbit,
+				.aether-splash-ring,
+				.aether-splash-word,
+				.aether-splash-sub,
+				.aether-splash-line span {
+					animation: none;
+				}
+				.aether-splash-orbit,
+				.aether-splash-word,
+				.aether-splash-sub {
+					opacity: 1;
+					transform: none;
+				}
+			}
 		</style>
 		<script>
-			if (typeof window !== "undefined" && window.location.search.includes("window=island")) {
+			const isMacOS = /Macintosh|Mac OS X/i.test(navigator.userAgent) && !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+			if (isMacOS && (window.location.search.includes("window=island") || window.location.search.includes("window=pet"))) {
 				document.documentElement.classList.add("island-mode");
 			}
-			if (typeof navigator !== "undefined" && /Macintosh|Mac OS X/i.test(navigator.userAgent)) {
+			if (window.location.search.includes("window=island") ||
+				window.location.search.includes("window=pet") ||
+				window.location.search.includes("shell=mobile")) {
+				document.documentElement.classList.add("no-splash");
+			}
+			if (isMacOS) {
 				document.documentElement.classList.add("platform-darwin");
 			}
 			try {
-				const theme = localStorage.getItem("openpi-theme") || "light";
+				const theme = localStorage.getItem("aether-theme") || "light";
 				const isDark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
 				const effectiveMode = isDark ? "dark" : "light";
-				const flavor = localStorage.getItem("openpi-theme-flavor") || (isDark ? "dark-default" : "light-default");
 				document.documentElement.setAttribute("data-theme", effectiveMode);
-				document.documentElement.setAttribute("data-theme-flavor", flavor);
 				if (isDark) {
 					document.documentElement.classList.add("dark");
 					document.documentElement.classList.remove("light");
@@ -51,6 +239,17 @@
 		</script>
 	</head>
 	<body>
+		<div id="aether-splash" role="status" aria-label="AetherOS 正在启动">
+			<div class="aether-splash-stage">
+				<div class="aether-splash-orbit" aria-hidden="true">
+					<span class="aether-splash-ring"></span>
+					<img class="aether-splash-icon" src="./aetheros-icon.png" alt="" width="60" height="60" />
+				</div>
+				<div class="aether-splash-word">AetherOS</div>
+				<div class="aether-splash-sub">PERSONAL AGENT</div>
+				<div class="aether-splash-line" aria-hidden="true"><span></span></div>
+			</div>
+		</div>
 		<div id="root"></div>
 		<script type="module" src="/main.tsx"></script>
 	</body>

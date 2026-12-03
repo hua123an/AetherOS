@@ -175,6 +175,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 	const [appSettings, setAppSettings] = useState<AppSettings>({});
 	const [defaultProvider, setDefaultProvider] = useState<string>("");
 	const [defaultModel, setDefaultModel] = useState<string>("");
+	const [savingSwarmModels, setSavingSwarmModels] = useState(false);
 	const [thinkingLevel, setThinkingLevel] = useState<string>("off");
 	const [reviewerSettings, setReviewerSettings] = useState<ReviewerSettings>({
 		enabled: false,
@@ -247,7 +248,6 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			const activeProv = settings?.defaultProvider || (providerKeys.includes("自建") ? "自建" : providerKeys[0] || "");
 			if (activeProv) {
 				setDefaultProvider(activeProv);
-				setExpandedProviders((prev) => (prev.size === 0 ? new Set([activeProv]) : prev));
 			}
 			if (settings) {
 				setAppSettings(settings);
@@ -303,9 +303,21 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			await desktopApi.updateAppSettings({ defaultModel: modelId, defaultProvider: providerId });
 			setDefaultModel(modelId);
 			setDefaultProvider(providerId);
-			window.dispatchEvent(new Event("openpi:app-settings-changed"));
+			window.dispatchEvent(new Event("aether:app-settings-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
+		}
+	};
+
+	const saveSwarmModel = async (key: "swarmDispatchModel" | "swarmReviewModel", value: string) => {
+		setSavingSwarmModels(true);
+		try {
+			const settings = await desktopApi.updateAppSettings({ [key]: value });
+			setAppSettings(settings);
+		} catch (err) {
+			setError(err instanceof Error ? err.message : String(err));
+		} finally {
+			setSavingSwarmModels(false);
 		}
 	};
 
@@ -314,7 +326,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 		try {
 			await desktopApi.updateAppSettings({ defaultThinkingLevel: level });
 			setThinkingLevel(level);
-			window.dispatchEvent(new Event("openpi:app-settings-changed"));
+			window.dispatchEvent(new Event("aether:app-settings-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -326,7 +338,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 		setReviewerSettings(next);
 		try {
 			await desktopApi.updateAppSettings({ reviewer: next });
-			window.dispatchEvent(new Event("openpi:app-settings-changed"));
+			window.dispatchEvent(new Event("aether:app-settings-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -375,7 +387,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 				ok: true,
 			});
 			setTimeout(() => setSyncNotice(null), 4000);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setSyncNotice({
 				providerId,
@@ -409,7 +421,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			await loadData();
 			setFormNotice({ text: `已成功从端点获取并同步 ${res.count} 个模型！`, ok: true });
 			setTimeout(() => setFormNotice(null), 4000);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setFormNotice({
 				text: `获取失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -450,7 +462,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 				ok: true,
 			});
 			setTimeout(() => setBatchNotice(null), 5000);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setBatchNotice({
 				text: `自动探测失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -477,7 +489,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 				ok: true,
 			});
 			setTimeout(() => setBatchNotice(null), 5000);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setBatchNotice({
 				text: `测定失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -507,7 +519,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			setBatchMenuOpenId(null);
 			setBatchNotice({ text: noticeText, ok: true });
 			setTimeout(() => setBatchNotice(null), 3500);
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -538,7 +550,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			setIsNewProvider(false);
 			setEditFormModels([]);
 			await loadData();
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -550,7 +562,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 		try {
 			await desktopApi.deleteModelProvider(id);
 			await loadData();
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -605,7 +617,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			setNewModelId("");
 			setNewModelName("");
 			await loadData();
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -621,7 +633,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 			const nextModels = currentModels.filter((m) => (typeof m === "string" ? m : m.id) !== modelId);
 			await desktopApi.saveModelProvider(providerId, { ...prov, models: nextModels as any });
 			await loadData();
-			window.dispatchEvent(new Event("openpi:model-providers-changed"));
+			window.dispatchEvent(new Event("aether:model-providers-changed"));
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		}
@@ -655,7 +667,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 		setVisionSaving(true);
 		try {
 			const next = await desktopApi.configureVisionFallback({
-				enabled: visionConfig?.enabled !== false,
+				enabled: visionConfig?.enabled === true,
 				model: visionModel,
 				...(visionApiKey.trim() ? { apiKey: visionApiKey.trim() } : {}),
 			});
@@ -745,6 +757,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 						<div className="hero-select-wrapper">
 							<select
 								className="hero-select"
+								aria-label="主力模型"
 								value={defaultModel}
 								onChange={(e) => {
 									const nextModel = e.target.value;
@@ -777,6 +790,42 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 					</div>
 				</div>
 
+				<div className="thinking-budget-row">
+					<div className="thinking-budget-left">
+						<strong>Swarm 协调模型</strong>
+						<p>派发模型负责拆分任务。验收模型按原始要求汇总成员结果。</p>
+					</div>
+					<div className="hero-model-actions">
+						{([
+							["swarmDispatchModel", "派发模型"],
+							["swarmReviewModel", "验收模型"],
+						] as const).map(([key, label]) => (
+							<label key={key}>
+								<span>{label}</span>
+								<div className="hero-select-wrapper">
+									<select
+										className="hero-select"
+										value={appSettings[key] ?? ""}
+										disabled={savingSwarmModels}
+										onChange={(event) => void saveSwarmModel(key, event.target.value)}
+									>
+										<option value="">沿用会话模型</option>
+										{appSettings[key] && !allModels.some((m) => `${m.provider}/${m.id}` === appSettings[key]) && (
+											<option value={appSettings[key]} disabled>{appSettings[key]}（不可用）</option>
+										)}
+										{allModels.map((m) => (
+											<option key={`${m.provider}/${m.id}`} value={`${m.provider}/${m.id}`}>
+												{m.name} ({m.provider})
+											</option>
+										))}
+									</select>
+									<ChevronDown size={14} className="hero-select-icon" />
+								</div>
+							</label>
+						))}
+					</div>
+				</div>
+
 				{/* Latency Pill if tested */}
 				{pingResults[defaultProvider] && (
 					<div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
@@ -793,17 +842,17 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 				<div className="thinking-budget-row">
 					<div className="thinking-budget-left">
 						<strong>
-							<Cpu size={14} /> 思考预算等级 (Thinking Level)
+							<Cpu size={14} /> 思考强度
 						</strong>
 						<span>控制模型深度思考推导的上下文配额</span>
 					</div>
 					<div className="segmented-pill-group">
 						{[
-							{ id: "off", label: "Off 极速" },
-							{ id: "low", label: "Low 轻度" },
-							{ id: "medium", label: "Medium 标准" },
-							{ id: "high", label: "High 深度" },
-							{ id: "max", label: "Max 极客" },
+							{ id: "off", label: "关闭" },
+							{ id: "low", label: "轻度" },
+							{ id: "medium", label: "标准" },
+							{ id: "high", label: "深度" },
+							{ id: "max", label: "最高" },
 						].map((item) => (
 							<button
 								key={item.id}
@@ -816,149 +865,13 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 						))}
 					</div>
 				</div>
-			</section>
+				</section>
 
-			{/* ── 1.5 Third-Party Model Reviewer Card (Actor-Critic) ── */}
-			<section className={`hero-reviewer-card ${!reviewerSettings.enabled ? "disabled" : ""}`}>
-				<div className="hero-model-top">
-					<div className="hero-model-info">
-						<div className="hero-reviewer-avatar">
-							<Shield size={24} />
-						</div>
-						<div className="hero-model-details">
-							<span className="hero-model-tag" style={{ color: "#8b5cf6" }}>
-								<Sparkles size={12} /> 第三方独立模型评审 (Actor-Critic)
-							</span>
-							<span className="hero-model-name">
-								{reviewerSettings.model || "(未指定评审模型)"}
-							</span>
-							<span className="hero-model-provider">
-								服务商: {reviewerSettings.provider || "(跟随模型)"} · {reviewerSettings.enabled ? "状态: 质检拦截已生效" : "状态: 暂未开启 (仅主模型独断)"}
-							</span>
-						</div>
-					</div>
-
-					<div className="hero-model-actions">
-						<button
-							type="button"
-							className={`button ${reviewerSettings.enabled ? "primary" : "secondary"}`}
-							style={{
-								padding: "8px 14px",
-								fontSize: "12px",
-								background: reviewerSettings.enabled ? "#8b5cf6" : undefined,
-								borderColor: reviewerSettings.enabled ? "#8b5cf6" : undefined,
-								color: reviewerSettings.enabled ? "#ffffff" : undefined,
-							}}
-							onClick={() => handleUpdateReviewer({ enabled: !reviewerSettings.enabled })}
-						>
-							{reviewerSettings.enabled ? "✓ 独立评审生效中" : "点击开启评审机制"}
-						</button>
-
-						<div className="hero-select-wrapper">
-							<select
-								className="hero-select"
-								value={reviewerSettings.model || ""}
-								onChange={(e) => {
-									const nextModel = e.target.value;
-									const match = allModels.find((m) => m.id === nextModel);
-									if (match) {
-										void handleSelectReviewerModel(match.id, match.provider);
-									} else {
-										void handleUpdateReviewer({ model: nextModel, enabled: true });
-									}
-								}}
-							>
-								<option value="">选择独立评审模型…</option>
-								{allModels.map((m) => (
-									<option key={`reviewer-${m.provider}/${m.id}`} value={m.id}>
-										{m.name} ({m.provider})
-									</option>
-								))}
-							</select>
-							<ChevronDown size={14} className="hero-select-icon" />
-						</div>
-
-						{reviewerSettings.provider && (
-							<button
-								type="button"
-								className="button secondary"
-								style={{ padding: "8px 12px", fontSize: "12px", display: "flex", alignItems: "center", gap: "6px" }}
-								disabled={pingingId === reviewerSettings.provider}
-								onClick={() => handlePing(reviewerSettings.provider!)}
-								title="测试评审模型服务商连接"
-							>
-								<Activity size={14} className={pingingId === reviewerSettings.provider ? "spin" : ""} />
-								<span>{pingingId === reviewerSettings.provider ? "测试中…" : "连通性测试"}</span>
-							</button>
-						)}
-					</div>
-				</div>
-
-				{reviewerSettings.provider && pingResults[reviewerSettings.provider] && (
-					<div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-						<span className={`latency-pill ${pingResults[reviewerSettings.provider].ok ? "ok" : "fail"}`}>
-							<span className="latency-dot" />
-							{pingResults[reviewerSettings.provider].ok
-								? `评审端点正常 · ${pingResults[reviewerSettings.provider].latencyMs}ms (HTTP ${pingResults[reviewerSettings.provider].status})`
-								: `评审端点异常 · ${pingResults[reviewerSettings.provider].message || "无法访问"}`}
-						</span>
-					</div>
-				)}
-
-				<div className="thinking-budget-row">
-					<div className="thinking-budget-left">
-						<strong>
-							<Shield size={14} /> 评审触发策略 (Review Trigger Mode)
-						</strong>
-						<span>对抗主模型的确认偏误与假装完成，执行双盲质量把关</span>
-					</div>
-					<div className="segmented-pill-group">
-						{[
-							{ id: "code_changes", label: "代码/工具产生变更时质检 (推荐)" },
-							{ id: "always", label: "每轮对话终局均强制审查" },
-						].map((item) => (
-							<button
-								key={item.id}
-								type="button"
-								className={`segmented-pill-btn ${(reviewerSettings.mode || "code_changes") === item.id ? "active" : ""}`}
-								onClick={() => handleUpdateReviewer({ mode: item.id as "code_changes" | "always" })}
-							>
-								{item.label}
-							</button>
-						))}
-					</div>
-				</div>
-
-				<div className="thinking-budget-row" style={{ marginTop: "14px", paddingTop: "14px", borderTop: "1px dashed rgba(168, 85, 247, 0.15)" }}>
-					<div className="thinking-budget-left">
-						<strong>
-							<Zap size={14} /> 评审执行方式 (Execution Pipeline)
-						</strong>
-						<span>后台并发质检秒级交付不阻塞任务，严格门禁会阻断等待</span>
-					</div>
-					<div className="segmented-pill-group">
-						{[
-							{ id: "async", label: "⚡ 后台并发异步质检 (推荐，秒级交付不卡顿)" },
-							{ id: "blocking", label: "🛑 严格门禁同步阻断 (等待质检通过才放行)" },
-						].map((item) => (
-							<button
-								key={item.id}
-								type="button"
-								className={`segmented-pill-btn ${(reviewerSettings.executionMode || "async") === item.id ? "active" : ""}`}
-								onClick={() => handleUpdateReviewer({ executionMode: item.id as "async" | "blocking" })}
-							>
-								{item.label}
-							</button>
-						))}
-					</div>
-				</div>
-			</section>
-
-			{/* ── 2. Configured Providers & Model Pool ── */}
-			<section className="settings-section-card">
-				<div className="settings-section-card-header">
-					<div className="settings-section-card-header-left">
-						<div className="settings-section-card-icon">
+				{/* ── 2. Configured Providers & Model Pool ── */}
+				<section className="settings-section-card settings-model-providers">
+					<div className="settings-section-card-header">
+						<div className="settings-section-card-header-left">
+							<div className="settings-section-card-icon">
 							<Server size={18} />
 						</div>
 						<div className="settings-section-card-title">
@@ -1093,14 +1006,21 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 													title="删除服务商"
 													onClick={() => handleDeleteProvider(pId)}
 												>
-													<Trash2 size={14} />
-												</button>
+												<Trash2 size={14} />
+											</button>
 
-												<div style={{ marginLeft: "4px", color: "var(--text-tertiary)" }}>
-													{isExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-												</div>
-											</div>
+											<button
+												type="button"
+												className="icon-button quiet"
+												title={isExpanded ? "收起模型列表" : "展开模型列表"}
+												aria-label={`${isExpanded ? "收起" : "展开"}${pCfg.name || pId}的模型列表`}
+												aria-expanded={isExpanded}
+												onClick={() => toggleExpand(pId)}
+											>
+												{isExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+											</button>
 										</div>
+									</div>
 
 										{/* Provider Expanded Body (Model Pool Grid) */}
 										{isExpanded && (
@@ -1196,7 +1116,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 																		top: "calc(100% + 6px)",
 																		right: 0,
 																		width: "210px",
-																		background: "var(--bg-glass-strong, rgba(28, 28, 30, 0.96))",
+																		background: "var(--bg-elevated)",
 																		border: "1px solid var(--border-subtle, rgba(255, 255, 255, 0.18))",
 																		borderRadius: "12px",
 																		padding: "6px",
@@ -1520,18 +1440,159 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 						</div>
 					)}
 				</div>
-			</section>
+				</section>
 
-			{/* ── 3. Vision Fallback Card ── */}
-			<section className="settings-section-card">
-				<div className="settings-section-card-header">
-					<div className="settings-section-card-header-left">
-						<div className="settings-section-card-icon">
+				{/* ── 1.5 Third-Party Model Reviewer Card (Actor-Critic) ── */}
+				<details className="settings-section-card settings-disclosure settings-model-advanced">
+					<summary>独立模型评审<span className="settings-summary-value">{reviewerSettings.enabled ? `已启用 · ${reviewerSettings.model || "未指定模型"}` : "未启用"}</span></summary>
+				<section className={`hero-reviewer-card ${!reviewerSettings.enabled ? "disabled" : ""}`}>
+					<div className="hero-model-top">
+						<div className="hero-model-info">
+							<div className="hero-reviewer-avatar">
+							<Shield size={24} />
+						</div>
+						<div className="hero-model-details">
+							<span className="hero-model-tag" style={{ color: "var(--text-secondary)" }}>
+								<Sparkles size={12} /> 独立模型评审
+							</span>
+							<span className="hero-model-name">
+								{reviewerSettings.model || "(未指定评审模型)"}
+							</span>
+							<span className="hero-model-provider">
+								服务商: {reviewerSettings.provider || "(跟随模型)"} · {reviewerSettings.enabled ? "状态: 质检拦截已生效" : "状态: 暂未开启 (仅主模型独断)"}
+							</span>
+						</div>
+					</div>
+
+					<div className="hero-model-actions">
+						<button
+							type="button"
+							className={`button ${reviewerSettings.enabled ? "primary" : "secondary"}`}
+							style={{
+								padding: "8px 14px",
+								fontSize: "12px",
+								background: reviewerSettings.enabled ? "var(--accent)" : undefined,
+								borderColor: reviewerSettings.enabled ? "var(--accent)" : undefined,
+								color: reviewerSettings.enabled ? "#ffffff" : undefined,
+							}}
+							onClick={() => handleUpdateReviewer({ enabled: !reviewerSettings.enabled })}
+						>
+							{reviewerSettings.enabled ? "关闭评审" : "开启评审"}
+						</button>
+
+						<div className="hero-select-wrapper">
+							<select
+								className="hero-select"
+								value={reviewerSettings.model || ""}
+								onChange={(e) => {
+									const nextModel = e.target.value;
+									const match = allModels.find((m) => m.id === nextModel);
+									if (match) {
+										void handleSelectReviewerModel(match.id, match.provider);
+									} else {
+										void handleUpdateReviewer({ model: nextModel, enabled: true });
+									}
+								}}
+							>
+								<option value="">选择独立评审模型…</option>
+								{allModels.map((m) => (
+									<option key={`reviewer-${m.provider}/${m.id}`} value={m.id}>
+										{m.name} ({m.provider})
+									</option>
+								))}
+							</select>
+							<ChevronDown size={14} className="hero-select-icon" />
+						</div>
+
+						{reviewerSettings.provider && (
+							<button
+								type="button"
+								className="button secondary"
+								style={{ padding: "8px 12px", fontSize: "12px", display: "flex", alignItems: "center", gap: "6px" }}
+								disabled={pingingId === reviewerSettings.provider}
+								onClick={() => handlePing(reviewerSettings.provider!)}
+								title="测试评审模型服务商连接"
+							>
+								<Activity size={14} className={pingingId === reviewerSettings.provider ? "spin" : ""} />
+								<span>{pingingId === reviewerSettings.provider ? "测试中…" : "连通性测试"}</span>
+							</button>
+						)}
+					</div>
+				</div>
+
+				{reviewerSettings.provider && pingResults[reviewerSettings.provider] && (
+					<div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+						<span className={`latency-pill ${pingResults[reviewerSettings.provider].ok ? "ok" : "fail"}`}>
+							<span className="latency-dot" />
+							{pingResults[reviewerSettings.provider].ok
+								? `评审端点正常 · ${pingResults[reviewerSettings.provider].latencyMs}ms (HTTP ${pingResults[reviewerSettings.provider].status})`
+								: `评审端点异常 · ${pingResults[reviewerSettings.provider].message || "无法访问"}`}
+						</span>
+					</div>
+				)}
+
+				<div className="thinking-budget-row">
+					<div className="thinking-budget-left">
+						<strong>
+							<Shield size={14} /> 评审时机
+						</strong>
+						<span>对抗主模型的确认偏误与假装完成，执行双盲质量把关</span>
+					</div>
+					<div className="segmented-pill-group">
+						{[
+							{ id: "code_changes", label: "产生变更时（推荐）" },
+							{ id: "always", label: "每轮对话结束时" },
+						].map((item) => (
+							<button
+								key={item.id}
+								type="button"
+								className={`segmented-pill-btn ${(reviewerSettings.mode || "code_changes") === item.id ? "active" : ""}`}
+								onClick={() => handleUpdateReviewer({ mode: item.id as "code_changes" | "always" })}
+							>
+								{item.label}
+							</button>
+						))}
+					</div>
+				</div>
+
+				<div className="thinking-budget-row" style={{ marginTop: "14px", paddingTop: "14px", borderTop: "1px dashed var(--border-subtle)" }}>
+					<div className="thinking-budget-left">
+						<strong>
+							<Zap size={14} /> 执行方式
+						</strong>
+						<span>后台并发质检秒级交付不阻塞任务，严格门禁会阻断等待</span>
+					</div>
+					<div className="segmented-pill-group">
+						{[
+							{ id: "async", label: "后台评审（推荐）" },
+							{ id: "blocking", label: "等待评审通过" },
+						].map((item) => (
+							<button
+								key={item.id}
+								type="button"
+								className={`segmented-pill-btn ${(reviewerSettings.executionMode || "async") === item.id ? "active" : ""}`}
+								onClick={() => handleUpdateReviewer({ executionMode: item.id as "async" | "blocking" })}
+							>
+								{item.label}
+							</button>
+						))}
+						</div>
+					</div>
+				</section>
+				</details>
+
+				{/* ── 3. Vision Fallback Card ── */}
+				<details className="settings-section-card settings-disclosure settings-model-advanced">
+					<summary>视觉辅助回退<span className="settings-summary-value">{visionConfig?.enabled ? "已启用" : "未启用"}</span></summary>
+				<section>
+					<div className="settings-section-card-header">
+						<div className="settings-section-card-header-left">
+							<div className="settings-section-card-icon">
 							<ImageIcon size={18} />
 						</div>
 						<div className="settings-section-card-title">
-							<h3>智谱视觉辅助回退 (GLM Vision Fallback)</h3>
-							<span>当主力对话模型不支持多模态图片输入时，自动调度 GLM-4.6V 进行图像理解与 OCR</span>
+							<h3>智谱视觉配置</h3>
+							<span>启用后，当主力模型不支持图片时，附件会发送到所选智谱模型进行图像理解与 OCR。</span>
 						</div>
 					</div>
 
@@ -1573,7 +1634,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 										]
 								).map((m) => (
 									<option key={m.id} value={m.id}>
-										{m.name} · {m.priceLabel}
+										{m.name}{m.priceLabel ? ` · ${m.priceLabel}` : ""}
 									</option>
 								))}
 							</select>
@@ -1594,12 +1655,13 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 						<div style={{ marginTop: "10px", fontSize: "12px", color: "var(--accent)", fontWeight: 500 }}>
 							{visionNotice}
 						</div>
-					)}
-				</div>
-			</section>
+						)}
+					</div>
+				</section>
+				</details>
 
-			{/* ── Modal: Edit / Add Provider ── */}
-			{(editingProviderId || isNewProvider) && (
+				{/* ── Modal: Edit / Add Provider ── */}
+				{(editingProviderId || isNewProvider) && (
 				<div
 					style={{
 						position: "fixed",
@@ -1658,9 +1720,9 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 													padding: "4px 8px",
 													fontSize: "11px",
 													borderRadius: "6px",
-													border: editFormName === preset.name ? "1px solid var(--accent-primary)" : "1px solid rgba(255, 255, 255, 0.12)",
-													background: editFormName === preset.name ? "rgba(99, 102, 241, 0.18)" : "transparent",
-													color: editFormName === preset.name ? "var(--accent-primary)" : "var(--text-primary)",
+													border: editFormName === preset.name ? "1px solid var(--accent)" : "1px solid rgba(255, 255, 255, 0.12)",
+													background: editFormName === preset.name ? "var(--bg-active)" : "transparent",
+													color: editFormName === preset.name ? "var(--accent)" : "var(--text-primary)",
 												}}
 												onClick={() => {
 													setEditFormName(preset.name);
@@ -1765,7 +1827,7 @@ export const ModelsTab: FC<ModelsTabProps> = ({ instanceId, onReload }) => {
 							{editFormModels.length > 0 && (
 								<div style={{ padding: "8px 12px", borderRadius: "8px", background: "rgba(255, 255, 255, 0.04)", border: "1px solid rgba(255, 255, 255, 0.08)", display: "flex", flexDirection: "column", gap: "4px" }}>
 									<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "12px" }}>
-										<strong style={{ color: "var(--accent-primary)" }}>✓ 已就绪模型 ({editFormModels.length} 个)</strong>
+										<strong style={{ color: "var(--accent)" }}>✓ 已就绪模型 ({editFormModels.length} 个)</strong>
 										<span style={{ fontSize: "11px", color: "var(--text-tertiary)" }}>保存服务商时将自动写入模型池</span>
 									</div>
 									<div style={{ fontSize: "11px", color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>

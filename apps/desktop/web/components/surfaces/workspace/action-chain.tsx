@@ -6,6 +6,7 @@ import {
 	Check,
 	ChevronDown,
 	Copy,
+	Eye,
 	FileText,
 	Search,
 	Square,
@@ -13,9 +14,12 @@ import {
 	Wrench,
 } from "../../icons.tsx";
 import { isDiffContent } from "../../../lib/diff";
+import { parseFileLink, useFilePreview } from "../../../lib/file-links";
+import { shouldStickToBottom } from "../../../lib/chat-scroll-policy";
 import {
 	analyzeCommandExecutionState,
 	computeTrajectorySummary,
+	extractRawActionPath,
 	formatDuration,
 	getRunningToolDetail,
 	getRunningToolOutput,
@@ -37,8 +41,8 @@ export function AgentActionChain({
 	workspaceCwd?: string;
 }) {
 	const hasError = actions.some((a) => a.isError || (!isWorking && a.output === undefined && !a.badge));
-	const [isOpen, setIsOpen] = useState(defaultOpen ?? isWorking);
-	const wasWorkingRef = useRef(isWorking);
+	const filePreview = useFilePreview();
+	const [isOpen, setIsOpen] = useState(defaultOpen ?? false);
 	const [expandedOutputs, setExpandedOutputs] = useState<Record<string, boolean>>({});
 	const [copiedKey, setCopiedKey] = useState<string | null>(null);
 	const [now, setNow] = useState(() => Date.now());
@@ -49,14 +53,6 @@ export function AgentActionChain({
 		return () => window.clearInterval(timer);
 	}, [isWorking, runningTools.length]);
 
-	useEffect(() => {
-		if (isWorking && !wasWorkingRef.current) {
-			setIsOpen(true);
-		} else if (!isWorking && wasWorkingRef.current) {
-			setIsOpen(false);
-		}
-		wasWorkingRef.current = isWorking;
-	}, [isWorking]);
 
 	const toggleOutput = (id: string) => {
 		setExpandedOutputs((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -82,8 +78,12 @@ export function AgentActionChain({
 	const liveOutputRef = useRef<HTMLPreElement | null>(null);
 	const liveOutputText = activeTool ? getRunningToolOutput(activeTool) : undefined;
 	useEffect(() => {
-		if (liveOutputRef.current) {
-			liveOutputRef.current.scrollTop = liveOutputRef.current.scrollHeight;
+		const element = liveOutputRef.current;
+		if (!element) return;
+		// Follow new output only when the reader was already at the bottom; a
+		// reader who scrolled up must not be yanked back on every chunk.
+		if (shouldStickToBottom(element)) {
+			element.scrollTop = element.scrollHeight;
 		}
 	}, [liveOutputText]);
 
@@ -102,7 +102,7 @@ export function AgentActionChain({
 				aria-expanded={isOpen}
 			>
 				<div style={{ display: "flex", alignItems: "center", gap: "7px" }}>
-					<Terminal size={12} style={{ color: hasError ? "#ef4444" : "#f97316", opacity: 0.9 }} />
+					<Terminal size={12} style={{ color: hasError ? "var(--danger, #ef4444)" : "var(--accent)", opacity: 0.9 }} />
 					<span>{summaryText}</span>
 				</div>
 				<div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
@@ -127,7 +127,7 @@ export function AgentActionChain({
 						const isCurrentlyRunning = Boolean(matchedTool && isWorking);
 						const liveOutput = matchedTool ? getRunningToolOutput(matchedTool) : undefined;
 						const effectiveOutput = liveOutput || item.output;
-						const isOutputOpen = isCurrentlyRunning || Boolean(expandedOutputs[key]);
+						const isOutputOpen = Boolean(expandedOutputs[key]);
 
 						const seconds = matchedTool
 							? Math.max(0, Math.floor((now - matchedTool.startedAt) / 1_000))
@@ -137,6 +137,18 @@ export function AgentActionChain({
 
 						const toolDetail = matchedTool ? getRunningToolDetail(matchedTool) : undefined;
 						const commandText = toolDetail?.command || item.target;
+						const isFileAction =
+							item.actionType === "read" ||
+							item.actionType === "edit" ||
+							item.actionType === "write" ||
+							item.iconName === "file";
+						const rawFileTarget = item.rawPath || extractRawActionPath(item.args) || "";
+						const lineAnchorMatch = typeof item.target === "string" ? item.target.match(/#L\d+(?:-\d+)?$/) : null;
+						const previewCandidate = rawFileTarget
+							? `${rawFileTarget}${lineAnchorMatch ? lineAnchorMatch[0] : ""}`
+							: commandText;
+						const previewableFile =
+							filePreview && isFileAction && previewCandidate ? parseFileLink(previewCandidate) : null;
 
 						const diagnostic = isCurrentlyRunning
 							? analyzeCommandExecutionState(commandText || "", seconds ?? 0)
@@ -165,9 +177,29 @@ export function AgentActionChain({
 								>
 									<span className="trajectory-verb">{item.verb || "Called"}</span>
 									<IconComp size={12} className="trajectory-icon" />
-									<span className="trajectory-target" title={commandText || item.summary || item.name}>
-										{commandText || item.summary || item.name}
-									</span>
+									{previewableFile ? (
+										<button
+											type="button"
+											className="trajectory-target trajectory-file-link"
+											title={`预览文件：${previewableFile.filePath}`}
+											onClick={(e) => {
+												e.stopPropagation();
+												filePreview?.openFilePreview({
+													path: previewableFile.filePath,
+													lineStart: previewableFile.lineStart,
+													lineEnd: previewableFile.lineEnd,
+													label: previewableFile.filePath.split(/[\\/]/).filter(Boolean).at(-1),
+												});
+											}}
+										>
+											<span>{commandText}</span>
+											<Eye size={11} className="trajectory-file-eye" />
+										</button>
+									) : (
+										<span className="trajectory-target" title={commandText || item.summary || item.name}>
+											{commandText || item.summary || item.name}
+										</span>
+									)}
 									{isCurrentlyRunning ? (
 										<span className="trajectory-duration text-sky-500 font-mono">
 											· {seconds !== undefined ? `${seconds}s` : "运行中"}

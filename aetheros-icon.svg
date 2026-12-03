@@ -1,0 +1,16 @@
+<svg viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- AetherOS Super-ellipse Apple Squircle Background -->
+  <path d="M0 120 C0 35 35 0 120 0 H392 C477 0 512 35 512 120 V392 C512 477 477 512 392 512 H120 C35 512 0 477 0 392 Z" fill="#4886ee"/>
+  
+  <!-- Chunky Pure Ligature Æ Solid White Body -->
+  <path d="M 195 95 C 222 95 240 110 252 135 L 298 222 H 385 C 410 222 426 238 426 260 C 426 282 410 298 385 298 H 298 V 360 C 298 398 276 422 245 422 C 218 422 202 398 202 372 V 338 H 150 L 134 374 C 122 396 102 414 76 414 C 48 414 36 390 48 365 L 138 135 C 150 110 170 95 195 95 Z" fill="#f8fbff"/>
+  
+  <!-- Inner A Counter-form Hole -->
+  <path d="M 190 185 L 216 248 H 164 Z" fill="#4886ee"/>
+  
+  <!-- E Top Chunky Capsule -->
+  <path d="M 280 142 C 280 118 300 98 325 98 H 385 C 412 98 430 118 430 142 C 430 166 412 186 385 186 H 325 C 300 186 280 166 280 142 Z" fill="#f8fbff"/>
+  
+  <!-- Organic Mint Accent Flick -->
+  <path d="M 255 375 C 295 408 360 415 412 386 C 426 378 440 385 445 398 C 450 412 442 428 426 435 C 360 470 275 456 230 412 C 218 400 222 382 235 372 C 245 365 250 370 255 375 Z" fill="#71e2cb"/>
+</svg>

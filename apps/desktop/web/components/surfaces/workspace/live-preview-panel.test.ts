@@ -10,8 +10,9 @@ describe("buildSandboxHtmlDocument", () => {
 		expect(result).toContain("<html lang=\"zh-CN\">");
 		expect(result).toContain("https://cdn.tailwindcss.com");
 		expect(result).toContain(snippet);
-		expect(result).toContain("OPENPI_SET_INSPECTOR");
-		expect(result).toContain("OPENPI_ELEMENT_PICKED");
+		expect(result).toContain("AETHER_SET_INSPECTOR");
+		expect(result).toContain("AETHER_ELEMENT_PICKED");
+		expect(result).toContain("AETHER_PREVIEW_ERROR");
 	});
 
 	it("preserves already complete HTML documents without double wrapping", () => {

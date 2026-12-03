@@ -29,7 +29,6 @@ const DEFAULT_SITES: DockSite[] = [
   { id: 'd5', name: 'YouTube', url: 'https://www.youtube.com' },
   { id: 'd6', name: 'Bilibili', url: 'https://www.bilibili.com' },
   { id: 'd7', name: 'V2EX', url: 'https://www.v2ex.com' },
-  { id: 'd8', name: 'Rust Docs', url: 'https://doc.rust-lang.org/book/' },
 ];
 
 class AppleStartpage {

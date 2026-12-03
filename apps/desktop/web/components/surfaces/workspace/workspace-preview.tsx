@@ -1,31 +1,42 @@
+import { DeferredMessage } from "../chat/deferred-message";
 import {
 	Fragment,
+	lazy,
+	memo,
+	Suspense,
 	type ClipboardEvent,
 	type DragEvent,
 	type KeyboardEvent,
 	type ReactNode,
-	type WheelEvent,
 	useCallback,
 	useEffect,
-	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
 } from "react";
 import { desktopApi } from "../../../api";
+import { isMacOS, formatShortcut } from "../../../lib/platform";
+import { projectNameFromWorkspace } from "../../../lib/frontend-fixes";
+import { formatAgentError } from "../../../lib/agent-error";
+import { useChatScroll } from "../../../lib/use-chat-scroll";
+import { stableMessageKey } from "../../../lib/thread-timeline";
 import {
 	type DocumentAttachment,
 	type ImageAttachment,
+	type ReferencedSessionAttachment,
 	MAX_DOCUMENT_ATTACHMENTS,
 	MAX_IMAGE_ATTACHMENTS,
+	MAX_REFERENCED_SESSIONS,
 	MAX_TOTAL_DOCUMENT_TEXT_BYTES,
 	MAX_TOTAL_IMAGE_BASE64_BYTES,
 	SUPPORTED_IMAGE_TYPES,
 } from "../../../lib/app-types";
-import { isDiffContent } from "../../../lib/diff";
-import { ErrorBoundary } from "../../error-boundary";
-import { draftStore } from "../../../lib/draft-store";
-import { TodayBriefingHero } from "./today-briefing-hero";
+import { messageWithSessionRefs } from "../../../lib/attachment-prompt";
+	import { isDiffContent } from "../../../lib/diff";
+	import { ErrorBoundary } from "../../error-boundary";
+	import { draftStore } from "../../../lib/draft-store";
+	import { utf8ByteLength } from "../../../lib/document-size";
+	import { TodayBriefingHero } from "./today-briefing-hero";
 import { supabase } from "../../../lib/supabase-client";
 import {
 	contentImages,
@@ -37,7 +48,6 @@ import {
 	formatDate,
 	formatDuration,
 	formatTime,
-	groupConversationsByDate,
 	instanceTitle,
 	isConversationMessage,
 	isDocumentFile,
@@ -75,7 +85,6 @@ import {
 	type VideoResolution,
 	videoDimensions,
 } from "../../../lib/media";
-import { extractLatestSuggestions } from "../../../lib/recap";
 import { joinSpeechText } from "../../../lib/speech-recognition";
 import type { TurnProgress } from "../../../lib/turn-progress";
 import type {
@@ -103,16 +112,23 @@ import type {
 	AutoPilotTask,
 } from "../../../types";
 import { MiniDiffView } from "../../diff-viewer";
-import { LivePreviewPanel } from "./live-preview-panel";
-import { SwarmCanvas } from "./swarm-canvas";
-import { AutoPilotModal } from "./autopilot-modal";
-import { extractSwarmFromMessages } from "../../../lib/swarm-types";
+const LivePreviewPanel = lazy(() =>
+	import("./live-preview-panel").then((m) => ({ default: m.LivePreviewPanel })),
+);
+const SwarmCanvas = lazy(() =>
+	import("./swarm-canvas").then((m) => ({ default: m.SwarmCanvas })),
+);
+const AutoPilotModal = lazy(() =>
+	import("./autopilot-modal").then((m) => ({ default: m.AutoPilotModal })),
+);
+import { useSwarmWorkflow } from "../../../lib/swarm-live";
 import {
 	ArrowDown,
 	ArrowLeft,
 	ArrowUp,
 	AtSign,
 	Bell,
+	Bookmark,
 	BookOpen,
 	Bot,
 	BrainCircuit,
@@ -141,6 +157,7 @@ import {
 	Home,
 	Image as ImageIcon,
 	Keyboard,
+	Layers,
 	ListTodo,
 	LogIn,
 	Menu,
@@ -178,6 +195,8 @@ import {
 	User,
 	UserRound,
 	Users,
+	Volume2,
+	VolumeX,
 	WandSparkles,
 	Wrench,
 	X,
@@ -191,11 +210,13 @@ import {
 } from "../../icons";
 import "../today/styles/today-os-dashboard.css";
 import type { PersonalGoalRecord, SafetyStatus } from "../../../lib/app-types";
-import { useTheme } from "../../../lib/theme-manager";
-import { ClaudeCodeRecapCard } from "../../recap-card";
 import { TodoPanel } from "../../todo-panel";
 import { MessageImages } from "../chat/message-images";
+import { MessageDocuments } from "../chat/message-documents";
 import type { TodoState, GitStatusResult, TaskRun } from "../../../types";
+import { Avatar } from "@/components/ui/notchset/avatar";
+import { Badge } from "@/components/ui/notchset/badge";
+import { TextShimmer } from "@/components/ui/notchset/text-shimmer";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "../../ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "../../ui/popover";
 import type { DeleteProjectTarget } from "../dialogs/delete-project-dialog";
@@ -204,17 +225,39 @@ import type { AppMode } from "./mode-tab-bar";
 import { ReasoningBlock } from "./reasoning-block";
 import { TurnProgressRow } from "./turn-progress-row";
 import { ContextInspector } from "../inspector/context-inspector";
+import { WorkspacePanelControls, supportsContextInspector, supportsMainNavigation } from "./panel-controls";
+import { ComposerPredictions } from "./composer-predictions";
+import "../crew/crew.css";
+import { expandMentions, mentionCandidates as buildMentionCandidates } from "../../../lib/mentions";
+import { collapseDuplicateUserTurns, withOptimisticMessage } from "../../../lib/feed-dedupe";
+import { ChatStatusBar } from "./chat-status-bar";
+import { QueuedFollowUpNotice } from "./queued-follow-up-notice";
 import {
-	AgentWorkingActivityCard,
-	AgentDecisionPromptCard,
-	AgentExecutionOverviewCard,
-	AgentOutcomeCard,
-	parseAgentOutcome,
-	AnswerBriefCard,
-	parseAnswerBrief,
 	AgentPresenceCard,
 } from "./personal-agent-blocks";
 import type { AgentActivityItem, AgentPresenceStatus } from "./personal-agent-blocks";
+import { MessageInteractionContext, type MessageInteractionContextValue } from "../../../lib/message-interactions";
+import { buildStageScenes } from "../../../lib/living-stage";
+import {
+	loadBookmarkedKeys,
+	saveBookmarkedKeys,
+	searchStageScenes,
+	toggleBookmarkedKey,
+	type ChatSearchMatch,
+} from "../../../lib/chat-search-bookmarks";
+import { exportMessageAsCardPng, exportMessageAsMarkdown } from "../../../lib/message-export";
+import { LivingStageFilmstrip, LivingStageView } from "../chat/living-stage";
+import { InlineUiRequestCard } from "../chat/message-widgets";
+import {
+	AssistantWorkbenchFooter,
+	ConversationMinimapRail,
+	EmptyConversationWorkbench,
+	MessageSelectionToolbar,
+	TurnChangedFilesDrawer,
+	type TurnNavEntry,
+} from "../chat/message-workbench-controls";
+import type { BlockingConversationUiRequest } from "../../../lib/app-types";
+import type { ConversationUiResponse } from "../../../types";
 
 type ChatNavView =
 	| "today"
@@ -265,7 +308,27 @@ function inferModelFamily(modelId: string, modelName: string): string {
 }
 
 function hasVisionContext(content: unknown): boolean {
-	return contentText(content).includes("<openpi-vision-context");
+	return contentText(content).includes("<aether-vision-context");
+}
+
+export function sendMessageAction(
+	onSend: (message: string, images: ImageContent[], documents: DocumentAttachment[]) => Promise<void>,
+	message: string,
+	images: ImageContent[] = [],
+): void {
+	void onSend(message, images, []).catch(() => undefined);
+}
+
+function buildQuotedSnippet(rawText: string): string {
+	const selected = typeof window !== "undefined" ? window.getSelection()?.toString().trim() ?? "" : "";
+	const source = selected && rawText.includes(selected) ? selected : rawText;
+	const normalized = source.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+	return normalized.length > 240 ? `${normalized.slice(0, 240)}…` : normalized;
+}
+
+function formatQuotedMessage(quote: string, body: string): string {
+	const quoted = quote.split("\n").map((line) => `> ${line}`).join("\n");
+	return body ? `${quoted}\n\n${body}` : quoted;
 }
 
 const THINKING_SHORT_ZH: Record<string, string> = {
@@ -289,6 +352,7 @@ export function ReferenceWorkspacePreview({
 	taskRuns,
 	toolDurations = {},
 	turnProgress,
+	turnMeta,
 	todoState,
 	optimisticMessage,
 	memoryEntries,
@@ -300,14 +364,20 @@ export function ReferenceWorkspacePreview({
 	loadingModels,
 	configuring,
 	sending,
+	streaming = false,
+	dispatching = false,
+	queuedFollowUp,
 	appMode,
 	slashCommands = [],
 	onSelectConversation,
 	onOpenProject,
 	onNewProjectSession,
 	onNewConversation,
+	onForkConversation,
 	onOpenSettings,
 	onSend,
+	onRetry,
+	onDispatch,
 	onSteer,
 	onFollowUp,
 	onAbort,
@@ -336,6 +406,10 @@ export function ReferenceWorkspacePreview({
 	onSwitchWorkspace,
 	userProfile,
 	onOpenAccount,
+	pendingUiRequest,
+	respondingUiRequest,
+	onRespondUiRequest,
+	defaultChatViewMode,
 }: {
 	projectInstances: AgentInstance[];
 	chatInstances: AgentInstance[];
@@ -347,6 +421,7 @@ export function ReferenceWorkspacePreview({
 	taskRuns?: TaskRun[];
 	toolDurations?: Record<string, number>;
 	turnProgress?: TurnProgress;
+	turnMeta?: string;
 	todoState?: TodoState;
 	optimisticMessage?: ConversationMessage;
 	memoryEntries: string[];
@@ -358,6 +433,14 @@ export function ReferenceWorkspacePreview({
 	loadingModels: boolean;
 	configuring: boolean;
 	sending: boolean;
+	streaming?: boolean;
+	dispatching?: boolean;
+	/**
+	 * A 追问 that the daemon answered with `status: "queued"` (D4b): it is parked
+	 * behind the running turn and will be sent when that turn settles. Absent =
+	 * nothing parked. The daemon owns the queue; this is only what it told us.
+	 */
+	queuedFollowUp?: { position?: number; durable?: boolean; uncertain?: boolean };
 	appMode: AppMode;
 	slashCommands: string[];
 	sidebarOpen?: boolean;
@@ -365,10 +448,18 @@ export function ReferenceWorkspacePreview({
 	onOpenProject(instanceId: string): void;
 	onNewProjectSession(workspace: string): void;
 	onNewConversation(): void;
+	onForkConversation?(input: {
+		upToEntryId?: string;
+		excludeTarget?: boolean;
+		initialPrompt?: string;
+		images?: ImageContent[];
+	}): Promise<void> | void;
 	onOpenSettings(): void;
 	onSend(message: string, images: ImageContent[], documents: DocumentAttachment[]): Promise<void>;
-	onSteer?(message: string, images: ImageContent[]): Promise<void> | void;
-	onFollowUp?(message: string, images: ImageContent[]): Promise<void> | void;
+	onRetry?(targetEntryId?: string): Promise<void> | void;
+	onDispatch?(message: string, targets: { label: string; model: string }[]): Promise<void>;
+	onSteer?(message: string, images: ImageContent[], documents: DocumentAttachment[]): Promise<void> | void;
+	onFollowUp?(message: string, images: ImageContent[], documents: DocumentAttachment[]): Promise<void> | void;
 	onAbort(): void;
 	onRenameConversation?(instance?: AgentInstance): void;
 	onExportConversation?(): void;
@@ -392,10 +483,13 @@ export function ReferenceWorkspacePreview({
 	customContent?: ReactNode;
 	onOpenShortcuts?: () => void;
 	onSwitchWorkspace?: (cwd?: string) => void;
-	userProfile?: { nickname?: string; avatarEmoji?: string; avatarUrl?: string };
+	userProfile?: { nickname?: string; avatarEmoji?: string; avatarUrl?: string; assistantName?: string };
 	onOpenAccount?: () => void;
+	pendingUiRequest?: BlockingConversationUiRequest;
+	respondingUiRequest?: boolean;
+	onRespondUiRequest?: (response: ConversationUiResponse) => Promise<void>;
+	defaultChatViewMode?: "stage" | "stream";
 }) {
-	const { effectiveMode, toggle: toggleTheme } = useTheme();
 	const [supabaseUser, setSupabaseUser] = useState(() => supabase.getUser());
 
 	useEffect(() => {
@@ -420,21 +514,9 @@ export function ReferenceWorkspacePreview({
 		};
 	}, [selectedInstanceId]);
 
-	const activeGoal = useMemo(() => {
-		if (activeGoals.length > 0) {
-			const g = activeGoals[0];
-			return {
-				title: g.title,
-				nextActionTitle: "设计 Decision Engine",
-				nextActionDesc: g.description || "推进当前主线目标任务",
-			};
-		}
-		return {
-			title: "OpenPI Personal Agent OS",
-			nextActionTitle: "设计 Decision Engine",
-			nextActionDesc: "定义决策对象与策略，建立事件→决策→行动闭环",
-		};
-	}, [activeGoals]);
+	// No placeholder goal: an unset goal is shown as "未设定目标", not as a
+	// fabricated roadmap with fake progress.
+	const activeGoal = activeGoals[0] ?? null;
 
 	const [now, setNow] = useState(new Date());
 	useEffect(() => {
@@ -453,37 +535,26 @@ export function ReferenceWorkspacePreview({
 		return `${year}年${month}月${date}日 星期${dayName} ${hours}:${minutes}`;
 	}, [now]);
 
-	const userName =
-		userProfile?.nickname === "Jane" || userProfile?.nickname === "Janehuaan" || !userProfile?.nickname
-			? "简华安"
-			: userProfile.nickname;
+	const userName = userProfile?.nickname?.trim() || "用户";
+	const avatarInitial = (userProfile?.nickname?.trim() || "U").slice(0, 1).toUpperCase();
 	const hour = now.getHours();
 	const greeting =
 		hour < 12 ? `早安，${userName}` : hour < 18 ? `下午好，${userName}` : `晚上好，${userName}`;
 
-	const circuitBadge = useMemo(() => {
-		if (!safetyStatus?.circuitState) {
-			return { text: "● 正常运行 (Healthy)", color: "#10b981", bg: "rgba(16, 185, 129, 0.12)" };
-		}
-		const s = safetyStatus.circuitState.state;
-		if (s === "healthy") {
-			return { text: "● 正常运行 (Healthy)", color: "#10b981", bg: "rgba(16, 185, 129, 0.12)" };
-		} else if (s === "degraded") {
-			return { text: "▲ 降级观察 (Degraded)", color: "#eab308", bg: "rgba(234, 179, 8, 0.12)" };
-		} else if (s === "open") {
-			return { text: "■ 熔断保护 (Circuit Open)", color: "#ef4444", bg: "rgba(239, 68, 68, 0.12)" };
-		} else {
-			return { text: "◌ 探针探测 (Recovery)", color: "#3b82f6", bg: "rgba(59, 130, 246, 0.12)" };
-		}
-	}, [safetyStatus]);
-
 	const initialKey = selectedInstanceId ?? "__new_draft__";
 	const [draft, setDraft] = useState(() => draftStore.getDraft(initialKey)?.text ?? "");
+	const [quotedText, setQuotedText] = useState<string | null>(null);
+	useEffect(() => {
+		setQuotedText(null);
+	}, [selectedInstanceId]);
 	const [attachments, setAttachments] = useState<ImageAttachment[]>(
 		() => draftStore.getDraft(initialKey)?.attachments ?? [],
 	);
 	const [documents, setDocuments] = useState<DocumentAttachment[]>(
 		() => draftStore.getDraft(initialKey)?.documents ?? [],
+	);
+	const [referencedSessions, setReferencedSessions] = useState<ReferencedSessionAttachment[]>(
+		() => draftStore.getDraft(initialKey)?.referencedSessions ?? [],
 	);
 	const activeInstanceIdRef = useRef(selectedInstanceId);
 	const draftRef = useRef(draft);
@@ -492,19 +563,38 @@ export function ReferenceWorkspacePreview({
 	attachmentsRef.current = attachments;
 	const documentsRef = useRef(documents);
 	documentsRef.current = documents;
+	const referencedSessionsRef = useRef(referencedSessions);
+	referencedSessionsRef.current = referencedSessions;
+	const submissionRef = useRef<{ key: string } | undefined>(undefined);
 
 	useEffect(() => {
 		const prevKey = activeInstanceIdRef.current ?? "__new_draft__";
 		const nextKey = selectedInstanceId ?? "__new_draft__";
+		// Creating a conversation changes its key before the send promise settles.
+		// Keep the in-flight composer intact so a failed first send remains retryable.
+		if (prevKey === "__new_draft__" && nextKey !== prevKey && submissionRef.current?.key === prevKey) {
+			submissionRef.current.key = nextKey;
+			activeInstanceIdRef.current = selectedInstanceId;
+			draftStore.setDraft(nextKey, {
+				text: draftRef.current,
+				attachments: attachmentsRef.current,
+				documents: documentsRef.current,
+				referencedSessions: referencedSessionsRef.current,
+			});
+			draftStore.clearDraft(prevKey);
+			return;
+		}
 		if (prevKey !== nextKey) {
 			const text = draftRef.current;
 			const atts = attachmentsRef.current;
 			const docs = documentsRef.current;
-			if (text.trim() || atts.length > 0 || docs.length > 0) {
+			const refs = referencedSessionsRef.current;
+			if (text.trim() || atts.length > 0 || docs.length > 0 || refs.length > 0) {
 				draftStore.setDraft(prevKey, {
 					text,
 					attachments: [...atts],
 					documents: [...docs],
+					referencedSessions: [...refs],
 				});
 			} else {
 				draftStore.clearDraft(prevKey);
@@ -516,6 +606,7 @@ export function ReferenceWorkspacePreview({
 		setDraft(saved?.text ?? "");
 		setAttachments(saved?.attachments ?? []);
 		setDocuments(saved?.documents ?? []);
+		setReferencedSessions(saved?.referencedSessions ?? []);
 		setAttachmentNotice(undefined);
 	}, [selectedInstanceId]);
 
@@ -525,20 +616,83 @@ export function ReferenceWorkspacePreview({
 			const text = draftRef.current;
 			const atts = attachmentsRef.current;
 			const docs = documentsRef.current;
-			if (text.trim() || atts.length > 0 || docs.length > 0) {
+			const refs = referencedSessionsRef.current;
+			if (text.trim() || atts.length > 0 || docs.length > 0 || refs.length > 0) {
 				draftStore.setDraft(currentKey, {
 					text,
 					attachments: [...atts],
 					documents: [...docs],
+					referencedSessions: [...refs],
 				});
 			} else {
 				draftStore.clearDraft(currentKey);
 			}
 		};
 	}, []);
+	useEffect(() => {
+		const key = selectedInstanceId ?? "__new_draft__";
+		const timer = window.setTimeout(() => {
+			if (draft.trim() || attachments.length > 0 || documents.length > 0 || referencedSessions.length > 0) {
+				draftStore.setDraft(key, { text: draft, attachments, documents, referencedSessions });
+			} else {
+				draftStore.clearDraft(key);
+			}
+		}, 300);
+		return () => window.clearTimeout(timer);
+	}, [selectedInstanceId, draft, attachments, documents, referencedSessions]);
 
 	const [livePreviewOpen, setLivePreviewOpen] = useState(false);
+	const [livePreviewHtmlOverride, setLivePreviewHtmlOverride] = useState<string | undefined>(undefined);
+	const [livePreviewUrlOverride, setLivePreviewUrlOverride] = useState<string | undefined>(undefined);
+	const [livePreviewModeOverride, setLivePreviewModeOverride] = useState<"sandbox" | "url" | undefined>(undefined);
+	const [livePreviewAutoRequest, setLivePreviewAutoRequest] = useState<{ entryFile: string; nonce: number } | undefined>(undefined);
+	const [livePreviewRunning, setLivePreviewRunning] = useState(false);
+	const [chatViewMode, setChatViewMode] = useState<"stage" | "stream">(() => {
+		if (defaultChatViewMode) return defaultChatViewMode;
+		if (typeof window === "undefined") return "stream";
+		try {
+			const saved = window.localStorage?.getItem("aether_chat_view_mode");
+			if (saved === "stage" || saved === "stream") return saved;
+		} catch {
+			// ignore storage errors
+		}
+		return "stage";
+	});
+	const [justSteered, setJustSteered] = useState(false);
+	const steerFlashTimerRef = useRef<number | undefined>(undefined);
+	const switchChatViewMode = useCallback((next: "stage" | "stream") => {
+		setChatViewMode(next);
+		try {
+			window.localStorage?.setItem("aether_chat_view_mode", next);
+		} catch {
+			// ignore storage errors
+		}
+	}, []);
+	const flashSteered = useCallback(() => {
+		setJustSteered(true);
+		if (steerFlashTimerRef.current !== undefined && typeof window !== "undefined") {
+			window.clearTimeout(steerFlashTimerRef.current);
+		}
+		if (typeof window !== "undefined") {
+			steerFlashTimerRef.current = window.setTimeout(() => {
+				setJustSteered(false);
+				steerFlashTimerRef.current = undefined;
+			}, 2600);
+		}
+	}, []);
+	useEffect(() => {
+		return () => {
+			if (steerFlashTimerRef.current !== undefined && typeof window !== "undefined") {
+				window.clearTimeout(steerFlashTimerRef.current);
+			}
+		};
+	}, []);
+	useEffect(() => {
+		setLivePreviewHtmlOverride(undefined);
+	}, [selectedInstanceId]);
 	const [swarmCanvasOpen, setSwarmCanvasOpen] = useState(false);
+	const dismissedSwarmSessionsRef = useRef<Set<string>>(new Set());
+	const autoOpenedSwarmSessionsRef = useRef<Set<string>>(new Set());
 	const [autoPilotOpen, setAutoPilotOpen] = useState(false);
 	const [autoPilotPrompt, setAutoPilotPrompt] = useState("");
 	const [autoPilotAutoStart, setAutoPilotAutoStart] = useState(false);
@@ -552,6 +706,27 @@ export function ReferenceWorkspacePreview({
 			if (unsub) unsub();
 		};
 	}, []);
+
+	const detectedLocalUrls = useMemo(() => {
+		const found: string[] = [];
+		const seen = new Set<string>();
+		const msgs = conversation?.messages ?? [];
+		const re = /https?:\/\/(?:localhost|127\.0\.0\.1):(\d{2,5})(?:\/[^\s"'<>)\]`]*)?/gi;
+		for (let i = msgs.length - 1; i >= 0 && found.length < 4; i -= 1) {
+			const msg = msgs[i];
+			if (!msg) continue;
+			const text = contentText(msg.content);
+			for (const match of text.matchAll(re)) {
+				const url = match[0].replace(/[.,;!?]+$/, "");
+				if (!seen.has(url)) {
+					seen.add(url);
+					found.push(url);
+					if (found.length >= 4) break;
+				}
+			}
+		}
+		return found;
+	}, [conversation?.messages]);
 
 	const detectedHtml = useMemo(() => {
 		const msgs = conversation?.messages ?? [];
@@ -602,13 +777,18 @@ export function ReferenceWorkspacePreview({
 		return () => clearTimeout(timer);
 	}, [attachmentNotice]);
 
-	const [contextPickerOpen, setContextPickerOpen] = useState(false);
+	const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+const [contextPickerOpen, setContextPickerOpen] = useState(false);
 	const [modelMenuOpen, setModelMenuOpen] = useState(false);
 	const [slashOpen, setSlashOpen] = useState(false);
+	// 对话内多 agent 调度：@ 单个 / @所有人
+	const [mentions, setMentions] = useState<{ label: string; model: string }[]>([]);
+	const [mentionQuery, setMentionQuery] = useState<{ query: string; start: number } | null>(null);
+	const [mentionIndex, setMentionIndex] = useState(0);
 
 	useEffect(() => {
 		if (!modelMenuOpen) return;
-		window.dispatchEvent(new CustomEvent("openpi:model-providers-changed"));
+		window.dispatchEvent(new CustomEvent("aether:model-providers-changed"));
 		const timer = setTimeout(() => {
 			const container = document.querySelector(".model-popover .ui-command-list, .model-popover [cmdk-list]");
 			const activeItem = container?.querySelector('[data-active-model="true"]') as HTMLElement | null;
@@ -619,23 +799,22 @@ export function ReferenceWorkspacePreview({
 		return () => clearTimeout(timer);
 	}, [modelMenuOpen]);
 	const [slashIndex, setSlashIndex] = useState(0);
-	const [showAllSpaces, setShowAllSpaces] = useState(false);
-	const [showAllSessions, setShowAllSessions] = useState(false);
-	const [projectsOverflow, setProjectsOverflow] = useState(false);
-	const [chatsOverflow, setChatsOverflow] = useState(false);
 	const [showAllFiles, setShowAllFiles] = useState(false);
 	const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
-	const [headCollapsed, setHeadCollapsed] = useState(false);
+	const [expandedProjectSessions, setExpandedProjectSessions] = useState<
+		Record<string, boolean>
+	>({});
+	const [showAllUngrouped, setShowAllUngrouped] = useState(false);
 	const [agentActivity, setAgentActivity] = useState<AgentActivityItem[]>([]);
 	const [agentBubble, setAgentBubble] = useState<
 		{ text: string; detail?: string; tone: "info" | "warn" } | undefined
 	>();
-	const agentStatus: AgentPresenceStatus =
-		Boolean(conversation?.state?.isStreaming) || runningTools.length > 0 ? "working" : "idle";
+	const isWorking = Boolean(streaming || conversation?.state?.isStreaming || sending || dispatching || optimisticMessage || runningTools.length > 0);
+	const agentStatus: AgentPresenceStatus = isWorking ? "working" : "idle";
 	const agentStatusDetail =
 		runningTools.length > 0
 			? `正在执行 ${runningTools.length} 个工具${runningTools[0]?.toolName ? `：${runningTools[0].toolName}` : ""}`
-			: Boolean(conversation?.state?.isStreaming)
+			: isWorking
 				? "正在组织回复…"
 				: `${greeting} · 待命中，后台持续观察工作区`;
 
@@ -683,30 +862,39 @@ export function ReferenceWorkspacePreview({
 		};
 		void load();
 		const handler = () => void load();
-		window.addEventListener("openpi:proactive", handler);
+		window.addEventListener("aether:proactive", handler);
 		return () => {
 			active = false;
-			window.removeEventListener("openpi:proactive", handler);
+			window.removeEventListener("aether:proactive", handler);
 		};
 	}, [taskRuns]);
-	const toggleProjectCollapsed = (cwd: string, e: React.MouseEvent) => {
+	const toggleProjectCollapsed = (
+		cwd: string,
+		collapsedNow: boolean,
+		e: React.MouseEvent,
+	) => {
 		e.stopPropagation();
-		setCollapsedProjects((prev) => ({ ...prev, [cwd]: !prev[cwd] }));
+		setCollapsedProjects((prev) => ({ ...prev, [cwd]: !collapsedNow }));
+	};
+	const toggleProjectSessions = (cwd: string, e: React.MouseEvent) => {
+		e.stopPropagation();
+		setExpandedProjectSessions((prev) => ({ ...prev, [cwd]: !prev[cwd] }));
 	};
 	const [memoryQuery, setMemoryQuery] = useState("");
 	const attachmentInput = useRef<HTMLInputElement>(null);
 	const draftInput = useRef<HTMLTextAreaElement>(null);
-	const feedScroll = useRef<HTMLElement>(null);
-	const chatView = useRef<HTMLDivElement>(null);
-	const bottomAnchorRef = useRef<HTMLDivElement>(null);
-	const projectList = useRef<HTMLDivElement>(null);
-	const chatList = useRef<HTMLDivElement>(null);
-	const autoFollow = useRef(true);
-	const isUserManuallyScrolledUp = useRef(false);
-	const initialScrollSettleUntil = useRef(0);
+	const {
+		scrollRef: feedScroll,
+		contentRef: chatView,
+		showScrollToBottom,
+		onScroll: handleFeedScroll,
+		onWheel: handleFeedWheel,
+		onKeyDown: handleFeedKeyDown,
+		scrollToBottom,
+	} = useChatScroll<HTMLElement>(`${activeView}:${selectedInstanceId ?? conversation?.instance.id ?? "new"}`);
 	const [contextPanelOpen, setContextPanelOpen] = useState(() => {
 		try {
-			const saved = localStorage.getItem("openpi.contextPanelOpen_v2");
+			const saved = localStorage.getItem("aether.contextPanelOpen_v2");
 			if (saved !== null) return saved === "true";
 		} catch {}
 		return true;
@@ -714,31 +902,19 @@ export function ReferenceWorkspacePreview({
 
 	useEffect(() => {
 		try {
-			localStorage.setItem("openpi.contextPanelOpen_v2", String(contextPanelOpen));
+			localStorage.setItem("aether.contextPanelOpen_v2", String(contextPanelOpen));
 		} catch {}
 	}, [contextPanelOpen]);
 
 	useEffect(() => {
 		const handleToggle = () => setContextPanelOpen((prev) => !prev);
-		window.addEventListener("openpi:toggle-context", handleToggle);
-		return () => window.removeEventListener("openpi:toggle-context", handleToggle);
+		window.addEventListener("aether:toggle-context", handleToggle);
+		return () => window.removeEventListener("aether:toggle-context", handleToggle);
 	}, []);
-	const [sidebarSearch, setSidebarSearch] = useState("");
-	const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 	const instances = [...projectInstances, ...chatInstances];
 	const selectedInstance = instances.find((instance) => instance.id === selectedInstanceId);
 	const workspace = conversation?.instance.cwd ?? selectedInstance?.cwd;
 
-	const filteredChats = useMemo(() => {
-		if (!sidebarSearch.trim()) return chatInstances;
-		const q = sidebarSearch.toLowerCase();
-		return chatInstances.filter((inst) => {
-			const t = instanceTitle(inst, conversationTitles[inst.id]).toLowerCase();
-			return t.includes(q) || inst.id.toLowerCase().includes(q);
-		});
-	}, [chatInstances, sidebarSearch, conversationTitles]);
-
-	const chatGroups = useMemo(() => groupConversationsByDate(filteredChats), [filteredChats]);
 	const spaces = useMemo(() => {
 		const groups = new Map<string, AgentInstance[]>();
 		for (const instance of projectInstances) {
@@ -749,54 +925,86 @@ export function ReferenceWorkspacePreview({
 		}
 		return [...groups.entries()];
 	}, [projectInstances]);
+
+	const activeProjectCwd = useMemo(
+		() =>
+			spaces.find(([, spaceInstances]) =>
+				spaceInstances.some((instance) => instance.id === selectedInstanceId),
+			)?.[0],
+		[spaces, selectedInstanceId],
+	);
+
+	// A session that already lives under a project must not appear a second
+	// time in the list below it.
+	const ungroupedChats = useMemo(() => {
+		const projectSessionIds = new Set(projectInstances.map((instance) => instance.id));
+		return chatInstances
+			.filter((instance) => !projectSessionIds.has(instance.id))
+			.sort((a, b) => {
+				const at = Date.parse(a.lastSeenAt || a.createdAt || "") || 0;
+				const bt = Date.parse(b.lastSeenAt || b.createdAt || "") || 0;
+				return bt - at;
+			});
+	}, [chatInstances, projectInstances]);
+
+	const visibleUngroupedChats = useMemo(() => {
+		if (showAllUngrouped || ungroupedChats.length <= 5) return ungroupedChats;
+		const visible = ungroupedChats.slice(0, 5);
+		// Keep the conversation the user is reading visible even when it sits
+		// past the five-item cap.
+		const selectedIndex = ungroupedChats.findIndex(
+			(instance) => instance.id === selectedInstanceId,
+		);
+		if (selectedIndex >= 5) {
+			visible[visible.length - 1] = ungroupedChats[selectedIndex];
+		}
+		return visible;
+	}, [ungroupedChats, showAllUngrouped, selectedInstanceId]);
 	const title = conversation
 		? instanceTitle(conversation.instance, conversationTitles[conversation.instance.id])
 		: selectedInstance
 			? instanceTitle(selectedInstance, conversationTitles[selectedInstance.id])
 			: "新对话";
 	const storedMessages = conversation?.messages ?? [];
-	const messages = optimisticMessage ? [...storedMessages, optimisticMessage] : storedMessages;
-	const isWorking = Boolean(conversation?.state?.isStreaming || sending || optimisticMessage || runningTools.length > 0);
+	// 乐观消息只在日志尚未落盘时显示；重复投递的用户消息也只保留一条。
+	const messages = collapseDuplicateUserTurns(
+		withOptimisticMessage(storedMessages, optimisticMessage),
+	);
 
-	const currentModelName = conversation?.state?.model?.name || conversation?.state?.model?.id;
-	const swarmWorkflow = useMemo(() => {
-		return extractSwarmFromMessages(
-			messages,
-			currentModelName,
-			isWorking,
-		);
-	}, [messages, currentModelName, isWorking]);
-
-	const workingStartedAtRef = useRef<number>(0);
-	const wasWorkingRef = useRef(false);
-	useEffect(() => {
-		if (isWorking) {
-			workingStartedAtRef.current = Date.now();
-			if (!wasWorkingRef.current) {
-				// Agent started executing: auto-collapse left and right sidebars for max message canvas
-				if (sidebarOpen !== false) {
-					if (onCollapseSidebar) onCollapseSidebar();
-					else onToggleSidebar?.();
-				}
-				setContextPanelOpen(false);
+	// 真实 swarm 面板：协调者会话 id 就是 swarm 的 id，只在面板打开时轮询 daemon
+	const swarmSessionId = conversation?.state?.sessionId || conversation?.instance?.sessionId || selectedInstanceId;
+	const swarmLive = useSwarmWorkflow(swarmSessionId, swarmCanvasOpen, { conversationActive: isWorking });
+	const swarmWorkflow = swarmLive.workflow;
+	// 复杂任务中 Agent 自主调用 swarm 拆分任务时，自动展开右侧 Swarm 泳道面板（尊重用户手动关闭）
+	const hasSwarmActivity = useMemo(() => {
+		if (runningTools.some((tool) => tool.toolName === "swarm")) return true;
+		for (let i = storedMessages.length - 1; i >= Math.max(0, storedMessages.length - 12); i -= 1) {
+			const msg = storedMessages[i];
+			if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+			for (const block of msg.content) {
+				if (!isToolCallBlock(block) || block.name !== "swarm") continue;
+				const action = isRecord(block.arguments) ? block.arguments.action : undefined;
+				if (action === "add" || action === "title") return true;
 			}
 		}
-		wasWorkingRef.current = isWorking;
-	}, [isWorking, sidebarOpen, onToggleSidebar, onCollapseSidebar]);
+		return false;
+	}, [runningTools, storedMessages]);
+	useEffect(() => {
+		if (!swarmSessionId || !hasSwarmActivity) return;
+		if (dismissedSwarmSessionsRef.current.has(swarmSessionId)) return;
+		if (autoOpenedSwarmSessionsRef.current.has(swarmSessionId)) return;
+		autoOpenedSwarmSessionsRef.current.add(swarmSessionId);
+		setContextPanelOpen(false);
+		setSwarmCanvasOpen(true);
+	}, [swarmSessionId, hasSwarmActivity]);
+	// Last adopt/discard answer, pinned to its lane: a merge conflict must not scroll away.
+	const [swarmWorktreeNotice, setSwarmWorktreeNotice] = useState<{ member: string; ok: boolean; text: string }>();
 
-	const handleSafeAbort = useCallback(() => {
-		// Prevent accidental misfires: ignore abort clicks within 800ms of generation start
-		if (Date.now() - workingStartedAtRef.current < 800) {
-			console.warn("[WorkspacePreview] Ignored rapid abort click within 800ms grace period");
-			return;
-		}
-		onAbort();
-	}, [onAbort]);
-	const topSuggestion = useMemo(() => extractLatestSuggestions(messages, todoState)[0], [messages, todoState]);
+	const handleSafeAbort = useCallback(() => onAbort(), [onAbort]);
 
-	const feedItems = useMemo(() => {
-		const items: Array<
-			| { kind: "user"; message: ConversationMessage; index: number; turnNumber: number }
+		const feedItems = useMemo(() => {
+			const items: Array<
+			| { kind: "user"; message: ConversationMessage; index: number }
 			| {
 					kind: "assistant";
 					message: ConversationMessage;
@@ -805,24 +1013,28 @@ export function ReferenceWorkspacePreview({
 					isLastAssistantMessage: boolean;
 					isLatestAssistant: boolean;
 			  }
-			| { kind: "actions"; id: string; actions: ActionChainItem[]; reasoning?: string }
+			| { kind: "actions"; id: string; actions: ActionChainItem[]; reasoning: string[] }
 		> = [];
 
 		let currentActions: ActionChainItem[] = [];
-		let currentReasoning = "";
-		let userTurnIndex = 0;
+		let currentReasoning: string[] = [];
+		let activityStart: number | undefined;
 		const seenActionIds = new Set<string>();
 
 		const flushActions = () => {
-			if (currentActions.length > 0 || currentReasoning) {
+			if (currentActions.length > 0 || currentReasoning.length > 0) {
 				items.push({
 					kind: "actions",
-					id: `actions-${items.length}`,
-					reasoning: currentReasoning,
+					// Keyed by the first action's id, not by the position in the
+					// feed: `items.length` changes whenever a message is added,
+					// which remounted the whole chain and made it blink.
+					id: `actions-${activityStart ?? currentActions[0]?.id ?? items.length}`,
+					reasoning: [...currentReasoning],
 					actions: [...currentActions],
 				});
 				currentActions = [];
-				currentReasoning = "";
+				currentReasoning = [];
+				activityStart = undefined;
 			}
 		};
 
@@ -830,7 +1042,7 @@ export function ReferenceWorkspacePreview({
 
 		messages.forEach((message, index) => {
 			const customType = (message as any).customType || (message as any).details?.customType;
-			if (customType === "openpi-memory:snapshot" || (message as any).type === "custom_message") {
+			if (customType === "aether-memory:snapshot" || (message as any).type === "custom_message") {
 				const recalled = (message as any).details?.recalled;
 				if (Array.isArray(recalled) && recalled.length > 0) {
 					pendingRecalled = recalled;
@@ -840,8 +1052,7 @@ export function ReferenceWorkspacePreview({
 
 			if (message.role === "user") {
 				flushActions();
-				userTurnIndex++;
-				items.push({ kind: "user", message, index, turnNumber: userTurnIndex });
+				items.push({ kind: "user", message, index });
 				return;
 			}
 
@@ -865,14 +1076,15 @@ export function ReferenceWorkspacePreview({
 					match.output = contentText(message.content);
 					match.isError = Boolean(message.isError);
 					if (durationMs !== undefined) match.durationMs = durationMs;
-					const formatted = formatActionItem(match.name, match.args, match.output, match.isError);
+					const formatted = formatActionItem(match.name, match.args, match.output, match.isError, workspace);
 					match.badge = formatted.badge;
+					if (formatted.rawPath && !match.rawPath) match.rawPath = formatted.rawPath;
 					if (message.toolCallId) seenActionIds.add(message.toolCallId);
 				} else {
 					const name = message.toolName || "tool";
 					const outputText = contentText(message.content);
 					const isError = Boolean(message.isError);
-					const formatted = formatActionItem(name, undefined, outputText, isError);
+					const formatted = formatActionItem(name, undefined, outputText, isError, workspace);
 					const id = message.toolCallId || `tr_${index}`;
 					if (!seenActionIds.has(id)) {
 						seenActionIds.add(id);
@@ -919,25 +1131,36 @@ export function ReferenceWorkspacePreview({
 							: message;
 				pendingRecalled = undefined;
 
+				// Keep internal reasoning and tool calls in one compact activity group.
+				const hasVisibleAnswer = Boolean(text || contentImages(message.content).length || message.errorMessage);
+				if (reasoning) {
+					activityStart ??= index;
+					currentReasoning.push(reasoning);
+				}
+				// 只有真的「有内容」的 assistant 消息才渲染成气泡。
+				// 只带工具调用的中间消息由下面的 action chain 表达；空文本 + 空推理的
+				// 消息如果也渲染，就只剩一个「AetherOS Personal Agent」空壳气泡。
 				if (
 					text ||
-					reasoning ||
 					contentImages(message.content).length > 0 ||
 					message.errorMessage ||
-					(isWorking && isLastAssistantMessage && toolCallBlocks.length === 0)
+					((message.recalledMemories?.length ?? 0) > 0 && hasVisibleAnswer)
 				) {
 					flushActions();
 					items.push({
 						kind: "assistant",
 						message: messageWithRecalled,
 						index,
-						reasoning: toolCallBlocks.length > 0 ? undefined : reasoning,
+						// Thinking is part of the answer, not a duplicate of the tool
+						// chain: tool-using turns keep their reasoning block too.
+						reasoning: undefined,
 						isLastAssistantMessage,
 						isLatestAssistant: isLastAssistantMessage && !isWorking,
 					});
 				}
 
 				if (toolCallBlocks.length > 0) {
+					activityStart ??= index;
 					for (const tc of toolCallBlocks) {
 						const actionId = tc.id || `tc_${index}_${currentActions.length}`;
 						if (seenActionIds.has(actionId)) {
@@ -945,7 +1168,7 @@ export function ReferenceWorkspacePreview({
 						}
 						seenActionIds.add(actionId);
 						const args = (tc.arguments && typeof tc.arguments === "object" ? tc.arguments : {}) as Record<string, unknown>;
-						const formatted = formatActionItem(tc.name, args);
+						const formatted = formatActionItem(tc.name, args, undefined, undefined, workspace);
 						currentActions.push({
 							id: actionId,
 							name: tc.name,
@@ -955,20 +1178,18 @@ export function ReferenceWorkspacePreview({
 							actionType: formatted.actionType,
 							verb: formatted.verb,
 							target: formatted.target,
+							rawPath: formatted.rawPath,
 							badge: formatted.badge,
 						});
 					}
 				}
 
-				if (reasoning && !text && toolCallBlocks.length > 0) {
-					currentReasoning = currentReasoning ? `${currentReasoning}\n\n${reasoning}` : reasoning;
-				}
 			}
 		});
 
 		flushActions();
 		return items;
-	}, [messages, isWorking, runningTools]);
+	}, [messages, isWorking, runningTools, workspace]);
 
 	const lastUserPrompt = useMemo(() => {
 		for (let i = messages.length - 1; i >= 0; i--) {
@@ -978,6 +1199,12 @@ export function ReferenceWorkspacePreview({
 		}
 		return "";
 	}, [messages]);
+
+	const hasUserTurn = useMemo(
+		() => messages.some((message) => message?.role === "user"),
+		[messages],
+	);
+	const canRetryLastTurn = Boolean(onRetry ? hasUserTurn : lastUserPrompt);
 
 	const lastActionsId = useMemo(() => {
 		for (let i = feedItems.length - 1; i >= 0; i--) {
@@ -1150,13 +1377,6 @@ export function ReferenceWorkspacePreview({
 	const cacheWrite = stats?.tokens?.cacheWrite ?? 0;
 	const cacheEligibleTokens = (stats?.tokens?.input ?? 0) + cacheRead;
 	const cacheHitPercent = cacheEligibleTokens > 0 ? Math.round((cacheRead / cacheEligibleTokens) * 100) : undefined;
-	const messageSignature = `${messages
-		.map((message, index) => {
-			const textLen = contentText(message.content).length;
-			const reasoningLen = messageReasoning(message).length;
-			return `${message.timestamp ?? index}:${message.role}:${textLen}:${reasoningLen}`;
-		})
-		.join("|")}:${runningTools.length}:${isWorking}`;
 	const agentSlash = useMemo(
 		() =>
 			(Array.isArray(slashCommands) ? slashCommands : []).map((line) => {
@@ -1194,56 +1414,10 @@ export function ReferenceWorkspacePreview({
 			.slice(0, 30);
 	}, [agentSlash, localSlashItems, slashQuery]);
 
-	const forceScrollToBottom = useCallback((smooth = false) => {
-		const feed = feedScroll.current;
-		if (feed) {
-			if (smooth) {
-				feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
-			} else {
-				feed.scrollTop = feed.scrollHeight;
-			}
-		}
-		bottomAnchorRef.current?.scrollIntoView({
-			block: "end",
-			behavior: smooth ? "smooth" : "auto",
-		});
-	}, []);
-
-	const pulseScrollToBottom = useCallback(() => {
-		if (isUserManuallyScrolledUp.current) return () => {};
-		autoFollow.current = true;
-		forceScrollToBottom();
-		const delays = [30, 80, 180, 350, 700, 1200, 1800];
-		const timers = delays.map((ms) =>
-			window.setTimeout(() => {
-				if (!isUserManuallyScrolledUp.current) {
-					forceScrollToBottom();
-				}
-			}, ms),
-		);
-		return () => {
-			for (const t of timers) {
-				window.clearTimeout(t);
-			}
-		};
-	}, [forceScrollToBottom]);
-
-	useLayoutEffect(() => {
-		isUserManuallyScrolledUp.current = false;
-		autoFollow.current = true;
-		initialScrollSettleUntil.current = Date.now() + 2500;
-		setShowScrollToBottom(false);
+	useEffect(() => {
 		setModelMenuOpen(false);
 		setSlashOpen(false);
-		return pulseScrollToBottom();
-	}, [conversation?.instance?.id, selectedInstanceId, pulseScrollToBottom]);
-
-	useLayoutEffect(() => {
-		if (!isUserManuallyScrolledUp.current) {
-			autoFollow.current = true;
-			forceScrollToBottom();
-		}
-	}, [messageSignature, forceScrollToBottom]);
+	}, [selectedInstanceId]);
 
 	useEffect(() => {
 		const open = draft.startsWith("/") && !draft.includes("\n");
@@ -1251,121 +1425,19 @@ export function ReferenceWorkspacePreview({
 		if (open) setSlashIndex(0);
 	}, [draft]);
 
-	useEffect(() => {
-		const measureOverflow = (): void => {
-			if (!showAllSpaces && projectList.current) {
-				setProjectsOverflow(projectList.current.scrollHeight > projectList.current.clientHeight + 1);
-			}
-			if (!showAllSessions && chatList.current) {
-				setChatsOverflow(chatList.current.scrollHeight > chatList.current.clientHeight + 1);
-			}
-		};
-		measureOverflow();
-		const observer = new ResizeObserver(measureOverflow);
-		if (projectList.current) observer.observe(projectList.current);
-		if (chatList.current) observer.observe(chatList.current);
-		return () => observer.disconnect();
-	}, [chatInstances, showAllSessions, showAllSpaces, spaces]);
-
-	useEffect(() => {
-		if (isUserManuallyScrolledUp.current) return;
-		let rafId: number;
-		let count = 0;
-		const tick = () => {
-			if (!isUserManuallyScrolledUp.current) {
-				forceScrollToBottom();
-			}
-			count++;
-			if (count < 8) {
-				rafId = window.requestAnimationFrame(tick);
-			}
-		};
-		rafId = window.requestAnimationFrame(tick);
-		return () => window.cancelAnimationFrame(rafId);
-	}, [messageSignature, forceScrollToBottom]);
-
-	useEffect(() => {
-		const target = chatView.current;
-		if (!target) return;
-		const observer = new ResizeObserver(() => {
-			if (!isUserManuallyScrolledUp.current) {
-				autoFollow.current = true;
-				forceScrollToBottom();
-			}
-		});
-		observer.observe(target);
-		return () => observer.disconnect();
-	}, [forceScrollToBottom]);
-
-	function handleFeedWheel(event: WheelEvent<HTMLElement>): void {
-		if (event.deltaY < -2) {
-			// User is actively scrolling UP to inspect past history
-			initialScrollSettleUntil.current = 0;
-			isUserManuallyScrolledUp.current = true;
-			autoFollow.current = false;
-			setShowScrollToBottom(true);
-		} else if (event.deltaY > 2) {
-			// User is scrolling DOWN towards bottom
-			const feed = feedScroll.current;
-			if (feed) {
-				const distance = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
-				if (distance < 70) {
-					isUserManuallyScrolledUp.current = false;
-					autoFollow.current = true;
-					setShowScrollToBottom(false);
-				}
-			}
-		}
-	}
-
-	function handleFeedScroll(): void {
-		const feed = feedScroll.current;
-		if (!feed) return;
-		// 滚动超过阈值时收窄顶部态势头，把空间让给内容
-		const nextCollapsed = feed.scrollTop > 40;
-		setHeadCollapsed((prev) => (prev === nextCollapsed ? prev : nextCollapsed));
-		const distance = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
-		const isAwayFromBottom = distance > 120;
-
-		if (Date.now() < initialScrollSettleUntil.current) {
-			// During initial load / transition, layout reflows should stay locked to bottom
-			if (isAwayFromBottom && !isUserManuallyScrolledUp.current) {
-				feed.scrollTop = feed.scrollHeight;
-				return;
-			}
-		}
-
-		if (distance <= 40) {
-			// Reached the bottom
-			isUserManuallyScrolledUp.current = false;
-			autoFollow.current = true;
-			setShowScrollToBottom(false);
-		} else if (isUserManuallyScrolledUp.current) {
-			setShowScrollToBottom(true);
-		} else {
-			// Content grew or layout shifted without user scrolling up: keep pinned to bottom
-			if (autoFollow.current) {
-				feed.scrollTop = feed.scrollHeight;
-				setShowScrollToBottom(false);
-			} else {
-				setShowScrollToBottom(isAwayFromBottom);
-			}
-		}
-	}
-
-	function scrollToBottom(smooth?: boolean | unknown): void {
-		const isSmooth = smooth !== false;
-		isUserManuallyScrolledUp.current = false;
-		autoFollow.current = true;
-		initialScrollSettleUntil.current = Date.now() + 1000;
-		setShowScrollToBottom(false);
-		forceScrollToBottom(isSmooth);
-	}
-
 	async function addFiles(files: File[]): Promise<void> {
 		if (files.length === 0) return;
 		setAttachmentNotice(undefined);
-		const imageFiles = files.filter((file) => SUPPORTED_IMAGE_TYPES.has(file.type));
+		const incomingImages = files.filter((file) => SUPPORTED_IMAGE_TYPES.has(file.type));
+		if (incomingImages.length > 0) {
+			// Pi receives image blocks directly; reject only when the selected
+			// model explicitly declares that it cannot process images.
+			if (currentModel?.supportsImages === false) {
+				setAttachmentNotice("当前模型不支持图片输入，请切换支持图片的模型。");
+				return;
+			}
+		}
+		const imageFiles = incomingImages;
 		const documentFiles = files.filter((file) => !SUPPORTED_IMAGE_TYPES.has(file.type) && isDocumentFile(file));
 		if (imageFiles.length + documentFiles.length !== files.length) {
 			setAttachmentNotice("仅支持 PNG、JPEG、GIF、WebP、PDF、DOCX 和文本类文档");
@@ -1384,13 +1456,13 @@ export function ReferenceWorkspacePreview({
 				preparedImages.push(image);
 			}
 			const preparedDocuments: DocumentAttachment[] = [];
-			let totalDocumentBytes = documents.reduce((total, document) => total + document.text.length, 0);
-			for (const file of documentFiles.slice(0, Math.max(0, availableDocuments))) {
-				const document = await prepareDocumentAttachment(file, desktopApi.extractDocumentText);
-				if (totalDocumentBytes + document.text.length > MAX_TOTAL_DOCUMENT_TEXT_BYTES) {
-					throw new Error("文档总大小不能超过 4 MB");
-				}
-				totalDocumentBytes += document.text.length;
+	let totalDocumentBytes = documents.reduce((total, document) => total + utf8ByteLength(document.text), 0);
+	for (const file of documentFiles.slice(0, Math.max(0, availableDocuments))) {
+		const document = await prepareDocumentAttachment(file, desktopApi.extractDocumentText);
+		if (totalDocumentBytes + utf8ByteLength(document.text) > MAX_TOTAL_DOCUMENT_TEXT_BYTES) {
+			throw new Error("文档总大小不能超过 4 MB");
+		}
+		totalDocumentBytes += utf8ByteLength(document.text);
 				preparedDocuments.push(document);
 			}
 			if (imageFiles.length > availableImages) {
@@ -1412,6 +1484,39 @@ export function ReferenceWorkspacePreview({
 		void addFiles(files);
 	}
 
+	const referenceableSessions = useMemo(() => {
+		const byId = new Map<string, AgentInstance>();
+		for (const inst of [...chatInstances, ...projectInstances]) {
+			if (!inst?.id || inst.id === selectedInstanceId) continue;
+			if (!byId.has(inst.id)) byId.set(inst.id, inst);
+		}
+		return Array.from(byId.values())
+			.sort((a, b) => (b.lastSeenAt || b.createdAt || "").localeCompare(a.lastSeenAt || a.createdAt || ""))
+			.slice(0, 20);
+	}, [chatInstances, projectInstances, selectedInstanceId]);
+
+	function insertSessionReference(inst: AgentInstance): void {
+		const title = instanceTitle(inst, conversationTitles[inst.id]);
+		if (referencedSessions.some((s) => s.id === inst.id)) {
+			setContextPickerOpen(false);
+			draftInput.current?.focus();
+			return;
+		}
+		if (referencedSessions.length >= MAX_REFERENCED_SESSIONS) {
+			setAttachmentNotice(`每条消息最多引用 ${MAX_REFERENCED_SESSIONS} 个历史会话`);
+			setContextPickerOpen(false);
+			return;
+		}
+		const workspaceName = shortWorkspacePath(inst.cwd);
+		setReferencedSessions((current) => [
+			...current,
+			{ id: inst.id, title, ...(workspaceName ? { workspaceName } : {}) },
+		]);
+		setAttachmentNotice(undefined);
+		setContextPickerOpen(false);
+		draftInput.current?.focus();
+	}
+
 	async function addWorkspaceFile(path: string): Promise<void> {
 		if (!workspace) {
 			setAttachmentNotice("请先选择一个工作区");
@@ -1427,8 +1532,8 @@ export function ReferenceWorkspacePreview({
 		}
 		try {
 			const file = await desktopApi.readWorkspaceFile(workspace, path);
-			const totalDocumentBytes = documents.reduce((total, document) => total + document.text.length, 0);
-			if (totalDocumentBytes + file.text.length > MAX_TOTAL_DOCUMENT_TEXT_BYTES) {
+		const totalDocumentBytes = documents.reduce((total, document) => total + utf8ByteLength(document.text), 0);
+		if (totalDocumentBytes + utf8ByteLength(file.text) > MAX_TOTAL_DOCUMENT_TEXT_BYTES) {
 				throw new Error("文档总大小不能超过 4 MB");
 			}
 			setDocuments((current) => [
@@ -1468,8 +1573,32 @@ export function ReferenceWorkspacePreview({
 			if (conversation?.instance?.id) {
 				desktopApi
 					.compactConversation(conversation.instance.id, args || undefined)
-					.then(() => {
-						setAttachmentNotice("上下文已完成结构化压缩并保存检查点");
+					.then((reply) => {
+						const result = reply as {
+							status?: string;
+							backend?: string;
+							message?: string;
+							userTurns?: number;
+							summaryChars?: number;
+							droppedUserTurns?: number;
+						};
+						if (result?.status === "compacted") {
+							setAttachmentNotice(
+								`已压缩：摘要 ${result.summaryChars ?? 0} 字，覆盖 ${result.droppedUserTurns ?? 0} 轮`,
+							);
+						} else if (result?.status === "nothing_to_compact") {
+							setAttachmentNotice(`没有可压缩的历史（当前 ${result.userTurns ?? 0} 轮）`);
+						} else if (result?.status === "superseded") {
+							setAttachmentNotice(
+								`已有更新的压缩摘要完成，已丢弃过期结果（覆盖 ${result.droppedUserTurns ?? 0} 轮）`,
+							);
+						} else if (result?.status === "unsupported") {
+							setAttachmentNotice(
+								result.message ?? `该底座不支持手动压缩（${result.backend ?? "unknown"}）`,
+							);
+						} else {
+							setAttachmentNotice("压缩请求已提交");
+						}
 					})
 					.catch((err) => {
 						setAttachmentNotice(`压缩失败：${err instanceof Error ? err.message : String(err)}`);
@@ -1734,11 +1863,137 @@ export function ReferenceWorkspacePreview({
 		draftInput.current?.focus();
 	}
 
+	const mentionCandidates = useMemo(
+		() => buildMentionCandidates(modelOptions, mentionQuery?.query ?? ""),
+		[mentionQuery, modelOptions],
+	);
+
+	const mentionSessionCandidates = useMemo(() => {
+		if (!mentionQuery) return [];
+		const q = mentionQuery.query.trim().toLowerCase();
+		const filtered = referenceableSessions.filter((inst) => {
+			if (referencedSessions.some((s) => s.id === inst.id)) return false;
+			if (!q) return true;
+			const title = instanceTitle(inst, conversationTitles[inst.id]).toLowerCase();
+			const ws = shortWorkspacePath(inst.cwd).toLowerCase();
+			return title.includes(q) || ws.includes(q) || inst.id.toLowerCase().includes(q);
+		});
+		return filtered.slice(0, q ? 6 : 4);
+	}, [mentionQuery, referenceableSessions, referencedSessions, conversationTitles]);
+
+	const inlineMentionItems = useMemo(
+		() => [
+			...mentionCandidates.map((candidate) => ({ kind: "model" as const, candidate })),
+			...mentionSessionCandidates.map((instance) => ({ kind: "session" as const, instance })),
+		],
+		[mentionCandidates, mentionSessionCandidates],
+	);
+
+	const applyMention = (candidate: { label: string; model: string; all: boolean }): void => {
+		const active = mentionQuery;
+		if (!active) return;
+		const label = candidate.all ? "所有人" : candidate.label;
+		setDraft(`${draft.slice(0, active.start)}@${label} `);
+		setMentionQuery(null);
+		setMentionIndex(0);
+		setMentions((previous) =>
+			expandMentions(
+				[...previous.map((item) => ({ ...item, all: false })), candidate],
+				modelOptions,
+			),
+		);
+		requestAnimationFrame(() => draftInput.current?.focus());
+	};
+
+	const applySessionMention = (inst: AgentInstance): void => {
+		const active = mentionQuery;
+		if (active) {
+			setDraft(draft.slice(0, active.start).trimEnd());
+		}
+		setMentionQuery(null);
+		setMentionIndex(0);
+		insertSessionReference(inst);
+		requestAnimationFrame(() => draftInput.current?.focus());
+	};
+
+	const sendComposer = async (
+		sender: (message: string, images: ImageContent[], documents: DocumentAttachment[]) => Promise<void> | void,
+	): Promise<void> => {
+		if (submissionRef.current) return;
+		const submitted = { text: draft, attachments, documents, referencedSessions };
+		const baseOutgoing = quotedText ? formatQuotedMessage(quotedText, draft.trim()) : draft.trim();
+		const outgoing = messageWithSessionRefs(baseOutgoing, referencedSessions);
+		const submission = { key: selectedInstanceId ?? "__new_draft__" };
+		submissionRef.current = submission;
+		draftStore.setDraft(submission.key, submitted);
+		try {
+			await sender(outgoing, attachments, documents);
+			const isCurrent = (activeInstanceIdRef.current ?? "__new_draft__") === submission.key;
+			const unchanged = draftRef.current === submitted.text &&
+				attachmentsRef.current === submitted.attachments &&
+				documentsRef.current === submitted.documents &&
+				referencedSessionsRef.current === submitted.referencedSessions;
+			// A late completion must not erase edits or another conversation's draft.
+			if (isCurrent && unchanged) {
+				draftRef.current = "";
+				attachmentsRef.current = [];
+				documentsRef.current = [];
+				referencedSessionsRef.current = [];
+				setDraft("");
+				setQuotedText(null);
+				setAttachments([]);
+				setDocuments([]);
+				setReferencedSessions([]);
+				setAttachmentNotice(undefined);
+				draftStore.clearDraft(submission.key);
+			} else if (!isCurrent) {
+				const saved = draftStore.getDraft(submission.key);
+				if (saved?.text === submitted.text &&
+					JSON.stringify(saved.attachments) === JSON.stringify(submitted.attachments) &&
+					JSON.stringify(saved.documents) === JSON.stringify(submitted.documents) &&
+					JSON.stringify(saved.referencedSessions ?? []) === JSON.stringify(submitted.referencedSessions)) {
+					draftStore.clearDraft(submission.key);
+				}
+			}
+		} catch (caught) {
+			if ((activeInstanceIdRef.current ?? "__new_draft__") === submission.key) {
+				setAttachmentNotice(`发送失败，草稿已保留：${caught instanceof Error ? caught.message : String(caught)}`);
+			}
+		} finally {
+			submissionRef.current = undefined;
+		}
+	};
+
 	const submit = async (): Promise<void> => {
 		const message = draft.trim();
-		if ((!message && attachments.length === 0 && documents.length === 0) || isWorking) return;
+		if ((!message && !quotedText && attachments.length === 0 && documents.length === 0 && referencedSessions.length === 0) || isWorking) return;
 		const activeKey = selectedInstanceId ?? "__new_draft__";
-		if (message.startsWith("/") && attachments.length === 0 && (await handleLocalSlash(message))) {
+		// @ 了 agent：这条消息不进单 agent 的 turn，而是分发给被 @ 的模型，
+		// 它们的回答由 daemon 写回本对话的会话日志。
+		if (mentions.length > 0) {
+			if (!selectedInstanceId) {
+				setAttachmentNotice("先选择或新建一个对话，再 @ agent。");
+				return;
+			}
+			const targets = mentions;
+			if (!onDispatch) {
+				setAttachmentNotice("当前界面不支持 Agent 调度。");
+				return;
+			}
+			setDraft("");
+			setMentions([]);
+			setMentionQuery(null);
+			draftStore.clearDraft(activeKey);
+			try {
+				await onDispatch(message, targets);
+			} catch (caught) {
+				setDraft(message);
+				const reason = caught instanceof Error ? caught.message : String(caught);
+				setAttachmentNotice(reason.includes("已停止") ? `调度已停止，草稿已保留：${reason}` : `调度失败，草稿已保留：${reason}`);
+			}
+			return;
+		}
+		if (message.startsWith("/") && attachments.length === 0 && documents.length === 0 && referencedSessions.length === 0 && (await handleLocalSlash(message))) {
 			draftStore.clearDraft(activeKey);
 			setDraft("");
 			setSlashOpen(false);
@@ -1747,142 +2002,297 @@ export function ReferenceWorkspacePreview({
 
 		(document.activeElement as HTMLElement)?.blur();
 		draftInput.current?.focus();
-		isUserManuallyScrolledUp.current = false;
-		autoFollow.current = true;
-		setShowScrollToBottom(false);
-		pulseScrollToBottom();
-		await onSend(message, attachments, documents);
-		draftStore.clearDraft(activeKey);
-		setDraft("");
-		setAttachments([]);
-		setDocuments([]);
-		setAttachmentNotice(undefined);
+		scrollToBottom();
+		await sendComposer(onSend);
 	};
 
 	const submitSteer = async (): Promise<void> => {
 		const message = draft.trim();
-		if (!message && attachments.length === 0 && documents.length === 0) return;
-		const activeKey = selectedInstanceId ?? "__new_draft__";
-		isUserManuallyScrolledUp.current = false;
-		autoFollow.current = true;
-		setShowScrollToBottom(false);
-		pulseScrollToBottom();
-		if (onSteer) {
-			await onSteer(message, attachments);
-		} else {
-			await onSend(message, attachments, documents);
-		}
-		draftStore.clearDraft(activeKey);
-		setDraft("");
-		setAttachments([]);
-		setDocuments([]);
-		setAttachmentNotice(undefined);
+		if (!message && attachments.length === 0 && documents.length === 0 && referencedSessions.length === 0) return;
+		scrollToBottom();
+		await sendComposer(onSteer ?? onSend);
+		flashSteered();
 	};
+
+	const quickSteerPrompt = useCallback((prompt: string): void => {
+		const clean = prompt.trim();
+		if (!clean) return;
+		flashSteered();
+		void Promise.resolve((onSteer ?? onSend)(clean, [], [])).catch(() => undefined);
+	}, [onSteer, onSend, flashSteered]);
 
 	const submitFollowUp = async (): Promise<void> => {
 		const message = draft.trim();
-		if (!message && attachments.length === 0 && documents.length === 0) return;
-		const activeKey = selectedInstanceId ?? "__new_draft__";
-		if (onFollowUp) {
-			await onFollowUp(message, attachments);
-		} else {
-			await onSend(message, attachments, documents);
-		}
-		draftStore.clearDraft(activeKey);
-		setDraft("");
-		setAttachments([]);
-		setDocuments([]);
-		setAttachmentNotice(undefined);
+		if (!message && attachments.length === 0 && documents.length === 0 && referencedSessions.length === 0) return;
+		await sendComposer(onFollowUp ?? onSend);
 	};
 
-	const shouldShowInspector =
-		contextPanelOpen &&
-		activeView !== "capabilities" &&
-		activeView !== "memory" &&
-		activeView !== "goals" &&
-		activeView !== "projects" &&
-		activeView !== "activity" &&
-		activeView !== "agent" &&
-		activeView !== "today";
+	// App.sendMessage reports failures in its own state and rethrows so the
+	// composer can preserve its draft; these fire-and-forget actions must not
+	// turn that intentional rethrow into a window-level unhandled rejection.
+	const sendFromMessageAction = useCallback((message: string, images: ImageContent[] = []): void => {
+		sendMessageAction(onSend, message, images);
+	}, [onSend]);
 
-	return (
-		<div
-			className={`reference-workspace personal-assistant-theme ${sidebarOpen === false ? "left-collapsed" : ""} ${!shouldShowInspector ? "context-collapsed" : ""} ${isWorking ? "agent-executing" : ""}`}
-		>
+	const retryFromMessageAction = useCallback((targetEntryId?: string): void => {
+		if (onRetry) {
+			void Promise.resolve(onRetry(targetEntryId)).catch(() => undefined);
+			return;
+		}
+		if (lastUserPrompt) sendFromMessageAction(lastUserPrompt);
+	}, [onRetry, lastUserPrompt, sendFromMessageAction]);
 
-			<aside className="pa-sidebar">
-				{/* macOS Window Controls */}
-				<div className="pa-window-controls">
-					<span className="pa-dot red" />
-					<span className="pa-dot yellow" />
-					<span className="pa-dot green" />
-				</div>
+	const stageScenes = useMemo(
+		() => buildStageScenes(feedItems, stableMessageKey, lastActionsId),
+		[feedItems, lastActionsId],
+	);
+	const [stageSceneIdx, setStageSceneIdx] = useState<number>(() => Math.max(0, stageScenes.length - 1));
+	const [stageVoiceEnabled, setStageVoiceEnabled] = useState(false);
+
+	// Pillar 1: In-conversation search (⌘F) & per-conversation bookmarks
+	const [chatSearchOpen, setChatSearchOpen] = useState(false);
+	const [chatSearchQuery, setChatSearchQuery] = useState("");
+	const [chatSearchIdx, setChatSearchIdx] = useState(0);
+	const chatSearchInputRef = useRef<HTMLInputElement | null>(null);
+	const [bookmarkedKeys, setBookmarkedKeys] = useState<string[]>(() => loadBookmarkedKeys(selectedInstanceId));
+	const [bookmarkFilterOnly, setBookmarkFilterOnly] = useState(false);
+
+	useEffect(() => {
+		setBookmarkedKeys(loadBookmarkedKeys(selectedInstanceId));
+		setBookmarkFilterOnly(false);
+		setChatSearchOpen(false);
+		setChatSearchQuery("");
+		setChatSearchIdx(0);
+	}, [selectedInstanceId]);
+
+	const toggleMessageBookmark = useCallback(
+		(bookmarkKey: string) => {
+			setBookmarkedKeys((prev) => {
+				const next = toggleBookmarkedKey(prev, bookmarkKey);
+				saveBookmarkedKeys(selectedInstanceId, next);
+				if (next.length === 0) setBookmarkFilterOnly(false);
+				return next;
+			});
+		},
+		[selectedInstanceId],
+	);
+
+	const bookmarkedSceneIds = useMemo(() => {
+		const set = new Set<string>();
+		if (bookmarkedKeys.length === 0) return set;
+		const keySet = new Set(bookmarkedKeys);
+		for (const scene of stageScenes) {
+			if (
+				keySet.has(scene.id) ||
+				(scene.assistantItem?.key && keySet.has(scene.assistantItem.key)) ||
+				(scene.assistantItem?.message.entryId && keySet.has(scene.assistantItem.message.entryId))
+			) {
+				set.add(scene.id);
+			}
+		}
+		return set;
+	}, [stageScenes, bookmarkedKeys]);
+
+	const chatSearchMatches = useMemo(
+		() => (chatSearchOpen ? searchStageScenes(stageScenes, chatSearchQuery) : []),
+		[chatSearchOpen, stageScenes, chatSearchQuery],
+	);
+	const safeSearchIdx = chatSearchMatches.length > 0 ? Math.min(chatSearchIdx, chatSearchMatches.length - 1) : 0;
+	const activeSearchMatch = chatSearchMatches[safeSearchIdx];
+
+	const jumpToSearchMatch = useCallback(
+		(match: ChatSearchMatch | undefined) => {
+			if (!match) return;
+			if (chatViewMode === "stage") {
+				setStageSceneIdx(match.sceneIndex);
+				return;
+			}
+			const root = feedScroll.current;
+			if (!root || !match.messageKey) return;
+			const target = root.querySelector<HTMLElement>(
+				`[data-turn-key="${CSS.escape(match.messageKey)}"], [data-msg-key="${CSS.escape(match.messageKey)}"]`,
+			);
+			if (target) {
+				target.scrollIntoView({ behavior: "smooth", block: "center" });
+				target.classList.remove("mw-search-flash");
+				void target.offsetWidth;
+				target.classList.add("mw-search-flash");
+			}
+		},
+		[chatViewMode],
+	);
+
+	useEffect(() => {
+		if (!chatSearchOpen || !activeSearchMatch) return;
+		jumpToSearchMatch(activeSearchMatch);
+	}, [chatSearchOpen, activeSearchMatch, jumpToSearchMatch]);
+
+	useEffect(() => {
+		if (typeof window === "undefined" || customContent) return;
+		const onKeyDown = (e: globalThis.KeyboardEvent) => {
+			if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+				e.preventDefault();
+				setChatSearchOpen(true);
+				window.setTimeout(() => chatSearchInputRef.current?.focus(), 20);
+			} else if (e.key === "Escape" && chatSearchOpen) {
+				setChatSearchOpen(false);
+			}
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, [customContent, chatSearchOpen]);
+
+	const stepSearchMatch = useCallback(
+		(delta: number) => {
+			if (chatSearchMatches.length === 0) return;
+			setChatSearchIdx((prev) => (prev + delta + chatSearchMatches.length) % chatSearchMatches.length);
+		},
+		[chatSearchMatches.length],
+	);
+
+	const triggerForkConversation = useCallback(
+		(input: { upToEntryId?: string; excludeTarget?: boolean; initialPrompt?: string; images?: ImageContent[] }) => {
+			if (!onForkConversation) return;
+			void Promise.resolve(onForkConversation(input)).catch(() => undefined);
+		},
+		[onForkConversation],
+	);
+
+	const prevStageSessionRef = useRef<string | undefined>(selectedInstanceId);
+	const prevStageSceneCountRef = useRef<number>(stageScenes.length);
+	useEffect(() => {
+		if (prevStageSessionRef.current !== selectedInstanceId || prevStageSceneCountRef.current !== stageScenes.length) {
+			setStageSceneIdx(Math.max(0, stageScenes.length - 1));
+			prevStageSessionRef.current = selectedInstanceId;
+			prevStageSceneCountRef.current = stageScenes.length;
+		} else if (stageSceneIdx >= stageScenes.length) {
+			setStageSceneIdx(Math.max(0, stageScenes.length - 1));
+		}
+	}, [selectedInstanceId, stageScenes.length, stageSceneIdx]);
+	const clampedStageSceneIdx = Math.min(Math.max(0, stageSceneIdx), Math.max(0, stageScenes.length - 1));
+
+	const userTurnEntries = useMemo<TurnNavEntry[]>(() => {
+		const entries: TurnNavEntry[] = [];
+		let turnNumber = 0;
+		for (const item of feedItems) {
+			if (item.kind !== "user") continue;
+			turnNumber += 1;
+			const raw = visibleMessageText(contentText(item.message.content)).replace(/\s+/g, " ").trim();
+			const preview = raw ? (raw.length > 34 ? `${raw.slice(0, 33)}…` : raw) : "[附件消息]";
+			entries.push({
+				key: stableMessageKey(item.message, item.index),
+				turnNumber,
+				preview,
+			});
+		}
+		return entries;
+	}, [feedItems]);
+
+	const messageInteractionValue = useMemo<MessageInteractionContextValue>(() => ({
+		onSendPrompt: (text: string) => {
+			const clean = text.trim();
+			if (!clean) return;
+			if (isWorking) {
+				if (onFollowUp) {
+					void Promise.resolve(onFollowUp(clean, [], [])).catch(() => undefined);
+				} else {
+					setDraft(clean);
+					draftInput.current?.focus();
+				}
+				return;
+			}
+			sendFromMessageAction(clean);
+		},
+		onPrefillPrompt: (text: string) => {
+			setDraft(text);
+			draftInput.current?.focus();
+		},
+		onQuoteText: (text: string) => {
+			const snippet = buildQuotedSnippet(text);
+			if (!snippet) return;
+			setQuotedText(snippet);
+			draftInput.current?.focus();
+		},
+		onOpenHtmlPreview: (html: string) => {
+			setLivePreviewHtmlOverride(html);
+			setLivePreviewModeOverride("sandbox");
+			setLivePreviewOpen(true);
+		},
+		onOpenPreviewUrl: (url: string) => {
+			setLivePreviewUrlOverride(url);
+			setLivePreviewModeOverride("url");
+			setLivePreviewOpen(true);
+		},
+		onPreviewWorkspaceFile: (filePath: string) => {
+			const cleanFile = filePath.replace(/\\/g, "/").trim();
+			const cleanCwd = (workspace ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+			const rel = cleanCwd && cleanFile.startsWith(`${cleanCwd}/`)
+				? cleanFile.slice(cleanCwd.length + 1)
+				: cleanFile.replace(/^\.\//, "");
+			setLivePreviewUrlOverride(undefined);
+			setLivePreviewAutoRequest({ entryFile: rel || "index.html", nonce: Date.now() });
+			setLivePreviewModeOverride("url");
+			setLivePreviewOpen(true);
+		},
+		onRememberText: (text: string) => {
+			void Promise.resolve(onRemember(text)).catch(() => undefined);
+		},
+	}), [isWorking, onFollowUp, sendFromMessageAction, onRemember, workspace]);
+
+		const shouldShowInspector = contextPanelOpen && supportsContextInspector(activeView);
+		const mainNavigationAvailable = supportsMainNavigation(activeView);
+		const mainNavigationOpen = mainNavigationAvailable && sidebarOpen !== false;
+
+		return (
+			<div
+				className={`reference-workspace personal-assistant-theme ${!mainNavigationOpen ? "left-collapsed" : ""} ${!shouldShowInspector && !swarmCanvasOpen ? "context-collapsed" : ""} ${swarmCanvasOpen ? "swarm-docked" : ""} ${isWorking ? "agent-executing" : ""}`}
+			>
+
+				<aside id="workspace-sidebar" className="pa-sidebar" inert={!mainNavigationOpen} aria-hidden={!mainNavigationOpen}>
+					{/* macOS: spacer under the NATIVE traffic lights (titleBarStyle Overlay
+					    renders the real controls); never draw fake ones here. */}
+					{isMacOS && <div className="pa-window-controls" aria-hidden="true" />}
 
 				{/* Brand Header */}
+                {onToggleSidebar && (
+                    <button type="button" className="pa-sidebar-collapse-button"
+                        title={`收起侧边栏 (${formatShortcut("⌘B")})`} aria-label="收起侧边栏"
+                        aria-expanded={true} aria-controls="workspace-sidebar" onClick={onToggleSidebar}>
+                        <PanelLeftClose size={16} />
+                    </button>
+                )}
 				<div className="pa-brand-header" onClick={() => onNavigate("today")}>
 					<div className="pa-brand-icon">
-						<Bot size={20} />
+						<img src="./aetheros-icon.png" alt="AetherOS" className="aether-brand-mark" width={22} height={22} />
 					</div>
 					<div className="pa-brand-text">
-						<span className="pa-brand-title">OpenPI</span>
+						<span className="pa-brand-title">AetherOS</span>
 						<span className="pa-brand-subtitle">个人助理</span>
 					</div>
 				</div>
 
 				{/* Primary Navigation */}
-				<nav className="pa-nav-group">
-					<div
-						className={`pa-nav-item ${activeView === "today" ? "active" : ""}`}
-						onClick={() => onNavigate("today")}
-					>
-						<Home size={16} />
-						<span>今日</span>
-					</div>
-					<div
-						className={`pa-nav-item ${activeView === "chat" ? "active" : ""}`}
-						onClick={() => onNavigate("chat")}
-					>
-						<MessageSquare size={16} />
-						<span>对话</span>
-					</div>
-					<div
-						className={`pa-nav-item ${activeView === "goals" ? "active" : ""}`}
-						onClick={() => onNavigate("goals")}
-					>
-						<Target size={16} />
-						<span>目标</span>
-					</div>
-					<div
-						className={`pa-nav-item ${activeView === "projects" ? "active" : ""}`}
-						onClick={() => onNavigate("projects")}
-					>
-						<Folder size={16} />
-						<span>项目</span>
-					</div>
-					<div
-						className={`pa-nav-item ${activeView === "memory" ? "active" : ""}`}
-						onClick={() => onNavigate("memory")}
-					>
-						<BrainCircuit size={16} />
-						<span>记忆</span>
-					</div>
-					<div
-						className={`pa-nav-item ${activeView === "activity" || activeView === "git" ? "active" : ""}`}
-						onClick={() => onNavigate("activity")}
-					>
-						<Clock3 size={16} />
-						<span>活动</span>
-					</div>
-					<div
-						className={`pa-nav-item ${activeView === "agent" ? "active" : ""}`}
-						onClick={() => onNavigate("agent")}
-					>
-						<Shield size={16} />
-						<span>智能体</span>
-					</div>
-				</nav>
-
-				{/* Scrollable Project and Conversation Sections */}
+<nav className="pa-nav-group">
+{(["today", "chat", "goals", "projects", "memory", "activity", "agent"] as const).map((view) => {
+const labels = { today: "今日", chat: "对话", goals: "目标", projects: "项目", memory: "记忆", activity: "活动", agent: "智能体" };
+const icons = { today: Home, chat: MessageSquare, goals: Target, projects: Folder, memory: BrainCircuit, activity: Clock3, agent: Shield };
+const Icon = icons[view];
+const selected = activeView === view || (view === "activity" && activeView === "git");
+return (
+<button
+key={view}
+type="button"
+className={`pa-nav-item ${selected ? "active" : ""}`}
+aria-current={selected ? "page" : undefined}
+onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activity" : view)}
+>
+<Icon size={16} />
+<span>{labels[view]}</span>
+</button>
+);
+})}
+</nav>
+{/* Scrollable Project and Conversation Sections */}
 				<div className="pa-sidebar-scroll">
 					{/* 1. Projects Section (项目工程) */}
 					<div className="pa-sidebar-section">
@@ -1898,11 +2308,30 @@ export function ReferenceWorkspacePreview({
 								<FolderPlus size={13} />
 							</button>
 						</div>
-						<div className="pa-project-list" ref={projectList}>
+						<div className="pa-project-list">
 							{spaces.map(([cwd, spaceInstances]) => {
-								const isCollapsed = Boolean(collapsedProjects[cwd]);
-								const projectName = cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? cwd;
 								const isProjectActive = spaceInstances.some((instance) => instance.id === selectedInstanceId);
+								// Explicit toggle wins; otherwise only the active
+								// project starts open, so nine projects do not all
+								// dump their sessions into the sidebar at once.
+								const isCollapsed = collapsedProjects[cwd] ?? cwd !== activeProjectCwd;
+								let visibleSessions = spaceInstances;
+								if (!expandedProjectSessions[cwd] && spaceInstances.length > 3) {
+									visibleSessions = spaceInstances.slice(0, 3);
+									// Never hide the session the user is actually
+									// looking at just because it sorts past the cap.
+									const selectedIndex = spaceInstances.findIndex(
+										(instance) => instance.id === selectedInstanceId,
+									);
+									if (selectedIndex >= 3) {
+										visibleSessions = [
+											...spaceInstances.slice(0, 2),
+											spaceInstances[selectedIndex],
+										];
+									}
+								}
+								const hiddenSessions = spaceInstances.length - visibleSessions.length;
+								const projectName = cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? cwd;
 								return (
 									<div className={`pa-project-group ${isProjectActive ? "project-active" : ""}`} key={cwd}>
 										<div className="pa-project-row">
@@ -1910,7 +2339,7 @@ export function ReferenceWorkspacePreview({
 												type="button"
 												className="pa-project-toggle-btn"
 												title={isCollapsed ? "展开项目会话" : "收起项目会话"}
-												onClick={(e) => toggleProjectCollapsed(cwd, e)}
+												onClick={(e) => toggleProjectCollapsed(cwd, isCollapsed, e)}
 											>
 												{isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
 											</button>
@@ -1928,6 +2357,25 @@ export function ReferenceWorkspacePreview({
 												<span className="pa-project-name">{projectName}</span>
 											</div>
 											<div className="pa-project-row-actions">
+												{onRemoveProject && (
+													<button
+														type="button"
+														className="pa-project-remove-btn"
+														title="移除项目"
+														aria-label={`移除项目 ${projectName}`}
+														onClick={(e) => {
+															e.stopPropagation();
+															onRemoveProject?.({
+																cwd,
+																projectName,
+																sessionCount: spaceInstances.length,
+																instances: spaceInstances,
+															});
+														}}
+													>
+														<Trash2 size={11} />
+													</button>
+												)}
 												<button
 													type="button"
 													className="pa-project-add-session-btn"
@@ -1944,7 +2392,7 @@ export function ReferenceWorkspacePreview({
 
 										{!isCollapsed && (
 											<div className="pa-project-sessions">
-												{spaceInstances.map((instance) => {
+												{visibleSessions.map((instance) => {
 													const isSelected = instance.id === selectedInstanceId;
 													const sessionTitle = instanceTitle(instance, conversationTitles[instance.id]);
 													return (
@@ -1952,7 +2400,7 @@ export function ReferenceWorkspacePreview({
 															key={instance.id}
 															className={`pa-project-session-item ${isSelected ? "active" : ""}`}
 															onClick={() => {
-																if (instance.id === selectedInstanceId) scrollToBottom(true);
+																if (instance.id === selectedInstanceId) scrollToBottom();
 																onOpenProject(instance.id);
 															}}
 														>
@@ -1988,6 +2436,17 @@ export function ReferenceWorkspacePreview({
 														</div>
 													);
 												})}
+												{spaceInstances.length > 3 && (
+													<button
+														type="button"
+														className="pa-project-more"
+														onClick={(e) => toggleProjectSessions(cwd, e)}
+													>
+														{expandedProjectSessions[cwd]
+															? "收起"
+															: `还有 ${spaceInstances.length - 3} 条`}
+													</button>
+												)}
 											</div>
 										)}
 									</div>
@@ -1999,10 +2458,10 @@ export function ReferenceWorkspacePreview({
 						</div>
 					</div>
 
-					{/* 2. Conversations Section (最近会话) */}
+					{/* 2. Conversations that do not belong to a project */}
 					<div className="pa-sidebar-section">
 						<div className="pa-section-header">
-							<span className="pa-section-title">最近会话 ({filteredChats.length})</span>
+							<span className="pa-section-title">未归类会话 ({ungroupedChats.length})</span>
 							<button
 								type="button"
 								className="pa-section-action-btn"
@@ -2016,8 +2475,8 @@ export function ReferenceWorkspacePreview({
 								<Plus size={13} />
 							</button>
 						</div>
-						<div className="pa-recent-list" ref={chatList}>
-							{filteredChats.map((instance) => {
+						<div className="pa-recent-list">
+							{visibleUngroupedChats.map((instance) => {
 								const isSelected = instance.id === selectedInstanceId;
 								const titleText = instanceTitle(instance, conversationTitles[instance.id]);
 								return (
@@ -2026,7 +2485,7 @@ export function ReferenceWorkspacePreview({
 										className={`pa-recent-item ${isSelected ? "active" : ""}`}
 										onClick={() => {
 											if (instance.id === selectedInstanceId) {
-												scrollToBottom(true);
+												scrollToBottom();
 											}
 											onSelectConversation(instance.id);
 										}}
@@ -2063,22 +2522,37 @@ export function ReferenceWorkspacePreview({
 									</div>
 								);
 							})}
-							{filteredChats.length === 0 && (
-								<div className="pa-empty-hint">暂无会话</div>
+							{ungroupedChats.length === 0 && (
+								<div className="pa-empty-hint">暂无未归类会话</div>
 							)}
 						</div>
+						{ungroupedChats.length > 5 && (
+							<button
+								type="button"
+								className="pa-project-more"
+								onClick={() => setShowAllUngrouped((value) => !value)}
+							>
+								{showAllUngrouped
+									? "收起"
+									: `显示全部 ${ungroupedChats.length} 条`}
+							</button>
+						)}
 					</div>
 				</div>
 
 				{/* User Profile Footer */}
-				<Popover>
+				<Popover open={profileMenuOpen} onOpenChange={setProfileMenuOpen}>
 					<PopoverTrigger asChild>
 						<div className="pa-profile-footer" title="点击打开个人画像与系统设置">
 							<div className="pa-profile-left">
 								<div className="pa-profile-avatar">
-									<img src="/assets/jane-avatar.jpg" alt="简华安" />
+									{userProfile?.avatarUrl ? (
+										<img src={userProfile.avatarUrl} alt={userName} />
+									) : (
+										<span>{userProfile?.avatarEmoji ?? avatarInitial}</span>
+									)}
 								</div>
-								<span className="pa-profile-name">{userProfile?.nickname || "简华安"}</span>
+								<span className="pa-profile-name">{userName}</span>
 							</div>
 							<ChevronRight size={14} color="var(--text-tertiary)" />
 						</div>
@@ -2086,18 +2560,22 @@ export function ReferenceWorkspacePreview({
 					<PopoverContent className="today-os-profile-popover" side="top" align="start">
 						<div className="today-os-profile-popover-header">
 							<div className="today-os-popover-avatar">
-								<img src="/assets/jane-avatar.jpg" alt="简华安" />
+								{userProfile?.avatarUrl ? (
+									<img src={userProfile.avatarUrl} alt={userName} />
+								) : (
+									<span>{userProfile?.avatarEmoji ?? avatarInitial}</span>
+								)}
 							</div>
 							<div>
-								<div className="today-os-popover-name">{userProfile?.nickname || "简华安"}</div>
-								<div className="today-os-popover-desc">OpenPI 个人助理 · 在线</div>
+								<div className="today-os-popover-name">{userName}</div>
+								<div className="today-os-popover-desc">AetherOS 个人助理</div>
 							</div>
 						</div>
 						<div className="today-os-profile-popover-divider" />
 						<button
 							type="button"
 							className="today-os-popover-item"
-							onClick={onOpenAccount}
+							onClick={() => { setProfileMenuOpen(false); onOpenAccount?.(); }}
 						>
 							<User size={14} />
 							<span>个人画像与档案</span>
@@ -2105,7 +2583,7 @@ export function ReferenceWorkspacePreview({
 						<button
 							type="button"
 							className="today-os-popover-item"
-							onClick={onOpenSettings}
+							onClick={() => { setProfileMenuOpen(false); onOpenSettings(); }}
 						>
 							<Settings size={14} />
 							<span>系统与模型设置</span>
@@ -2113,213 +2591,459 @@ export function ReferenceWorkspacePreview({
 						<button
 							type="button"
 							className="today-os-popover-item"
-							onClick={() => onNavigate("memory")}
+							onClick={() => { setProfileMenuOpen(false); onNavigate("memory"); }}
 						>
 							<BookOpen size={14} />
 							<span>长期记忆中枢</span>
 						</button>
 					</PopoverContent>
 				</Popover>
-			</aside>
+				</aside>
 
-			<main className="reference-main">
-				{customContent ? (
-					<div className="reference-custom-container">
-						{sidebarOpen === false && onToggleSidebar && (
-							<button
-								type="button"
-								className="reference-floating-toggle-sidebar"
-								title="展开侧边栏 (⌘B)"
-								aria-label="展开侧边栏"
-								onClick={onToggleSidebar}
-							>
-								<PanelLeftOpen size={16} />
-							</button>
-						)}
-						<ErrorBoundary fallbackView={() => onNavigate?.("chat")}>
-							{customContent}
-						</ErrorBoundary>
-					</div>
-				) : (
-					<>
-						{/* dots 式常驻 Agent 形象（问候 + 实时状态 + 最近活动） */}
-						<div className="pa-presence-wrap">
-							<AgentPresenceCard
-								agentName="OpenPI"
-								status={agentStatus}
-								detail={agentStatusDetail}
-								weather="26°C 新加坡"
-								dateText={formattedDateTime}
-								activity={agentActivity}
-								bubble={agentBubble}
-							/>
-						</div>
+				<main className="reference-main">
+					{customContent ? (
+						<>
+							{mainNavigationAvailable && (
+								<WorkspacePanelControls
+									sidebarOpen={sidebarOpen}
+									onToggleSidebar={onToggleSidebar}
+									inspectorAvailable={supportsContextInspector(activeView)}
+									inspectorOpen={shouldShowInspector}
+									onToggleInspector={() => {
+										// The rail holds one panel at a time: asking for the inspector dismisses the board.
+										setSwarmCanvasOpen(false);
+										setContextPanelOpen((open) => !open);
+									}}
+								/>
+							)}
+							<div className="reference-custom-container">
+								<ErrorBoundary fallbackView={() => onNavigate?.("chat")}>
+									{customContent}
+								</ErrorBoundary>
+							</div>
+						</>
+					) : (
+						<>
+							<header className="pa-unified-chat-header">
+								<div className="pa-unified-header-left">
+									{mainNavigationAvailable && sidebarOpen === false && Boolean(onToggleSidebar) && (
+										<button
+											type="button"
+											className="pa-header-icon-btn"
+											title={`展开侧边栏 (${formatShortcut("⌘B")})`}
+											aria-label="展开侧边栏"
+											aria-expanded={false}
+											aria-controls="workspace-sidebar"
+											onClick={onToggleSidebar}
+										>
+											<PanelLeftOpen size={15} />
+										</button>
+									)}
+									<ChatStatusBar key={selectedInstanceId ?? "new-chat"}
+										status={agentStatus}
+										detail={agentStatusDetail}
+										notice={agentBubble?.text}
+										compact
+										onNavigate={onNavigate}
+									>
+										{/* dots 式常驻 Agent 形象（问候 + 实时状态 + 最近活动） */}
+										<div className="pa-presence-wrap">
+											<AgentPresenceCard
+												agentName="AetherOS"
+												status={agentStatus}
+												detail={agentStatusDetail}
+												dateText={formattedDateTime}
+												activity={agentActivity}
+												bubble={agentBubble}
+											/>
+										</div>
 
-				{/* 今天的重点 */}
-				<div className={`pa-focus-container${headCollapsed ? " collapsed" : ""}`}>
-					<div className="pa-focus-header">
-						<Sparkles size={14} color="var(--accent)" />
-						<span>今天的重点</span>
-						<span className="pa-focus-summary">OpenPI 架构改造 72% · 2 项待办</span>
-					</div>
-					<div className="pa-focus-cards">
-						<div
-							className="pa-focus-card"
-							onClick={() => {
-								setDraft("推进主线目标【OpenPI 架构改造】的下一步计划。");
-								draftInput.current?.focus();
-							}}
-						>
-							<div className="pa-focus-card-top">
-								<div className="pa-focus-card-title-row">
-									<span className="pa-focus-dot blue" />
-									<span>OpenPI 架构改造</span>
-								</div>
-								<ChevronRight size={13} color="#94a3b8" />
-							</div>
-							<div className="pa-focus-card-body">
-								已完成 72% · 下一步: 熔断器模型
-							</div>
-						</div>
-
-						<div
-							className="pa-focus-card"
-							onClick={() => onNavigate("activity")}
-						>
-							<div className="pa-focus-card-top">
-								<div className="pa-focus-card-title-row">
-									<span className="pa-focus-dot green" />
-									<span>2 个任务已完成</span>
-								</div>
-								<Check size={13} color="#10b981" />
-							</div>
-							<div className="pa-focus-card-body">
-								构建检查通过 · 测试全绿
-							</div>
-						</div>
-
-						<div
-							className="pa-focus-card"
-							onClick={() => {
-								setDraft("请展示需要我确认的决策方案。");
-								draftInput.current?.focus();
-							}}
-						>
-							<div className="pa-focus-card-top">
-								<div className="pa-focus-card-title-row">
-									<span className="pa-focus-dot orange" />
-									<span>需要你确认</span>
-								</div>
-								<AlertCircle size={13} color="#f59e0b" />
-							</div>
-							<div className="pa-focus-card-body">
-								决策待裁决: 熔断降级策略
-							</div>
-						</div>
-					</div>
-				</div>
-
-				<div className="workspace-preview-split-container">
-					<div className="workspace-preview-chat-pane">
-						<section className="reference-feed" ref={feedScroll} onScroll={handleFeedScroll} onWheel={handleFeedWheel}>
-							<div className="reference-chat-view" ref={chatView}>
-						<TodoPanel state={todoState} />
-						{feedItems.length === 0 && (
-							<div className="reference-draft-welcome">
-								<div className="reference-draft-hero">
-									<div className="reference-draft-icon">
-										<Sparkles size={28} />
-									</div>
-									<h2>开启新对话</h2>
-									<p>输入提示词并发送以启动对话，支持代码编辑、多轮推理与本地工具调用。</p>
-								</div>
-							</div>
-						)}
-						{feedItems.map((item) => {
-							if (item.kind === "user") {
-								const text = visibleMessageText(contentText(item.message.content));
-								const images = contentImages(item.message.content);
-								const isEphemeral = text.includes("Ephemeral Subagent Directive") || text.startsWith("【Ephemeral");
-								let directiveRole = "";
-								let directiveObjective = "";
-								if (isEphemeral) {
-									const roleMatch = text.match(/(?:Role|角色)[:：]\s*([^\n\r]+)/i);
-									const objMatch = text.match(/(?:Objective|目标)[:：]\s*([^\n\r.]+)/i);
-									directiveRole = roleMatch ? roleMatch[1].trim() : "独立评审员";
-									directiveObjective = objMatch ? objMatch[1].trim() : "执行独立后台子任务";
-								}
-								return (
-									<Fragment key={`${item.message.timestamp ?? "untimed"}-user-${item.index}`}>
-										{item.turnNumber > 1 && (
-											<div className="reference-turn-separator">
-												<span className="turn-separator-badge">第 {item.turnNumber} 轮对话</span>
+										{/* 今天的重点 */}
+										<div className="pa-focus-container">
+											<div className="pa-focus-header">
+												<Sparkles size={14} color="var(--accent)" />
+												<span>今天的重点</span>
+												<span className="pa-focus-summary">{activeGoals.length > 0 ? `${activeGoals.length} 个活跃目标` : "尚未设定目标"}</span>
 											</div>
-										)}
-										<div className="reference-message-row user">
-											<div className="reference-user-bubble-wrapper">
-												{text && !isEphemeral && (
-													<UserMessageActions text={text} onRemember={onRemember} />
-												)}
-												{isEphemeral ? (
-													<div className="reference-user-card ephemeral-directive-card">
-														<div className="ephemeral-directive-header">
-															<span className="ephemeral-directive-tag">🤖 后台自主子智能体指令</span>
-															{directiveRole && <span className="ephemeral-directive-role">{directiveRole}</span>}
-														</div>
-														<div className="ephemeral-directive-objective">
-															<strong>核心任务：</strong>{directiveObjective}
-														</div>
-														<details className="ephemeral-directive-details">
-															<summary>查看详细提示词规范</summary>
-															<div className="ephemeral-directive-content">{text}</div>
-														</details>
-													</div>
-												) : (
-													<div
-														className={`reference-user-card ${item.message === optimisticMessage ? "pending" : ""} ${!text && images.length > 0 ? "image-only" : ""}`}
-													>
-														{text && <p>{text}</p>}
-														{hasVisionContext(item.message.content) && (
-															<span className="reference-vision-badge">
-																<ImageIcon size={12} /> GLM-4.6V 视觉解析
-															</span>
-														)}
-														{images.length > 0 && <MessageImages images={images} />}
-													</div>
-												)}
+											<div className="pa-focus-cards">
+												{activeGoals.length > 0 ? activeGoals.slice(0, 3).map((goal) => (
+													<button type="button" key={goal.id} className="pa-focus-card" onClick={() => onNavigate("goals")}>
+														<div className="pa-focus-card-title-row"><Target size={13} /><span>{goal.title}</span></div>
+														<div className="pa-focus-card-body">已完成 {Math.round(Math.max(0, Math.min(1, goal.progress ?? 0)) * 100)}%</div>
+													</button>
+												)) : <button type="button" className="pa-focus-card" onClick={() => onNavigate("goals")}>去「目标」设定今天的重点</button>}
 											</div>
 										</div>
-									</Fragment>
+									</ChatStatusBar>
+								</div>
+
+								<div className="pa-unified-header-center">
+									{chatViewMode === "stage" && stageScenes.length > 0 && (
+										<LivingStageFilmstrip
+											scenes={stageScenes}
+											selectedSceneIdx={clampedStageSceneIdx}
+											onSelectScene={setStageSceneIdx}
+											voiceEnabled={stageVoiceEnabled}
+											onToggleVoice={() => setStageVoiceEnabled((v) => !v)}
+											embedded
+											showVoiceToggle={false}
+											bookmarkedSceneIds={bookmarkedSceneIds}
+											bookmarkFilterOnly={bookmarkFilterOnly}
+											onToggleBookmarkFilter={() => setBookmarkFilterOnly((v) => !v)}
+										/>
+									)}
+								</div>
+
+								<div className="pa-unified-header-right">
+									<div className="ls-mode-switch" role="tablist" aria-label="对话呈现模式">
+										<button
+											type="button"
+											role="tab"
+											aria-selected={chatViewMode === "stage"}
+											className={chatViewMode === "stage" ? "active" : ""}
+											onClick={() => switchChatViewMode("stage")}
+											title="舞台模式：分镜聚焦"
+										>
+											<Sparkles size={11} />
+											<span>舞台</span>
+										</button>
+										<button
+											type="button"
+											role="tab"
+											aria-selected={chatViewMode === "stream"}
+											className={chatViewMode === "stream" ? "active" : ""}
+											onClick={() => switchChatViewMode("stream")}
+											title="记录模式：完整对话流"
+										>
+											<Layers size={11} />
+											<span>记录</span>
+										</button>
+									</div>
+
+									<span className="pa-header-divider" aria-hidden="true" />
+
+									{stageScenes.length > 0 && (
+										<button
+											type="button"
+											className={`pa-header-icon-btn${chatSearchOpen ? " active" : ""}`}
+											onClick={() => {
+												setChatSearchOpen((open) => {
+													const next = !open;
+													if (next) window.setTimeout(() => chatSearchInputRef.current?.focus(), 20);
+													return next;
+												});
+											}}
+											title={`在当前会话中搜索 (${formatShortcut("⌘F")})`}
+											aria-label="在当前会话中搜索"
+											aria-pressed={chatSearchOpen}
+										>
+											<Search size={14} />
+										</button>
+									)}
+
+									<button
+										type="button"
+										className={`pa-header-icon-btn${livePreviewOpen ? " active" : ""}`}
+										onClick={() => {
+											setLivePreviewModeOverride(undefined);
+											setLivePreviewOpen((open) => !open);
+										}}
+										title={livePreviewOpen ? "收起项目在线预览" : "打开项目在线实时预览（支持热刷新与公网分享）"}
+										aria-label="项目在线预览"
+										aria-pressed={livePreviewOpen}
+									>
+										<Globe size={14} />
+										{livePreviewRunning && <span className="pa-header-live-dot" aria-hidden="true" />}
+									</button>
+
+									{chatViewMode === "stage" && stageScenes.length > 0 && (
+										<button
+											type="button"
+											className={`pa-header-icon-btn${stageVoiceEnabled ? " active" : ""}`}
+											onClick={() => setStageVoiceEnabled((v) => !v)}
+											title={stageVoiceEnabled ? "关闭语音旁白" : "开启语音旁白"}
+											aria-label={stageVoiceEnabled ? "关闭语音旁白" : "开启语音旁白"}
+											aria-pressed={stageVoiceEnabled}
+										>
+											{stageVoiceEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+										</button>
+									)}
+
+									<button
+										type="button"
+										className="pa-header-icon-btn"
+										title="桌面伴侣 (⌥Space)"
+										aria-label="桌面伴侣 (⌥Space)"
+										onClick={() => {
+											const aether = (window as unknown as { aether?: { invoke?: (ch: string, args?: unknown) => Promise<unknown> } }).aether;
+											void aether?.invoke?.("set_pet_expanded", { expanded: true });
+										}}
+									>
+										<Bot size={15} />
+									</button>
+
+									{mainNavigationAvailable && supportsContextInspector(activeView) && (
+										<button
+											type="button"
+											className={`pa-header-icon-btn${shouldShowInspector ? " active" : ""}`}
+											title={shouldShowInspector ? "收起右侧栏" : "展开右侧栏"}
+											aria-label={shouldShowInspector ? "收起右侧栏" : "展开右侧栏"}
+											aria-expanded={shouldShowInspector}
+											aria-controls="workspace-context-inspector"
+											onClick={() => {
+												// The rail holds one panel at a time: asking for the inspector dismisses the board.
+												setSwarmCanvasOpen(false);
+												setContextPanelOpen((open) => !open);
+											}}
+										>
+											<PanelRight size={15} />
+										</button>
+									)}
+								</div>
+							</header>
+<div className="workspace-preview-split-container">
+<MessageInteractionContext.Provider value={messageInteractionValue}>
+<div className="workspace-preview-chat-pane">
+{chatSearchOpen && (
+	<div className="pa-chat-search-bar" role="search" aria-label="会话内搜索">
+		<Search size={13} className="pa-chat-search-icon" aria-hidden="true" />
+		<input
+			ref={chatSearchInputRef}
+			type="text"
+			className="pa-chat-search-input"
+			value={chatSearchQuery}
+			placeholder="在当前会话中搜索关键词… (Enter 下一处)"
+			onChange={(e) => {
+				setChatSearchQuery(e.target.value);
+				setChatSearchIdx(0);
+			}}
+			onKeyDown={(e) => {
+				if (e.key === "Escape") {
+					e.preventDefault();
+					setChatSearchOpen(false);
+				} else if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+					e.preventDefault();
+					stepSearchMatch(e.shiftKey ? -1 : 1);
+				}
+			}}
+		/>
+		{chatSearchQuery.trim() && (
+			<span className="pa-chat-search-count">
+				{chatSearchMatches.length > 0
+					? `${safeSearchIdx + 1}/${chatSearchMatches.length} · 第${String(activeSearchMatch!.sceneNumber).padStart(2, "0")}幕`
+					: "无匹配"}
+			</span>
+		)}
+		<button
+			type="button"
+			className="pa-chat-search-btn"
+			disabled={chatSearchMatches.length === 0}
+			onClick={() => stepSearchMatch(-1)}
+			title="上一处匹配 (Shift+Enter)"
+			aria-label="上一处匹配"
+		>
+			<ArrowUp size={12} />
+		</button>
+		<button
+			type="button"
+			className="pa-chat-search-btn"
+			disabled={chatSearchMatches.length === 0}
+			onClick={() => stepSearchMatch(1)}
+			title="下一处匹配 (Enter)"
+			aria-label="下一处匹配"
+		>
+			<ArrowDown size={12} />
+		</button>
+		<button
+			type="button"
+			className="pa-chat-search-btn"
+			onClick={() => setChatSearchOpen(false)}
+			title="关闭搜索 (Esc)"
+			aria-label="关闭搜索"
+		>
+			<X size={13} />
+		</button>
+		{activeSearchMatch && (
+			<div className="pa-chat-search-snippet">
+				<span>{activeSearchMatch.before}</span>
+				<mark>{activeSearchMatch.match}</mark>
+				<span>{activeSearchMatch.after}</span>
+			</div>
+		)}
+	</div>
+)}
+<section className={`reference-feed ${chatViewMode === "stage" ? "is-stage-mode" : ""}`} ref={feedScroll} onScroll={handleFeedScroll} onWheel={handleFeedWheel} onKeyDown={handleFeedKeyDown} tabIndex={0}>
+							<div className={`reference-chat-view ${chatViewMode === "stage" ? "is-stage-view" : ""}`} ref={chatView}>
+						<TodoPanel state={todoState} />
+						{chatViewMode === "stage" ? (
+							<LivingStageView
+								scenes={stageScenes}
+								selectedSceneIdx={clampedStageSceneIdx}
+								onSelectScene={setStageSceneIdx}
+								voiceEnabled={stageVoiceEnabled}
+								onToggleVoice={() => setStageVoiceEnabled((v) => !v)}
+								hideFilmstrip
+								isWorking={isWorking}
+								runningTools={runningTools}
+								turnProgress={turnProgress}
+								turnMeta={turnMeta}
+								todoState={todoState}
+								workspace={workspace}
+								gitStatus={gitStatus}
+								activeGoal={activeGoal}
+								assistantName={userProfile?.assistantName?.trim() || "Sakurana"}
+								canRetryLastTurn={canRetryLastTurn}
+								justSteered={justSteered}
+								pendingUiRequest={pendingUiRequest}
+								respondingUiRequest={respondingUiRequest}
+								onRespondUiRequest={onRespondUiRequest}
+								onRetryMessage={retryFromMessageAction}
+								onRefreshGit={onRefreshGit}
+								onPickStarter={(prompt, sendNow) => {
+									if (sendNow) sendFromMessageAction(prompt);
+									else {
+										setDraft(prompt);
+										draftInput.current?.focus();
+									}
+								}}
+								renderUserSceneRow={(scene) =>
+									scene.userItem ? (
+										<MemoUserMessageRow
+											key={scene.userItem.key}
+											turnKey={scene.userItem.key}
+											message={scene.userItem.message}
+											isOptimistic={scene.userItem.message === optimisticMessage}
+											sending={sending}
+											onResend={sendFromMessageAction}
+											onForkFromHere={
+												onForkConversation && scene.userItem.message.entryId
+													? (editedText, imgs) =>
+														triggerForkConversation({
+															upToEntryId: scene.userItem?.message.entryId,
+															excludeTarget: Boolean(editedText !== undefined),
+															initialPrompt: editedText,
+															images: imgs,
+														})
+													: undefined
+											}
+										/>
+									) : null
+								}
+								renderAssistantActions={(text, scene) => {
+									const msg = scene.assistantItem?.message;
+									const bookmarkKey = scene.id;
+									const userTs = scene.userItem?.message.timestamp;
+									const asstTs = msg?.timestamp;
+									const durationMs =
+										typeof userTs === "number" && typeof asstTs === "number" && asstTs > userTs && asstTs - userTs < 600_000
+											? asstTs - userTs
+											: undefined;
+									return (
+										<AssistantMessageActions
+											text={text}
+											title={scene.title}
+											assistantName={userProfile?.assistantName?.trim() || "Sakurana"}
+											modelLabel={currentModel?.name ?? conversation?.state?.model?.id}
+											timestamp={asstTs}
+											durationMs={durationMs}
+											usage={msg?.usage}
+											bookmarked={bookmarkedKeys.includes(bookmarkKey)}
+											onToggleBookmark={() => toggleMessageBookmark(bookmarkKey)}
+											onRemember={() => onRemember(text)}
+											onCreateTask={() => onCreateTaskFromChat(text)}
+											onFork={
+												onForkConversation && msg?.entryId
+													? () => triggerForkConversation({ upToEntryId: msg.entryId })
+													: undefined
+											}
+											onRetry={
+												scene.assistantItem?.isLatestAssistant && canRetryLastTurn
+													? () => retryFromMessageAction(scene.assistantItem?.message.entryId)
+													: undefined
+											}
+											onQuote={(rawQuote) => {
+												const snippet = buildQuotedSnippet(rawQuote);
+												if (!snippet) return;
+												setQuotedText(snippet);
+												draftInput.current?.focus();
+											}}
+										/>
+									);
+								}}
+							/>
+						) : (
+						<>
+						{feedItems.length === 0 && (
+							<EmptyConversationWorkbench
+								gitStatus={gitStatus}
+								activeGoal={activeGoal}
+								onPickStarter={(prompt, sendNow) => {
+									if (sendNow) {
+										sendFromMessageAction(prompt);
+									} else {
+										setDraft(prompt);
+										draftInput.current?.focus();
+									}
+								}}
+							/>
+						)}
+						{feedItems.map((item, feedIndex) => {
+							const key = item.kind === "actions" ? item.id : stableMessageKey(item.message, item.index);
+							const renderItem = () => {
+							if (item.kind === "user") {
+								const turnKey = stableMessageKey(item.message, item.index);
+								return (
+									<MemoUserMessageRow
+										key={turnKey}
+										turnKey={turnKey}
+										message={item.message}
+										isOptimistic={item.message === optimisticMessage}
+										sending={sending}
+										onResend={sendFromMessageAction}
+										onForkFromHere={
+											onForkConversation && item.message.entryId
+												? (editedText, imgs) =>
+													triggerForkConversation({
+														upToEntryId: item.message.entryId,
+														excludeTarget: Boolean(editedText !== undefined),
+														initialPrompt: editedText,
+														images: imgs,
+													})
+												: undefined
+										}
+									/>
 								);
 							}
 
 							if (item.kind === "actions") {
 								const isLastActions = item.id === lastActionsId;
 								const isLatestActions = isLastActions && feedItems[feedItems.length - 1]?.kind === "actions";
+								const activityLabels = Array.from(new Set(item.actions.map(action =>
+									action.iconName === "terminal" ? "运行命令" : action.iconName === "file" ? "处理文件" : action.iconName === "search" ? "搜索内容" : "调用工具"
+								))).join("、");
 								return (
 									<div className="reference-message-row actions" key={item.id}>
 										<div className="reference-activity-chain-wrap">
-											{isWorking && isLastActions && (
-												<AgentWorkingActivityCard
-													goal={activeGoal.title}
-													intent="根据长程目标推演架构约束，调度受控执行网关"
-													decision="保持 Execution Core 零污染，通过统一安全网关分发执行"
-													activities={[
-														{ title: "检查网关预算与超时限额 (≤60s)", status: "completed" },
-														{ title: "执行代码分析与上下文巡检", status: runningTools.length > 0 ? "running" : "completed" },
-														{ title: "双盲质量评审与不变量校验", status: "pending" },
-													]}
-												/>
-											)}
-											{item.reasoning && (
-												<ReasoningBlock reasoning={item.reasoning} isWorking={isWorking && isLastActions} />
-											)}
+											<details className="chat-execution-group">
+											<summary><Search size={13} /><span>{isWorking && isLatestActions ? "正在处理" : item.actions.length > 0 ? `已${activityLabels}` : "思考过程"}{item.actions.some(action => action.isError) ? " · 有失败" : ""}</span><ChevronDown size={12} /></summary>
+											{item.reasoning.length > 0 && <ReasoningBlock reasoning={item.reasoning.join("\n\n")} />}
+											
 											{(item.actions.length > 0 || (isLatestActions && isWorking && runningTools.length > 0)) && (
 												<AgentActionChain
+													defaultOpen
 													actions={item.actions}
 													runningTools={isLatestActions && isWorking ? runningTools : []}
 													isWorking={isWorking && isLastActions}
 													workspaceCwd={workspace}
+												/>
+											)}
+											</details>
+											{item.actions.length > 0 && (
+												<TurnChangedFilesDrawer
+													actions={item.actions}
+													workspaceCwd={workspace}
+													isGitRepo={gitStatus?.isRepo}
+													onRefreshGit={onRefreshGit}
 												/>
 											)}
 										</div>
@@ -2329,22 +3053,21 @@ export function ReferenceWorkspacePreview({
 
 							if (item.kind === "assistant") {
 								const text = visibleMessageText(contentText(item.message.content));
-								const outcome = !isWorking ? parseAgentOutcome(text) : null;
-								const briefParsed = !outcome && !isWorking ? parseAnswerBrief(text) : null;
+								const msgKey = stableMessageKey(item.message, item.index);
+								const matchedScene = stageScenes.find((s) => s.assistantItem?.key === msgKey);
+								const bookmarkKey = matchedScene?.id ?? item.message.entryId ?? msgKey;
+								const userTs = matchedScene?.userItem?.message.timestamp;
+								const asstTs = item.message.timestamp;
+								const durationMs =
+									typeof userTs === "number" && typeof asstTs === "number" && asstTs > userTs && asstTs - userTs < 600_000
+										? asstTs - userTs
+										: undefined;
 								return (
-									<div className="reference-message-row assistant" key={`${item.message.timestamp ?? "untimed"}-assistant-${item.index}`}>
+									<div className="reference-message-row assistant" key={msgKey} data-msg-key={msgKey}>
 										<div
 											className={`reference-assistant-card ${item.message === optimisticMessage ? "pending" : ""}`}
 										>
-											<div className="agent-identity-meta-bar" style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
-												<div style={{ width: "20px", height: "20px", borderRadius: "5px", background: "linear-gradient(135deg, #f97316 0%, #ea580c 100%)", display: "flex", alignItems: "center", justifyContent: "center", color: "#fff" }}>
-													<Zap size={12} />
-												</div>
-												<span style={{ fontSize: "12px", fontWeight: 600, color: "#f8fafc" }}>OpenPI Personal Agent</span>
-												<span style={{ fontSize: "10.5px", padding: "1px 6px", borderRadius: "4px", background: "rgba(255, 255, 255, 0.05)", color: "#94a3b8" }}>
-													{currentModel?.name || "DeepSeek V4.1 Flash"}
-												</span>
-											</div>
+											
 											{item.message.recalledMemories && item.message.recalledMemories.length > 0 && (
 												<div className="reference-memory-recall-row">
 													<span
@@ -2366,87 +3089,46 @@ export function ReferenceWorkspacePreview({
 												<ReasoningBlock
 													reasoning={item.reasoning}
 													isWorking={isWorking && item.isLastAssistantMessage}
-													defaultOpen={!text}
 												/>
 											)}
 											{text ? (
-												(() => {
-													const parsed = outcome;
-													if (parsed) {
-														return (
-															<div className="reference-assistant-message">
-																<AgentOutcomeCard
-																	outcome={parsed}
-																	onActionRun={(actionText) => {
-																		setDraft(actionText);
-																		draftInput.current?.focus();
-																	}}
-																	onDecisionChoose={(decisionText) => {
-																		void onSend(decisionText, [], []);
-																	}}
-																/>
-															</div>
-														);
-													}
-													if (briefParsed) {
-														return (
-															<div className="reference-assistant-message">
-																<AnswerBriefCard
-																	brief={briefParsed}
-																	onSuggestion={(s) => {
-																		setDraft(s);
-																		draftInput.current?.focus();
-																	}}
-																/>
-															</div>
-														);
-													}
-													return (
-														<div className="reference-assistant-message">
-															<MarkdownText text={text} streaming={isWorking && item.isLastAssistantMessage} />
-														</div>
-													);
-												})()
-											) : isWorking && item.isLastAssistantMessage && !item.message.errorMessage ? (
-												<div className="reference-streaming-indicator" aria-label="OpenPI 正在组织回复">
-													<span />
-													<span />
-													<span />
+												<div className="reference-assistant-message">
+													<MarkdownText text={text} streaming={isWorking && item.isLastAssistantMessage} />
 												</div>
-											) : !isWorking && item.reasoning && !item.message.errorMessage ? (
+											) : isWorking && item.isLastAssistantMessage && !item.message.errorMessage ? (
+												<div data-notchset className="mb-1" aria-label="AetherOS 正在组织回复">
+													<TextShimmer className="text-[13px]">正在组织回复…</TextShimmer>
+												</div>
+											) : !isWorking && item.reasoning && !item.message.errorMessage && toolCalls(item.message).length === 0 ? (
 												<div className="reference-thinking-only-notice">
 													<span>💭 模型已完成深度思考推演（上方已展开），未附加最终总结正文。</span>
+													{item.isLatestAssistant && canRetryLastTurn && (
+														<button
+															type="button"
+															className="reference-inline-retry-btn"
+															onClick={() => retryFromMessageAction(item.message.entryId)}
+															title="重新生成"
+														>
+															<RotateCcw size={11} />
+															<span>重试</span>
+														</button>
+													)}
 												</div>
 											) : null}
 											{contentImages(item.message.content).length > 0 && (
 												<MessageImages images={contentImages(item.message.content)} />
-											)}
-											{item.isLatestAssistant && (
-												<ClaudeCodeRecapCard
-													suppressRecap={Boolean(outcome || briefParsed)}
-													message={item.message}
-													lastUserPrompt={lastUserPrompt}
-													todoState={todoState}
-													onApplySuggestion={(suggestion) => {
-														setDraft(suggestion);
-														draftInput.current?.focus();
-													}}
-													onSendSuggestion={(suggestion) => {
-														void onSend(suggestion, [], []);
-													}}
-												/>
 											)}
 											{item.message.errorMessage && (
 												/abort|已停止|cancelled/i.test(item.message.errorMessage) ? (
 													<div className="reference-aborted-notice">
 														<span className="aborted-dot" />
 														<span>生成已终止</span>
-														{item.isLatestAssistant && lastUserPrompt && !isWorking && (
+														{item.isLatestAssistant && canRetryLastTurn && !isWorking && (
 															<button
 																type="button"
 																className="reference-inline-retry-btn"
-																onClick={() => void onSend(lastUserPrompt, [], [])}
-																title="重新运行当前提问"
+																onClick={() => retryFromMessageAction(item.message.entryId)}
+																title="重新生成当前回复"
 															>
 																<RotateCcw size={11} />
 																<span>重试</span>
@@ -2455,13 +3137,13 @@ export function ReferenceWorkspacePreview({
 													</div>
 												) : (
 													<div className="reference-error-box">
-														<div className="reference-error-text">{item.message.errorMessage}</div>
-														{item.isLatestAssistant && lastUserPrompt && !isWorking && (
+														<div className="reference-error-text">{formatAgentError(item.message.errorMessage)}</div>
+														{item.isLatestAssistant && canRetryLastTurn && !isWorking && (
 															<button
 																type="button"
 																className="reference-error-retry-btn"
-																onClick={() => void onSend(lastUserPrompt, [], [])}
-																title="重新尝试请求"
+																onClick={() => retryFromMessageAction(item.message.entryId)}
+																title="重新生成当前回复"
 															>
 																<RotateCcw size={11} />
 																<span>重试</span>
@@ -2470,26 +3152,46 @@ export function ReferenceWorkspacePreview({
 													</div>
 												)
 											)}
-											{text && !isWorking && (
+											{text && (
 												<div className="reference-assistant-footer">
 													<AssistantMessageActions
 														text={text}
+														title={matchedScene?.title}
+														assistantName={userProfile?.assistantName?.trim() || "Sakurana"}
+														modelLabel={currentModel?.name ?? conversation?.state?.model?.id}
+														timestamp={asstTs}
+														durationMs={durationMs}
+														usage={item.message.usage}
+														bookmarked={bookmarkedKeys.includes(bookmarkKey)}
+														onToggleBookmark={() => toggleMessageBookmark(bookmarkKey)}
+														onRemember={() => onRemember(text)}
+														onCreateTask={() => onCreateTaskFromChat(text)}
+														onFork={
+															onForkConversation && item.message.entryId
+																? () => triggerForkConversation({ upToEntryId: item.message.entryId })
+																: undefined
+														}
 														onRetry={
-															item.isLatestAssistant && lastUserPrompt
-																? () => void onSend(lastUserPrompt, [], [])
+															item.isLatestAssistant && canRetryLastTurn
+																? () => retryFromMessageAction(item.message.entryId)
 																: undefined
 														}
 														onQuote={(quoteText) => {
-															const snippet = quoteText.length > 180 ? `${quoteText.slice(0, 180)}…` : quoteText;
-															setDraft((current) => {
-																const quoted = snippet.split("\n").map((line) => `> ${line}`).join("\n");
-																return current ? `${current}\n\n${quoted}\n\n` : `${quoted}\n\n`;
-															});
+															const snippet = buildQuotedSnippet(quoteText);
+															if (!snippet) return;
+															setQuotedText(snippet);
 															draftInput.current?.focus();
 														}}
-														onRemember={onRemember ? (rememberText) => void onRemember(rememberText) : undefined}
 													/>
 												</div>
+											)}
+											{item.isLatestAssistant && !isWorking && text && !item.message.errorMessage && (
+												<AssistantWorkbenchFooter
+													message={item.message}
+													text={text}
+													lastUserPrompt={lastUserPrompt}
+													todoState={todoState}
+												/>
 											)}
 										</div>
 									</div>
@@ -2497,6 +3199,8 @@ export function ReferenceWorkspacePreview({
 							}
 
 							return null;
+						};
+							return <DeferredMessage key={key} eager={feedItems.length < 60 || feedIndex >= feedItems.length - 8 || chatSearchOpen}>{renderItem}</DeferredMessage>;
 						})}
 						{runningTools.length > 0 &&
 							!(feedItems.length > 0 && feedItems[feedItems.length - 1].kind === "actions") && (
@@ -2510,20 +3214,54 @@ export function ReferenceWorkspacePreview({
 								</div>
 							)}
 						<TurnProgressRow progress={turnProgress} isWorking={isWorking} />
+						{pendingUiRequest && onRespondUiRequest && (
+							<InlineUiRequestCard
+								key={pendingUiRequest.id}
+								request={pendingUiRequest}
+								busy={Boolean(respondingUiRequest)}
+								onRespond={onRespondUiRequest}
+							/>
+						)}
+						{!isWorking && turnMeta && (
+							<div className="turn-meta" role="status">{turnMeta}</div>
+						)}
 						{isWorking && runningTools.length === 0 && !turnProgress && (
-							<div className="reference-streaming-indicator" aria-label="OpenPI 正在回复">
+							<div className="reference-streaming-indicator" aria-label="AetherOS 正在回复">
 								<span />
 								<span />
 								<span />
 							</div>
 						)}
+						</>
+						)}
 						<div
-							ref={bottomAnchorRef}
-							className="reference-bottom-anchor"
+														className="reference-bottom-anchor"
 							style={{ height: 1, width: "100%", pointerEvents: "none" }}
 						/>
 					</div>
 				</section>
+				{chatViewMode === "stream" && (
+					<ConversationMinimapRail turns={userTurnEntries} feedRef={feedScroll} />
+				)}
+				<MessageSelectionToolbar
+					feedRef={feedScroll}
+					onAskSelection={(selectedText, followUp) => {
+						const snippet = buildQuotedSnippet(selectedText);
+						if (!snippet) return;
+						const question = followUp?.trim() || "请展开解释这段内容。";
+						const fullPrompt = formatQuotedMessage(snippet, question);
+						messageInteractionValue.onSendPrompt?.(fullPrompt);
+					}}
+					onQuoteSelection={(selectedText) => {
+						const snippet = buildQuotedSnippet(selectedText);
+						if (!snippet) return;
+						setQuotedText(snippet);
+						draftInput.current?.focus();
+					}}
+					onRememberSelection={(selectedText) => {
+						void Promise.resolve(onRemember(selectedText)).catch(() => undefined);
+					}}
+				/>
 				<footer className="reference-composer-shelf">
 					{showScrollToBottom && (
 						<button
@@ -2568,9 +3306,87 @@ export function ReferenceWorkspacePreview({
 								</button>
 							</div>
 						)}
-					<div className="reference-composer">
-					{(attachments.length > 0 || documents.length > 0) && (
+					{queuedFollowUp && (
+						<QueuedFollowUpNotice
+							position={queuedFollowUp.position}
+							durable={queuedFollowUp.durable}
+							uncertain={queuedFollowUp.uncertain}
+						/>
+					)}
+					{isWorking && (
+						<div className={`ls-live-interrupt-bar ${justSteered ? "is-steered" : ""}`} role="region" aria-label="实时共在插话栏">
+							<span className="ls-live-interrupt-label">
+								<span className="ls-live-dot" aria-hidden="true" />
+								<span>{justSteered ? "已插话，马上按新方向转向…" : "正在共在 · 不用等完，随时插嘴改方向"}</span>
+							</span>
+							<div className="ls-live-interrupt-chips">
+								<button
+									type="button"
+									className="ls-interrupt-chip"
+									onClick={() => quickSteerPrompt("先停一下，直接给我目前的核心结论和建议。")}
+								>
+									⚡ 先说结论
+								</button>
+								<button
+									type="button"
+									className="ls-interrupt-chip"
+									onClick={() => quickSteerPrompt("回答尽量精简，分 3 点讲核心就行。")}
+								>
+									✂️ 精简一点
+								</button>
+								<button
+									type="button"
+									className="ls-interrupt-chip"
+									onClick={() => {
+										setDraft("先别看这块了，换个方向：");
+										draftInput.current?.focus();
+									}}
+								>
+									🔄 换个方向
+								</button>
+							</div>
+						</div>
+					)}
+					<div className={`reference-composer ${isWorking ? "is-live-steer" : ""}`}>
+					{quotedText && (
+						<div className="reference-quote-bar" role="region" aria-label="引用内容">
+							<Quote size={13} className="reference-quote-icon" />
+							<span className="reference-quote-text" title={quotedText}>{quotedText}</span>
+							<button
+								type="button"
+								className="reference-quote-dismiss"
+								title="取消引用"
+								aria-label="取消引用"
+								onClick={() => setQuotedText(null)}
+							>
+								<X size={13} />
+							</button>
+						</div>
+					)}
+					{(attachments.length > 0 || documents.length > 0 || referencedSessions.length > 0) && (
 						<div className="reference-attachment-list" aria-label="已附加内容">
+							{referencedSessions.map((session) => (
+								<div
+									className="reference-attachment-chip document"
+									key={`ref-sess-${session.id}`}
+									title={`引用历史会话：${session.title}（发送前将自动先读取该会话历史）`}
+								>
+									<MessageSquare size={13} />
+									<span>历史会话：{session.title}</span>
+									<button
+										type="button"
+										title={`移除引用 ${session.title}`}
+										aria-label={`移除引用 ${session.title}`}
+										onClick={() =>
+											setReferencedSessions((current) =>
+												current.filter((item) => item.id !== session.id),
+											)
+										}
+									>
+										<X size={12} />
+									</button>
+								</div>
+							))}
 							{attachments.map((attachment) => (
 								<div className="reference-attachment-chip image" key={attachment.id}>
 									<img src={`data:${attachment.mimeType};base64,${attachment.data}`} alt="" />
@@ -2609,6 +3425,35 @@ export function ReferenceWorkspacePreview({
 							))}
 						</div>
 					)}
+					{mentionQuery && inlineMentionItems.length > 0 && (
+						<div className="reference-mention-menu" role="listbox" aria-label="选择 agent 或历史会话">
+							{inlineMentionItems.map((item, index) =>
+								item.kind === "model" ? (
+									<button
+										type="button"
+										key={`model:${item.candidate.model}`}
+										className={index === mentionIndex ? "active" : ""}
+										onMouseEnter={() => setMentionIndex(index)}
+										onClick={() => applyMention(item.candidate)}
+									>
+										<span>{item.candidate.all ? "@所有人" : `@${item.candidate.label}`}</span>
+										<em>{item.candidate.all ? `全部 ${modelOptions.length} 个模型` : item.candidate.model}</em>
+									</button>
+								) : (
+									<button
+										type="button"
+										key={`session:${item.instance.id}`}
+										className={index === mentionIndex ? "active" : ""}
+										onMouseEnter={() => setMentionIndex(index)}
+										onClick={() => applySessionMention(item.instance)}
+									>
+										<span>💬 {instanceTitle(item.instance, conversationTitles[item.instance.id])}</span>
+										<em>历史会话</em>
+									</button>
+								),
+							)}
+						</div>
+					)}
 					{slashOpen && slashItems.length > 0 && (
 						<div className="reference-slash-menu" role="listbox" aria-label="斜杠命令">
 							{slashItems.map((item, index) => (
@@ -2623,16 +3468,64 @@ export function ReferenceWorkspacePreview({
 									<span>{item.hint}</span>
 								</button>
 							))}
-						</div>
-					)}
-					<textarea
-						ref={draftInput}
-						placeholder="有什么可以帮你的吗？"
+							</div>
+						)}
+						<ComposerPredictions
+							threadId={conversation?.instance.id === selectedInstanceId ? selectedInstanceId : undefined}
+							sessionId={conversation?.instance.id === selectedInstanceId ? (conversation?.state?.sessionId || conversation?.instance.sessionId) : undefined}
+							messages={storedMessages}
+							provider={conversation?.state?.model?.provider || currentModel?.provider}
+							modelId={conversation?.state?.model?.id || currentModel?.id}
+							draft={draft}
+							blocked={isWorking || attachments.length > 0 || documents.length > 0 || referencedSessions.length > 0 || slashOpen || activeView !== "chat"}
+							onAccept={(text) => { setDraft(text); draftInput.current?.focus(); }}
+						>
+						<textarea
+							ref={draftInput}
+							placeholder={isWorking ? "随时插嘴改方向（回车直接插话，Shift+回车换行）…" : referencedSessions.length > 0 ? "已引用历史会话（发送时将自动先读取内容），可直接发送或补充你的问题…" : "有什么可以帮你的吗？"}
 						rows={1}
 						value={draft ?? ""}
-						onChange={(event) => setDraft(event.target.value)}
+						onChange={(event) => {
+							const value = event.target.value;
+							setDraft(value);
+							// 行尾的 @xxx 触发 agent / 历史会话选择菜单（中文名也认）。
+							const match = /(^|\s)@([^\s@]*)$/.exec(value);
+							if (match && (modelOptions.length > 0 || referenceableSessions.length > 0)) {
+								setMentionQuery({ query: match[2], start: value.length - match[2].length - 1 });
+								setMentionIndex(0);
+							} else if (mentionQuery) {
+								setMentionQuery(null);
+							}
+						}}
 						onPaste={handlePaste}
 						onKeyDown={(event) => {
+							if (mentionQuery && inlineMentionItems.length > 0) {
+								if (event.key === "ArrowDown") {
+									event.preventDefault();
+									setMentionIndex((current) => (current + 1) % inlineMentionItems.length);
+									return;
+								}
+								if (event.key === "ArrowUp") {
+									event.preventDefault();
+									setMentionIndex((current) => (current - 1 + inlineMentionItems.length) % inlineMentionItems.length);
+									return;
+								}
+								if (event.key === "Enter" || event.key === "Tab") {
+									event.preventDefault();
+									const picked = inlineMentionItems[mentionIndex] ?? inlineMentionItems[0];
+									if (picked) {
+										if (picked.kind === "model") applyMention(picked.candidate);
+										else applySessionMention(picked.instance);
+									}
+									return;
+								}
+								if (event.key === "Escape") {
+									event.preventDefault();
+									event.stopPropagation();
+									setMentionQuery(null);
+									return;
+								}
+							}
 							if (slashOpen && slashItems.length > 0) {
 								if (event.key === "ArrowDown") {
 									event.preventDefault();
@@ -2656,38 +3549,40 @@ export function ReferenceWorkspacePreview({
 									event.preventDefault();
 									event.stopPropagation();
 									setSlashOpen(false);
-									return;
-								}
-							}
-							if (event.key === "Tab" && !draft && topSuggestion && !slashOpen) {
-								event.preventDefault();
-								setDraft(topSuggestion);
-								return;
-							}
-							if (event.key === "Enter") {
-								if (event.nativeEvent.isComposing) {
-									return;
-								}
-								// ⌘/Ctrl+Enter send; plain Enter is newline.
-								const isSend = Boolean(event.metaKey || event.ctrlKey);
-								if (isSend) {
-									event.preventDefault();
-									if (isWorking && (draft.trim() || attachments.length > 0 || documents.length > 0)) {
-										if (event.shiftKey) {
-											void submitFollowUp().catch(() => undefined);
-										} else {
-											void submitSteer().catch(() => undefined);
-										}
-									} else {
-										void submit().catch(() => undefined);
+										return;
 									}
 								}
-							}
-						}}
-					/>
-					{attachmentNotice && <p className="reference-attachment-notice">{attachmentNotice}</p>}
-					{usesVisionFallback && (
-						<p className="reference-attachment-vision">
+								if (event.key === "Enter") {
+									if (event.nativeEvent.isComposing) {
+										return;
+									}
+									// While working, plain Enter (without Shift) interrupts/steers immediately!
+									if (isWorking && !event.shiftKey && (draft.trim() || attachments.length > 0 || documents.length > 0 || referencedSessions.length > 0)) {
+										event.preventDefault();
+										void submitSteer().catch(() => undefined);
+										return;
+									}
+									// ⌘/Ctrl+Enter send; plain Enter is newline when idle.
+									const isSend = Boolean(event.metaKey || event.ctrlKey);
+									if (isSend) {
+										event.preventDefault();
+										if (isWorking && (draft.trim() || attachments.length > 0 || documents.length > 0 || referencedSessions.length > 0)) {
+											if (event.shiftKey) {
+												void submitFollowUp().catch(() => undefined);
+											} else {
+												void submitSteer().catch(() => undefined);
+											}
+										} else {
+											void submit().catch(() => undefined);
+										}
+									}
+								}
+							}}
+						/>
+						</ComposerPredictions>
+						{attachmentNotice && <p className="reference-attachment-notice">{attachmentNotice}</p>}
+						{usesVisionFallback && (
+							<p className="reference-attachment-vision">
 							<ImageIcon size={12} /> 将由 GLM-4.6V-Flash 解析图片
 						</p>
 					)}
@@ -2696,7 +3591,7 @@ export function ReferenceWorkspacePreview({
 							<input
 								ref={attachmentInput}
 								type="file"
-								accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.pdf,.docx,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.css,.js,.jsx,.mjs,.ts,.tsx,.py,.go,.rs,.java,.c,.cc,.cpp,.h,.sql,.sh,.toml,.svg"
+								accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.pdf,.docx,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.css,.js,.jsx,.mjs,.ts,.tsx,.py,.go,.java,.c,.cc,.cpp,.h,.sql,.sh,.toml,.svg"
 								multiple
 								hidden
 								onChange={(event) => {
@@ -2704,35 +3599,61 @@ export function ReferenceWorkspacePreview({
 									event.target.value = "";
 								}}
 							/>
-							{workspace && relatedFiles.length > 0 && (
+							{(referenceableSessions.length > 0 || (workspace && relatedFiles.length > 0)) && (
 								<Popover open={contextPickerOpen} onOpenChange={setContextPickerOpen}>
 									<PopoverTrigger asChild>
 										<button
 											type="button"
 											className="today-os-icon-btn"
-											title="选择工作区文件 (@)"
-											aria-label="选择工作区文件"
+											title="引用历史会话或工作区文件 (@)"
+											aria-label="引用历史会话或工作区文件"
 										>
 											@
 										</button>
 									</PopoverTrigger>
 									<PopoverContent className="reference-file-picker" side="top" align="start">
-										<Command label="选择工作区文件" loop>
-											<CommandInput placeholder="搜索项目文件" />
+										<Command label="引用历史会话或工作区文件" loop>
+											<CommandInput placeholder="搜索历史会话或项目文件…" />
 											<CommandList>
-												<CommandEmpty>没有可用的工作区文件</CommandEmpty>
-												<CommandGroup heading="工作区文件">
-													{relatedFiles.map((path) => (
-														<CommandItem
-															key={path}
-															value={path}
-															onSelect={() => void addWorkspaceFile(path)}
-														>
-															<FileText size={14} />
-															<span>{path}</span>
-														</CommandItem>
-													))}
-												</CommandGroup>
+												<CommandEmpty>没有匹配的历史会话或文件</CommandEmpty>
+												{referenceableSessions.length > 0 && (
+													<CommandGroup heading="历史会话（跨会话读取）">
+														{referenceableSessions.map((inst) => {
+															const title = instanceTitle(inst, conversationTitles[inst.id]);
+															const ws = shortWorkspacePath(inst.cwd);
+															const dateStr = (inst.lastSeenAt || inst.createdAt || "").slice(5, 10);
+															return (
+																<CommandItem
+																	key={`sess:${inst.id}`}
+																	value={`session ${title} ${ws} ${inst.id}`}
+																	onSelect={() => insertSessionReference(inst)}
+																>
+																	<MessageSquare size={14} />
+																	<span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+																		{title}
+																	</span>
+																	<small style={{ opacity: 0.55, fontSize: "10.5px", flexShrink: 0 }}>
+																		{dateStr || ws}
+																	</small>
+																</CommandItem>
+															);
+														})}
+													</CommandGroup>
+												)}
+												{workspace && relatedFiles.length > 0 && (
+													<CommandGroup heading="工作区文件">
+														{relatedFiles.map((path) => (
+															<CommandItem
+																key={path}
+																value={path}
+																onSelect={() => void addWorkspaceFile(path)}
+															>
+																<FileText size={14} />
+																<span>{path}</span>
+															</CommandItem>
+														))}
+													</CommandGroup>
+												)}
 											</CommandList>
 										</Command>
 									</PopoverContent>
@@ -2747,10 +3668,30 @@ export function ReferenceWorkspacePreview({
 							>
 								<Paperclip size={14} />
 							</button>
+							<button
+								type="button"
+								className="today-os-icon-btn"
+								title="多智能体协同泳道"
+								aria-label="多智能体协同泳道"
+								aria-pressed={swarmCanvasOpen}
+								onClick={() =>
+									setSwarmCanvasOpen((open) => {
+										const next = !open;
+										if (swarmSessionId) {
+											if (next) dismissedSwarmSessionsRef.current.delete(swarmSessionId);
+											else dismissedSwarmSessionsRef.current.add(swarmSessionId);
+										}
+										if (next) setContextPanelOpen(false);
+										return next;
+									})
+								}
+							>
+								<Users size={14} />
+							</button>
 							<Popover open={modelMenuOpen} onOpenChange={setModelMenuOpen}>
 								<PopoverTrigger asChild>
 									<div className="today-os-dock-model-pill" style={{ cursor: "pointer" }}>
-										<Zap size={11} color="#f97316" />
+										<Zap size={11} color="var(--accent)" />
 										<span>
 											{shortModelName(
 												currentModel?.name ??
@@ -2827,7 +3768,7 @@ export function ReferenceWorkspacePreview({
 																		<div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
 																			<strong>{model.name}</strong>
 																			{modelSupportsReasoning(model) && (
-																				<span style={{ fontSize: "10px", padding: "1px 5px", borderRadius: "4px", background: "rgba(99, 102, 241, 0.15)", color: "var(--accent-primary)", fontWeight: 600 }}>
+																				<span style={{ fontSize: "10px", padding: "1px 5px", borderRadius: "4px", background: "var(--accent-soft)", color: "var(--accent-primary)", fontWeight: 600 }}>
 																					🧠 思考
 																				</span>
 																			)}
@@ -2874,23 +3815,23 @@ export function ReferenceWorkspacePreview({
 						<div className="today-os-dock-tools-right">
 							{isWorking ? (
 								<>
-									{draft.trim() || attachments.length > 0 || documents.length > 0 ? (
+									{draft.trim() || attachments.length > 0 || documents.length > 0 || referencedSessions.length > 0 ? (
 										<>
 											<button
 												type="button"
 												className="today-os-agent-action-pill"
-												style={{ cursor: "pointer", color: "#fb923c", borderColor: "rgba(249, 115, 22, 0.4)" }}
-												title="实时干预 Agent (⌘Enter)"
+												style={{ cursor: "pointer", color: "var(--accent)", borderColor: "var(--accent-border)" }}
+												title={`实时干预 Agent (${formatShortcut("⌘Enter")})`}
 												onClick={() => void submitSteer()}
 											>
-												<Sparkles size={11} color="#fb923c" />
+												<Sparkles size={11} color="var(--accent)" />
 												<span>干预</span>
 											</button>
 											<button
 												type="button"
 												className="today-os-agent-action-pill"
 												style={{ cursor: "pointer" }}
-												title="排队至下一轮 (⇧⌘Enter)"
+												title={`排队至下一轮 (${formatShortcut("⇧⌘Enter")})`}
 												onClick={() => void submitFollowUp()}
 											>
 												<Clock3 size={11} />
@@ -2915,9 +3856,9 @@ export function ReferenceWorkspacePreview({
 									<button
 										type="button"
 										className="today-os-send-arrow-btn"
-										title="发送消息 (⌘Enter)"
+										title={`发送消息 (${formatShortcut("⌘Enter")})`}
 										aria-label="发送消息"
-										disabled={!draft.trim() && attachments.length === 0 && documents.length === 0}
+										disabled={!draft.trim() && attachments.length === 0 && documents.length === 0 && referencedSessions.length === 0}
 										onClick={() => void submit()}
 									>
 										<ArrowUp size={15} />
@@ -2931,73 +3872,313 @@ export function ReferenceWorkspacePreview({
 			</footer>
 					</div>
 					{livePreviewOpen && (
-						<LivePreviewPanel
-							isOpen={livePreviewOpen}
-							defaultHtml={detectedHtml}
-							onClose={() => setLivePreviewOpen(false)}
-							onInspectElement={(info) => {
-								setDraft((prev) => `${prev ? prev + " " : ""}[针对元素: <${info.selector}>] `);
-								draftInput.current?.focus();
-							}}
-						/>
+						<Suspense fallback={<div className="live-preview-panel surface-loading-fallback">正在加载预览工作台…</div>}>
+							<LivePreviewPanel
+								isOpen={livePreviewOpen}
+								workspaceCwd={workspace}
+								defaultHtml={livePreviewHtmlOverride ?? detectedHtml}
+								defaultUrl={livePreviewUrlOverride}
+								detectedLocalUrls={detectedLocalUrls}
+								initialMode={livePreviewModeOverride}
+								autoStartRequest={livePreviewAutoRequest}
+								onClose={() => {
+									setLivePreviewOpen(false);
+									setLivePreviewHtmlOverride(undefined);
+									setLivePreviewUrlOverride(undefined);
+									setLivePreviewModeOverride(undefined);
+									setLivePreviewAutoRequest(undefined);
+								}}
+								onInspectElement={(info) => {
+									setDraft((prev) => `${prev ? prev + " " : ""}[针对元素: <${info.selector}>${info.text ? ` "${info.text}"` : ""}] `);
+									draftInput.current?.focus();
+								}}
+								onSendErrorToAi={(promptText) => sendFromMessageAction(promptText)}
+								onCaptureScreenshot={(shot) => {
+									const stamp = Date.now();
+									const attachment: ImageAttachment = {
+										id: `preview-shot-${stamp}`,
+										type: "image",
+										mimeType: shot.mimeType,
+										data: shot.data,
+										name: `preview-${stamp}.jpg`,
+									};
+									setAttachments((current) => [...current.slice(-(MAX_IMAGE_ATTACHMENTS - 1)), attachment]);
+									draftInput.current?.focus();
+								}}
+								onPreviewStateChange={(st) => setLivePreviewRunning(st?.status === "running")}
+							/>
+						</Suspense>
 					)}
-					{swarmCanvasOpen && (
-						<SwarmCanvas
-							workflow={swarmWorkflow}
-							isOpen={swarmCanvasOpen}
-							onClose={() => setSwarmCanvasOpen(false)}
-							onAssignTask={(member) => {
-								setDraft((prev) => `${prev ? prev + " " : ""}@${member.role}: `);
-								draftInput.current?.focus();
-							}}
-						/>
-					)}
+					</MessageInteractionContext.Provider>
 					{autoPilotOpen && (
-						<AutoPilotModal
-							workspaceCwd={workspace}
-							initialPrompt={autoPilotPrompt}
-							autoStart={autoPilotAutoStart}
-							onClose={() => {
-								setAutoPilotOpen(false);
-								setAutoPilotAutoStart(false);
-								setAutoPilotPrompt("");
-							}}
-						/>
+						<Suspense fallback={null}>
+							<AutoPilotModal
+								workspaceCwd={workspace}
+								initialPrompt={autoPilotPrompt}
+								autoStart={autoPilotAutoStart}
+								onClose={() => {
+									setAutoPilotOpen(false);
+									setAutoPilotAutoStart(false);
+									setAutoPilotPrompt("");
+								}}
+							/>
+						</Suspense>
 					)}
 				</div>
 					</>
 				)}
 			</main>
 
-			{shouldShowInspector && (
+			{swarmCanvasOpen ? (
+				<Suspense fallback={<div className="surface-loading-fallback">正在加载协同泳道…</div>}>
+					<SwarmCanvas
+						workflow={swarmWorkflow}
+						isOpen={swarmCanvasOpen}
+						onClose={() => {
+							if (swarmSessionId) dismissedSwarmSessionsRef.current.add(swarmSessionId);
+							setSwarmCanvasOpen(false);
+						}}
+						onAssignTask={(member) => {
+							setDraft((prev) => `${prev ? prev + " " : ""}@${member.role}: `);
+							draftInput.current?.focus();
+						}}
+						onStopMember={(member) => {
+							// Stopping one lane is a swarm op; the board and the rest of the roster stay put.
+							if (!swarmSessionId) return;
+							void desktopApi.swarmKill(swarmSessionId, member.name).then(() => swarmLive.refresh()).catch((error: unknown) => {
+								console.warn("swarm_kill failed:", error);
+							});
+						}}
+						worktrees={swarmLive.worktrees}
+						worktreeNotice={swarmWorktreeNotice}
+						onAdoptMember={(member) => {
+							// Adopting is a merge into the checkout the lane branched from: keep the
+							// daemon's answer on the lane so a conflict is visibly a conflict.
+							if (!swarmSessionId) return;
+							void desktopApi.swarmAdopt(swarmSessionId, member.name)
+								.then((result) => {
+									setSwarmWorktreeNotice({ member: member.name, ok: result.ok, text: result.message });
+									swarmLive.refresh();
+								})
+								.catch((error: unknown) => {
+									setSwarmWorktreeNotice({ member: member.name, ok: false, text: error instanceof Error ? error.message : String(error) });
+								});
+						}}
+						onDiscardMember={(member) => {
+							if (!swarmSessionId) return;
+							void desktopApi.swarmDiscard(swarmSessionId, member.name)
+								.then((result) => {
+									setSwarmWorktreeNotice({ member: member.name, ok: result.ok, text: result.message });
+									swarmLive.refresh();
+								})
+								.catch((error: unknown) => {
+									setSwarmWorktreeNotice({ member: member.name, ok: false, text: error instanceof Error ? error.message : String(error) });
+								});
+						}}
+					/>
+				</Suspense>
+			) : shouldShowInspector ? (
 				<ContextInspector
 					target={{
 						kind: "conversation",
-						goalTitle: activeGoal.title,
-						projectName: workspace?.split(/[\\/]/).filter(Boolean).at(-1) || "openpi-next",
-						state: isWorking ? "正在执行 (Working · 2.4s)" : "空间就绪 (Idle · Ready)",
-						recentDecision: "保持 Execution Core 零污染，通过统一安全网关分发执行",
-						relevantMemoryCount: memoryCount || 3,
+						goalTitle: activeGoal?.title,
+						projectName: projectNameFromWorkspace(workspace),
 					}}
 					safetyStatus={safetyStatus}
 					workspace={workspace}
+					memories={visibleMemory.slice(0, 3)}
+					goalProgress={
+						activeGoal
+							? Math.round(
+									Math.max(0, Math.min(1, activeGoal.progress)) * 100,
+								)
+							: undefined
+					}
+					goalDescription={activeGoal?.description ?? undefined}
 					onClose={() => setContextPanelOpen(false)}
 					onNavigate={onNavigate}
 				/>
-			)}
+			) : null}
 		</div>
 	);
 }
 
-function UserMessageActions({
+const MemoUserMessageRow = memo(function MemoUserMessageRow({
+	turnKey,
+	message,
+	isOptimistic,
+	sending,
+	onResend,
+	onForkFromHere,
+}: {
+	turnKey?: string;
+	message: ConversationMessage;
+	isOptimistic: boolean;
+	sending: boolean;
+	onResend: (text: string, images: ImageContent[]) => void;
+	onForkFromHere?: (editedText?: string, images?: ImageContent[]) => void;
+}) {
+	const text = visibleMessageText(contentText(message.content));
+	const images = contentImages(message.content);
+	const [editing, setEditing] = useState(false);
+	const [editDraft, setEditDraft] = useState(text);
+	const isEphemeral = text.includes("Ephemeral Subagent Directive") || text.startsWith("【Ephemeral");
+	let directiveRole = "";
+	let directiveObjective = "";
+	if (isEphemeral) {
+		const roleMatch = text.match(/(?:Role|角色)[:：]\s*([^\n\r]+)/i);
+		const objMatch = text.match(/(?:Objective|目标)[:：]\s*([^\n\r.]+)/i);
+		directiveRole = roleMatch ? roleMatch[1].trim() : "独立评审员";
+		directiveObjective = objMatch ? objMatch[1].trim() : "执行独立后台子任务";
+	}
+
+	const startEditing = () => {
+		setEditDraft(text);
+		setEditing(true);
+	};
+
+	const commitEdit = () => {
+		const trimmed = editDraft.trim();
+		if (!trimmed && images.length === 0) return;
+		setEditing(false);
+		onResend(trimmed, images);
+	};
+
+	const commitEditAsBranch = () => {
+		const trimmed = editDraft.trim();
+		if (!trimmed && images.length === 0) return;
+		setEditing(false);
+		if (onForkFromHere) onForkFromHere(trimmed, images);
+		else onResend(trimmed, images);
+	};
+
+	return (
+		<div className="reference-message-row user" data-turn-key={turnKey}>
+			<div className="reference-user-bubble-wrapper">
+				{isEphemeral ? (
+					<div className="reference-user-card ephemeral-directive-card">
+						<div className="ephemeral-directive-header">
+							<span className="ephemeral-directive-tag">🤖 后台自主子智能体指令</span>
+							{directiveRole && <span className="ephemeral-directive-role">{directiveRole}</span>}
+						</div>
+						<div className="ephemeral-directive-objective">
+							<strong>核心任务：</strong>{directiveObjective}
+						</div>
+						<details className="ephemeral-directive-details">
+							<summary>查看详细提示词规范</summary>
+							<div className="ephemeral-directive-content">{text}</div>
+						</details>
+					</div>
+				) : editing ? (
+					<div className="reference-user-card mw-user-editing-card">
+						<textarea
+							className="mw-user-edit-textarea"
+							rows={Math.min(8, Math.max(2, editDraft.split("\n").length + 1))}
+							autoFocus
+							value={editDraft}
+							onChange={(e) => setEditDraft(e.target.value)}
+							onKeyDown={(e) => {
+								if (e.key === "Escape") {
+									e.preventDefault();
+									setEditing(false);
+								} else if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+									e.preventDefault();
+									if (onForkFromHere) commitEditAsBranch();
+									else commitEdit();
+								}
+							}}
+						/>
+						<div className="mw-user-edit-actions">
+							<span className="mw-user-edit-hint">{formatShortcut("⌘Enter")} {onForkFromHere ? "分叉重跑" : "发送"} · Esc 取消</span>
+							<div className="mw-user-edit-btns">
+								<button
+									type="button"
+									className="mw-mini-btn"
+									onClick={() => setEditing(false)}
+								>
+									取消
+								</button>
+								{onForkFromHere ? (
+									<>
+										<button
+											type="button"
+											className="mw-mini-btn"
+											disabled={sending || (!editDraft.trim() && images.length === 0)}
+											onClick={commitEdit}
+											title="保留当前对话并在末尾追加发送"
+										>
+											<Send size={11} />
+											<span>追加发送</span>
+										</button>
+										<button
+											type="button"
+											className="mw-primary-btn"
+											disabled={sending || (!editDraft.trim() && images.length === 0)}
+											onClick={commitEditAsBranch}
+											title="从此轮之前分叉新建平行会话并用修改后的提示词重跑"
+										>
+											<GitBranch size={11} />
+											<span>分叉重跑</span>
+										</button>
+									</>
+								) : (
+									<button
+										type="button"
+										className="mw-primary-btn"
+										disabled={sending || (!editDraft.trim() && images.length === 0)}
+										onClick={commitEdit}
+									>
+										<Send size={11} />
+										<span>发送修改</span>
+									</button>
+								)}
+							</div>
+						</div>
+					</div>
+				) : (
+					<div
+						className={`reference-user-card ${isOptimistic ? "pending" : ""} ${!text && images.length > 0 ? "image-only" : ""}`}
+					>
+						{text && <p>{text}</p>}
+						{hasVisionContext(message.content) && (
+							<span className="reference-vision-badge">
+								<ImageIcon size={12} /> GLM-4.6V 视觉解析
+							</span>
+						)}
+						{images.length > 0 && <MessageImages images={images} />}
+						<MessageDocuments content={message.content} pending={isOptimistic} />
+					</div>
+				)}
+				{(text || images.length > 0) && !isEphemeral && !editing && (
+					<UserMessageActions
+						text={text}
+						onEdit={text ? startEditing : undefined}
+						onResend={() => onResend(text, images)}
+						onFork={onForkFromHere ? () => onForkFromHere() : undefined}
+						resendDisabled={sending || isOptimistic}
+					/>
+				)}
+			</div>
+		</div>
+	);
+});
+
+const UserMessageActions = memo(function UserMessageActions({
 	text,
-	onRemember,
+	onEdit,
+	onResend,
+	onFork,
+	resendDisabled = false,
 }: {
 	text: string;
-	onRemember?(text: string): void;
+	onEdit?(): void;
+	onResend?(): void;
+	onFork?(): void;
+	resendDisabled?: boolean;
 }) {
 	const [copied, setCopied] = useState(false);
 	const handleCopy = () => {
+		if (!text) return;
 		void navigator.clipboard.writeText(text).then(() => {
 			setCopied(true);
 			setTimeout(() => setCopied(false), 1500);
@@ -3005,50 +4186,123 @@ function UserMessageActions({
 	};
 	return (
 		<div className="reference-user-actions" role="toolbar" aria-label="用户消息操作">
-			<button
-				type="button"
-				className={`ref-action-btn ${copied ? "copied" : ""}`}
-				title={copied ? "已复制" : "复制"}
-				aria-label={copied ? "已复制" : "复制"}
-				onClick={handleCopy}
-			>
-				{copied ? <Check size={11} /> : <Copy size={11} />}
-				{copied && <span className="ref-action-text">已复制</span>}
-			</button>
-			{onRemember && (
+			{text && (
+				<button
+					type="button"
+					className={`ref-action-btn ${copied ? "copied" : ""}`}
+					title={copied ? "已复制" : "复制"}
+					aria-label={copied ? "已复制" : "复制"}
+					onClick={handleCopy}
+				>
+					{copied ? <Check size={12} /> : <Copy size={12} />}
+					{copied && <span className="ref-action-text">已复制</span>}
+				</button>
+			)}
+			{onResend && (
 				<button
 					type="button"
 					className="ref-action-btn"
-					title="存为长期记忆"
-					aria-label="存为长期记忆"
-					onClick={() => void onRemember(text)}
+					title="重新发送"
+					aria-label="重新发送"
+					disabled={resendDisabled}
+					onClick={onResend}
 				>
-					<BrainCircuit size={11} />
-					<span className="ref-action-text">存为记忆</span>
+					<RefreshCw size={12} />
+					<span className="ref-action-text">重新发送</span>
+				</button>
+			)}
+			{onEdit && (
+				<button
+					type="button"
+					className="ref-action-btn"
+					title="编辑并重发或分叉重跑"
+					aria-label="编辑并重发"
+					disabled={resendDisabled}
+					onClick={onEdit}
+				>
+					<Pencil size={12} />
+					<span className="ref-action-text">编辑</span>
+				</button>
+			)}
+			{onFork && (
+				<button
+					type="button"
+					className="ref-action-btn"
+					title="从此节点分叉新会话"
+					aria-label="从此节点分叉新会话"
+					disabled={resendDisabled}
+					onClick={onFork}
+				>
+					<GitBranch size={12} />
+					<span className="ref-action-text">分叉</span>
 				</button>
 			)}
 		</div>
 	);
-}
+});
 
-function AssistantMessageActions({
+const AssistantMessageActions = memo(function AssistantMessageActions({
 	text,
+	title,
+	assistantName,
+	modelLabel,
+	timestamp,
+	durationMs,
+	usage,
+	bookmarked = false,
+	onToggleBookmark,
+	onRemember,
+	onCreateTask,
+	onFork,
 	onRetry,
 	onQuote,
-	onRemember,
 }: {
 	text: string;
+	title?: string;
+	assistantName?: string;
+	modelLabel?: string;
+	timestamp?: number;
+	durationMs?: number;
+	usage?: ConversationMessage["usage"];
+	bookmarked?: boolean;
+	onToggleBookmark?(): void;
+	onRemember?(): void;
+	onCreateTask?(): void;
+	onFork?(): void;
 	onRetry?(): void;
 	onQuote?(text: string): void;
-	onRemember?(text: string): void;
 }) {
 	const [copied, setCopied] = useState(false);
+	const [remembered, setRemembered] = useState(false);
+	const [exportOpen, setExportOpen] = useState(false);
+	const [exportingPng, setExportingPng] = useState(false);
+
 	const handleCopy = () => {
 		void navigator.clipboard.writeText(text).then(() => {
 			setCopied(true);
 			setTimeout(() => setCopied(false), 1500);
 		});
 	};
+
+	const handleRemember = () => {
+		if (!onRemember) return;
+		onRemember();
+		setRemembered(true);
+		setTimeout(() => setRemembered(false), 1800);
+	};
+
+	const totalTokens = usage ? (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) : 0;
+	const totalCost = usage?.cost?.total ?? 0;
+	const telemetryParts: string[] = [];
+	if (durationMs && durationMs >= 100) telemetryParts.push(formatDuration(durationMs));
+	if (totalTokens > 0) telemetryParts.push(`${fmtTokens(totalTokens)} tok`);
+	if (totalCost > 0.0001) telemetryParts.push(fmtCost(totalCost));
+	const telemetryTooltip = usage
+		? `输入 ${fmtTokens(usage.input ?? 0)} · 输出 ${fmtTokens(usage.output ?? 0)}${
+				usage.cacheRead ? ` · 缓存命中 ${fmtTokens(usage.cacheRead)}` : ""
+			}${totalCost > 0 ? ` · 费用 ${fmtCost(totalCost)}` : ""}`
+		: undefined;
+
 	return (
 		<div className="reference-assistant-actions" role="toolbar" aria-label="消息操作">
 			<button
@@ -3072,6 +4326,93 @@ function AssistantMessageActions({
 					<Quote size={12} />
 				</button>
 			)}
+			{onRemember && (
+				<button
+					type="button"
+					className={`ref-action-btn ${remembered ? "saved" : ""}`}
+					title={remembered ? "已存入长期记忆" : "存入长期记忆"}
+					aria-label={remembered ? "已存入长期记忆" : "存入长期记忆"}
+					onClick={handleRemember}
+				>
+					{remembered ? <Check size={12} /> : <BrainCircuit size={12} />}
+					{remembered && <span className="ref-action-text">已记住</span>}
+				</button>
+			)}
+			{onToggleBookmark && (
+				<button
+					type="button"
+					className={`ref-action-btn ${bookmarked ? "bookmarked" : ""}`}
+					title={bookmarked ? "取消收藏" : "收藏此幕（可在顶部分镜筛选）"}
+					aria-label={bookmarked ? "取消收藏" : "收藏此幕"}
+					aria-pressed={bookmarked}
+					onClick={onToggleBookmark}
+				>
+					<Bookmark size={12} />
+				</button>
+			)}
+			{onCreateTask && (
+				<button
+					type="button"
+					className="ref-action-btn"
+					title="转为待办 / 定时任务"
+					aria-label="转为待办任务"
+					onClick={onCreateTask}
+				>
+					<ListTodo size={12} />
+				</button>
+			)}
+			{onFork && (
+				<button
+					type="button"
+					className="ref-action-btn"
+					title="从本条回复后分叉新会话"
+					aria-label="从本条回复后分叉新会话"
+					onClick={onFork}
+				>
+					<GitBranch size={12} />
+				</button>
+			)}
+			<Popover open={exportOpen} onOpenChange={setExportOpen}>
+				<PopoverTrigger asChild>
+					<button
+						type="button"
+						className="ref-action-btn"
+						title="导出本条回复（Markdown / 卡片长图）"
+						aria-label="导出本条回复"
+					>
+						<Download size={12} />
+					</button>
+				</PopoverTrigger>
+				<PopoverContent className="ref-export-popover" side="top" align="start" sideOffset={6}>
+					<button
+						type="button"
+						className="ref-export-item"
+						onClick={() => {
+							setExportOpen(false);
+							exportMessageAsMarkdown(text, { title, assistantName, model: modelLabel, timestamp });
+						}}
+					>
+						<FileText size={13} />
+						<span>导出 Markdown (.md)</span>
+					</button>
+					<button
+						type="button"
+						className="ref-export-item"
+						disabled={exportingPng}
+						onClick={() => {
+							setExportingPng(true);
+							void exportMessageAsCardPng(text, { title, assistantName, model: modelLabel, timestamp })
+								.finally(() => {
+									setExportingPng(false);
+									setExportOpen(false);
+								});
+						}}
+					>
+						<ImageIcon size={13} />
+						<span>{exportingPng ? "正在生成长图…" : "导出卡片长图 (.png)"}</span>
+					</button>
+				</PopoverContent>
+			</Popover>
 			{onRetry && (
 				<button
 					type="button"
@@ -3083,21 +4424,14 @@ function AssistantMessageActions({
 					<RefreshCw size={12} />
 				</button>
 			)}
-			{onRemember && (
-				<button
-					type="button"
-					className="ref-action-btn"
-					title="存为长期记忆"
-					aria-label="存为长期记忆"
-					onClick={() => onRemember(text)}
-				>
-					<BrainCircuit size={12} />
-					<span className="ref-action-text">存为记忆</span>
-				</button>
+			{telemetryParts.length > 0 && (
+				<span className="ref-turn-telemetry" title={telemetryTooltip}>
+					{telemetryParts.join(" · ")}
+				</span>
 			)}
 		</div>
 	);
-}
+});
 
 function ReferenceContextCard({ title, children }: { title: string; children: ReactNode }) {
 	return (
@@ -3110,7 +4444,7 @@ function ReferenceContextCard({ title, children }: { title: string; children: Re
 
 function renderFileIcon(basename: string) {
 	const ext = basename.includes(".") ? `.${basename.split(".").pop()!.toLowerCase()}` : "";
-	if ([".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".go", ".c", ".cpp", ".swift", ".java", ".vue"].includes(ext)) {
+	if ([".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".c", ".cpp", ".swift", ".java", ".vue"].includes(ext)) {
 		return <FileCode size={13} className="ref-file-icon code" />;
 	}
 	if ([".json", ".yaml", ".yml", ".toml"].includes(ext)) {
@@ -3121,5 +4455,3 @@ function renderFileIcon(basename: string) {
 	}
 	return <FileText size={13} className="ref-file-icon generic" />;
 }
-
-

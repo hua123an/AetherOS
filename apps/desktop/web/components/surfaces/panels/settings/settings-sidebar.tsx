@@ -1,6 +1,7 @@
 import {
 	Cable,
 	Cpu,
+	Database,
 	Info,
 	Shield,
 	Sliders,
@@ -8,7 +9,15 @@ import {
 	UserRound,
 } from "../../../icons";
 
-export type SettingsTabId = "general" | "persona" | "models" | "extensions" | "security" | "lan" | "about";
+export type SettingsTabId =
+	| "general"
+	| "persona"
+	| "models"
+	| "extensions"
+	| "security"
+	| "data"
+	| "lan"
+	| "about";
 
 interface SettingsSidebarProps {
 	activeTab: SettingsTabId;
@@ -25,7 +34,7 @@ export const SettingsSidebar = ({
 }: SettingsSidebarProps) => {
 	return (
 		<aside className="settings-sidebar" role="tablist" aria-label="设置导航">
-			<span className="settings-nav-section-title">核心设置</span>
+				<span className="settings-nav-section-title">常用设置</span>
 			<button
 				type="button"
 				role="tab"
@@ -72,20 +81,30 @@ export const SettingsSidebar = ({
 				{mcpCount > 0 && <span className="settings-nav-item-badge">{mcpCount}</span>}
 			</button>
 
-			<button
-				type="button"
-				role="tab"
-				aria-selected={activeTab === "security"}
-				className={`settings-nav-item ${activeTab === "security" ? "active" : ""}`}
-				onClick={() => onSelectTab("security")}
-			>
-				<Shield size={16} />
-				<span>Jev 安全防御</span>
-			</button>
+				<div className="settings-nav-divider" />
 
-			<div className="settings-nav-divider" />
+				<span className="settings-nav-section-title">安全与连接</span>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={activeTab === "security"}
+					className={`settings-nav-item ${activeTab === "security" ? "active" : ""}`}
+					onClick={() => onSelectTab("security")}
+				>
+					<Shield size={16} />
+					<span>安全与认证</span>
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={activeTab === "data"}
+					className={`settings-nav-item ${activeTab === "data" ? "active" : ""}`}
+					onClick={() => onSelectTab("data")}
+				>
+					<Database size={16} />
+					<span>数据保留</span>
+				</button>
 
-			<span className="settings-nav-section-title">系统</span>
 			<button
 				type="button"
 				role="tab"
@@ -94,10 +113,12 @@ export const SettingsSidebar = ({
 				onClick={() => onSelectTab("lan")}
 			>
 				<Smartphone size={16} />
-				<span>局域网遥控</span>
-			</button>
+					<span>局域网遥控</span>
+				</button>
 
-			<button
+				<div className="settings-nav-divider" />
+				<span className="settings-nav-section-title">高级</span>
+				<button
 				type="button"
 				role="tab"
 				aria-selected={activeTab === "about"}
@@ -105,7 +126,7 @@ export const SettingsSidebar = ({
 				onClick={() => onSelectTab("about")}
 			>
 				<Info size={16} />
-				<span>关于与诊断</span>
+					<span>关于与诊断</span>
 			</button>
 		</aside>
 	);

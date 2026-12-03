@@ -1,23 +1,31 @@
 {
-  "name": "openpi-next",
-  "version": "1.1.1",
+  "name": "aetheros",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "workspaces": [
-    "apps/*"
+    "apps/*",
+    "packages/*"
   ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "build": "yarn --cwd apps/desktop build",
+    "kernel:build": "yarn --cwd apps/node-daemon build",
+    "kernel:update": "node scripts/update-kernel-local.mjs",
+    "kernel:rollback": "node scripts/update-kernel-local.mjs --rollback",
+    "kernel:package": "node scripts/package-kernel.mjs",
     "homepage:dev": "yarn --cwd apps/homepage dev",
     "homepage:build": "yarn --cwd apps/homepage build",
     "homepage:preview": "yarn --cwd apps/homepage preview",
-    "typecheck": "yarn --cwd apps/desktop typecheck",
-    "test": "cargo test --workspace && yarn --cwd apps/desktop test",
+    "typecheck": "yarn --cwd packages/superagent build && yarn --cwd apps/desktop typecheck && yarn --cwd apps/node-daemon typecheck",
+    "test": "yarn --cwd apps/desktop test",
     "cost": "python3 scripts/cost-baseline.py",
-    "check:targets": "bash scripts/check-targets.sh",
+    "verify:chat-scroll": "node scripts/verify-chat-scroll.mjs",
+    "shot:chat": "node scripts/shot-chat.mjs",
+    "durable:prepare": "bash scripts/vendor-pi-durable.sh",
+    "durable:test": "npm test --prefix workers/pi-durable",
     "check": "yarn typecheck && yarn test"
   },
   "devDependencies": {

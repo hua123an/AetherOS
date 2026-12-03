@@ -28,19 +28,20 @@ export function ClaudeCodeRecapCard({
 	onSendSuggestion(text: string): void;
 }) {
 	const rawText = visibleMessageText(contentText(message.content));
-	if (!rawText || rawText.length < 10) return null;
-
 	const { recap, suggestions } = useMemo(
 		() =>
-			extractRecapAndSuggestions(rawText, {
-				lastUserPrompt,
-				todos: todoState?.todos ?? [],
-				toolCalls: message.toolCalls ?? [],
-				isError: Boolean(message.isError || message.errorMessage),
-			}),
+			!rawText || rawText.length < 10
+				? { recap: "", suggestions: [] as string[] }
+				: extractRecapAndSuggestions(rawText, {
+						lastUserPrompt,
+						todos: todoState?.todos ?? [],
+						toolCalls: message.toolCalls ?? [],
+						isError: Boolean(message.isError || message.errorMessage),
+					}),
 		[rawText, lastUserPrompt, todoState, message.toolCalls, message.isError, message.errorMessage],
 	);
 
+	if (!rawText || rawText.length < 10) return null;
 	if (!recap && suggestions.length === 0) return null;
 
 	// 正文已结构化时不复述（避免与交付看板 / 结论简报重复）

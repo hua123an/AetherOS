@@ -2,11 +2,9 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,17 +12,16 @@ concurrency:
 
 jobs:
   check-and-test:
-    name: Check & Test (macOS)
-    runs-on: macos-15
-    env:
-      # Treat compiler warnings as errors for workspace crates. Cargo caps lints
-      # for registry dependencies, so this only gates our own code. The workspace
-      # is warning-clean, so a new warning fails CI instead of accumulating.
-      RUSTFLAGS: "-D warnings"
-    defaults:
-      run:
-        shell: bash
-
+    name: Check & Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS
+            os: macos-15
+          - label: Linux
+            os: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -37,31 +34,15 @@ jobs:
           cache-dependency-path: yarn.lock
 
       - name: Install dependencies
+        env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
         run: yarn install --frozen-lockfile --non-interactive
 
       - name: Typecheck
         run: yarn typecheck
 
-      # The Tauri crate embeds the frontend through `frontendDist: "../dist"`, and
-      # `generate_context!()` fails at *compile* time when that directory is
-      # missing. `dist/` is gitignored, so the web app has to be built before
-      # anything compiles the Rust workspace.
-      - name: Build desktop web app
+      - name: Build Electron desktop and Node daemon
         run: yarn build
 
-      - name: Test Rust workspace and desktop web app
+      - name: Test desktop app
         run: yarn test
-
-      - name: Clippy (warnings as errors)
-        run: |
-          rustup component add clippy
-          cargo clippy --workspace --all-targets -- -D warnings
-
-      # The host build never compiles the other architecture's `cfg` branches, so
-      # a break in one of them only shows up on a differently-architected runner.
-      # Check the non-host target explicitly instead of relying on runner luck.
-      - name: Check the other macOS target (cfg-gated code)
-        run: bash scripts/check-targets.sh
-
-      - name: Check Tauri crate
-        run: cargo check --locked -p openpi-desktop -p openpi-daemon

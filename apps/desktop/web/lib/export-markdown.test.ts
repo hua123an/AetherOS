@@ -66,17 +66,17 @@ describe("export-markdown", () => {
 		it("formats user message with text", () => {
 			const md = formatMessageToMarkdown({
 				role: "user",
-				content: "Hello OpenPI",
+				content: "Hello AetherOS",
 			});
 			expect(md).toContain("## 👤 User");
-			expect(md).toContain("Hello OpenPI");
+			expect(md).toContain("Hello AetherOS");
 		});
 
 		it("formats user message with attachments", () => {
 			const md = formatMessageToMarkdown({
 				role: "user",
 				content:
-					"Here are files:\n\n<openpi-attachments>\n--- readme.md ---\n# Title\n</openpi-attachments>",
+					"Here are files:\n\n<aether-attachments>\n--- readme.md ---\n# Title\n</aether-attachments>",
 			});
 			expect(md).toContain("## 👤 User");
 			expect(md).toContain("Here are files:");
@@ -93,7 +93,7 @@ describe("export-markdown", () => {
 				],
 				reasoning: "Running tests to verify.",
 			});
-			expect(md).toContain("## 🤖 OpenPI");
+			expect(md).toContain("## 🤖 AetherOS");
 			expect(md).toContain("<summary>💭 Thinking Process</summary>");
 			expect(md).toContain("Running tests to verify.");
 			expect(md).toContain("<summary>🛠️ Tool Calls (1)</summary>");
@@ -151,10 +151,10 @@ describe("export-markdown", () => {
 			// Messages
 			expect(doc).toContain("## 👤 User");
 			expect(doc).toContain("Can you help add auth to the app?");
-			expect(doc).toContain("## 🤖 OpenPI");
+			expect(doc).toContain("## 🤖 AetherOS");
 			expect(doc).toContain("<summary>💭 Thinking Process</summary>");
 			expect(doc).toContain("### 🛠️ Tool Result: read_file");
-			expect(doc).toContain("*Exported from OpenPI Desktop • 4 messages*");
+			expect(doc).toContain("*Exported from AetherOS Desktop • 4 messages*");
 		});
 
 		it("supports disabling metadata, reasoning, and tool calls", () => {

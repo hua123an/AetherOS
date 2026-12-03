@@ -1,5 +1,6 @@
 import type { ConversationMessage, ConversationSnapshot } from "../types";
 import { contentImages, contentText, instanceTitle, messageReasoning, toolCalls, visibleMessageText } from "./helpers";
+import { contentReferencedSessions } from "./message-documents";
 
 export interface ExportMarkdownOptions {
 	title?: string;
@@ -62,7 +63,7 @@ export function formatConversationToMarkdown(
 		}
 	}
 
-	lines.push("---", `*Exported from OpenPI Desktop • ${messages.length} messages*`, "");
+	lines.push("---", `*Exported from AetherOS Desktop • ${messages.length} messages*`, "");
 
 	return lines.join("\n");
 }
@@ -89,8 +90,17 @@ export function formatMessageToMarkdown(
 			lines.push(visibleText);
 		}
 
-		// Check for embedded openpi-attachments
-		const attachmentMatch = rawText.match(/<openpi-attachments>([\s\S]*?)<\/openpi-attachments>/);
+		// Check for referenced historical sessions
+		const referencedSessions = contentReferencedSessions(message.content);
+		if (referencedSessions.length > 0) {
+			lines.push(
+				"",
+				`> 💬 *引用历史会话：${referencedSessions.map((s) => `「${s.title}」`).join("、")}*`,
+			);
+		}
+
+		// Check for embedded aether-attachments
+		const attachmentMatch = rawText.match(/<aether-attachments>([\s\S]*?)<\/aether-attachments>/);
 		if (attachmentMatch && attachmentMatch[1].trim()) {
 			lines.push(
 				"",
@@ -117,7 +127,7 @@ export function formatMessageToMarkdown(
 	}
 
 	if (message.role === "assistant") {
-		const lines: string[] = ["## 🤖 OpenPI", ""];
+		const lines: string[] = ["## 🤖 AetherOS", ""];
 
 		// Reasoning / Thinking block
 		if (includeReasoning) {

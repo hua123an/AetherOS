@@ -48,22 +48,20 @@
 	padding: 3px 8px;
 	border-radius: 999px;
 	background: rgba(255, 255, 255, 0.05);
-	backdrop-filter: blur(20px) saturate(180%);
-	-webkit-backdrop-filter: blur(20px) saturate(180%);
 	border: none;
 	box-shadow: 0 1px 4px rgba(15, 23, 42, 0.02);
 	color: var(--text-secondary);
 	font-size: 11.5px;
 	font-family: inherit;
 	cursor: pointer;
-	transition: all 0.15s ease;
+	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
 }
 
 .dock-badge:hover {
 	background: rgba(255, 255, 255, 0.08);
 	color: var(--accent, #2563eb);
 	transform: translateY(-0.5px);
-	box-shadow: 0 3px 10px rgba(99, 102, 241, 0.14);
+	box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08);
 }
 
 [data-theme="dark"] .dock-badge {
@@ -95,7 +93,7 @@
 }
 
 .dock-badge-changes.has-changes {
-	background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
+	background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated));
 	border-color: color-mix(in srgb, var(--accent) 25%, var(--border-subtle));
 	color: var(--text-primary);
 }
@@ -235,12 +233,12 @@
 	font-size: 11px;
 	font-family: var(--font-mono, monospace);
 	color: var(--text-secondary);
-	background: var(--bg-surface);
+	background: var(--bg-elevated);
 	border: 1px solid var(--border-subtle);
 	padding: 2px 8px;
 	border-radius: 5px;
 	cursor: pointer;
-	transition: all 0.15s ease;
+	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
 }
 
 .dock-badge-tokens:hover {
@@ -256,7 +254,7 @@
 
 /* ── Mid-turn Steering & Queue Buttons ── */
 .send-button.steer-button {
-	background: var(--accent, #6366f1);
+	background: var(--accent);
 	color: #fff;
 	padding: 0 10px;
 	border-radius: var(--radius-md, 6px);
@@ -373,14 +371,12 @@
 	border-radius: 999px;
 	border: none;
 	background: rgba(255, 255, 255, 0.04);
-	backdrop-filter: blur(24px) saturate(180%);
-	-webkit-backdrop-filter: blur(24px) saturate(180%);
 	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 	color: var(--text-secondary);
 	font-size: 12.5px;
 	font-weight: 550;
 	cursor: pointer;
-	transition: all 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+	transition: background-color 0.18s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.18s cubic-bezier(0.16, 1, 0.3, 1), color 0.18s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.18s cubic-bezier(0.16, 1, 0.3, 1), transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
 	margin-right: 4px;
 }
 
@@ -427,7 +423,7 @@
 	font-size: 13px;
 	font-weight: 500;
 	cursor: pointer;
-	transition: all 0.15s ease;
+	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
 }
 
 .git-branch-button:hover {
@@ -447,7 +443,7 @@
 	top: calc(100% + 4px);
 	left: 0;
 	width: 240px;
-	background: var(--bg-surface);
+	background: var(--bg-elevated);
 	border: 1px solid var(--border-default);
 	border-radius: 8px;
 	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
@@ -490,7 +486,7 @@
 	padding: 4px 8px;
 	border-radius: 4px;
 	border: 1px solid var(--border-default);
-	background: var(--bg-surface);
+	background: var(--bg-elevated);
 	color: var(--text-primary);
 }
 
@@ -561,11 +557,11 @@
 	font-size: 12px;
 	color: var(--text-secondary);
 	cursor: pointer;
-	transition: all 0.15s ease;
+	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
 }
 
 .git-sync-btn:hover:not(:disabled) {
-	background: var(--bg-surface);
+	background: var(--bg-elevated);
 	border-color: var(--border-default);
 	color: var(--text-primary);
 }
@@ -590,7 +586,7 @@
 	border-radius: 6px;
 	color: var(--text-secondary);
 	cursor: pointer;
-	transition: all 0.15s ease;
+	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
 }
 
 .git-refresh-icon-btn:hover {
@@ -603,7 +599,7 @@
 	align-items: center;
 	justify-content: space-between;
 	padding: 8px 16px;
-	background: color-mix(in srgb, #ef4444 12%, var(--bg-surface));
+	background: color-mix(in srgb, #ef4444 12%, var(--bg-elevated));
 	color: #ef4444;
 	font-size: 12px;
 	border-bottom: 1px solid color-mix(in srgb, #ef4444 25%, transparent);
@@ -645,8 +641,6 @@
 	padding: 14px 16px;
 	border-bottom: none;
 	background: rgba(255, 255, 255, 0.02);
-	backdrop-filter: blur(28px) saturate(190%);
-	-webkit-backdrop-filter: blur(28px) saturate(190%);
 	box-shadow: none;
 	display: flex;
 	flex-direction: column;
@@ -664,8 +658,6 @@
 	border: none;
 	border-radius: 12px;
 	background: rgba(255, 255, 255, 0.04);
-	backdrop-filter: blur(16px);
-	-webkit-backdrop-filter: blur(16px);
 	color: var(--text-primary);
 	font-size: 12.5px;
 	font-family: inherit;
@@ -769,7 +761,7 @@
 	background: transparent;
 	color: var(--text-tertiary);
 	cursor: pointer;
-	transition: all 0.15s ease;
+	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
 }
 
 .section-action-btn:hover {
@@ -876,7 +868,7 @@
 }
 
 .row-hover-btn:hover {
-	background: var(--bg-surface);
+	background: var(--bg-elevated);
 	color: var(--text-primary);
 }
 
@@ -930,8 +922,6 @@
 	padding: 48px 40px 42px;
 	border-radius: 24px;
 	background: rgba(255, 255, 255, 0.03);
-	backdrop-filter: blur(40px) saturate(210%);
-	-webkit-backdrop-filter: blur(40px) saturate(210%);
 	border: none;
 	box-shadow: 0 20px 48px rgba(0, 0, 0, 0.05);
 }
@@ -947,7 +937,7 @@
 	border-radius: 22px;
 	display: grid;
 	place-items: center;
-	background: linear-gradient(135deg, rgba(37, 102, 232, 0.16) 0%, rgba(14, 165, 233, 0.08) 100%);
+	background: var(--bg-muted);
 	border: 1px solid rgba(37, 102, 232, 0.32);
 	color: var(--accent);
 	box-shadow: 0 8px 24px rgba(37, 102, 232, 0.16);
@@ -980,18 +970,18 @@
 	padding: 10px 24px;
 	border-radius: 999px;
 	border: none;
-	background: linear-gradient(135deg, #2566e8 0%, #1d4ed8 100%);
+	background: var(--accent);
 	color: #fff;
 	font-size: 13.5px;
 	font-weight: 600;
 	cursor: pointer;
 	margin-top: 8px;
 	box-shadow: 0 4px 18px rgba(37, 102, 232, 0.38);
-	transition: all 180ms cubic-bezier(0.16, 1, 0.3, 1);
+	transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms cubic-bezier(0.16, 1, 0.3, 1), color 180ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms cubic-bezier(0.16, 1, 0.3, 1), transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .btn-primary-action:hover {
-	background: linear-gradient(135deg, #2d6ff5 0%, #2055e8 100%);
+	background: var(--accent-hover);
 	transform: translateY(-1px);
 	box-shadow: 0 6px 22px rgba(37, 102, 232, 0.48);
 }
@@ -1048,7 +1038,7 @@
 	border: 1px solid var(--border);
 	background: var(--bg);
 	cursor: pointer;
-	transition: all 0.12s ease;
+	transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease, transform 0.12s ease;
 }
 
 .conflict-btn.ours:hover {
@@ -1069,7 +1059,7 @@
 	justify-content: space-between;
 	gap: 12px;
 	padding: 10px 14px;
-	background: color-mix(in srgb, #ef4444 8%, var(--bg-surface));
+	background: color-mix(in srgb, #ef4444 8%, var(--bg-elevated));
 	border: 1px solid color-mix(in srgb, #ef4444 25%, transparent);
 	border-radius: 8px;
 	margin-bottom: 12px;

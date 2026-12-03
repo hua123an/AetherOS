@@ -82,12 +82,12 @@ describe("parseDiffLines", () => {
 describe("Interactive Chunk-by-Chunk Diff (parseDiffHunks & applyHunksToSource)", () => {
 	const multiHunkDiff = `--- a/src/math.ts
 +++ b/src/math.ts
-@@ -1,4 +1,4 @@
+@@ -1,3 +1,3 @@
 -export function add(a: number, b: number) {
 +export function add(a: number, b: number): number {
    return a + b;
  }
-@@ -10,4 +10,5 @@
+@@ -10,3 +10,4 @@
  export function multiply(a: number, b: number) {
 -  return a * b;
 +  // fast multiply
@@ -271,3 +271,14 @@ describe("Side-by-Side (Split) Diff Alignment (buildSideBySideRows)", () => {
 });
 
 
+
+describe("Diff safety regressions", () => {
+  it("inline edits replace the full old block even when line count changes", () => {
+    const h = parseDiffHunks("@@ -1,1 +1,1 @@\n-before\n+after").hunks[0]; h.status="accepted"; h.editedLines=["edited","extra"];
+    const r=applyHunksToSource("before\n",[h]); expect(r.appliedCount).toBe(1); expect(r.result).toBe("edited\nextra\n");
+  });
+  it("stale and ambiguous contexts never overwrite the source", () => {
+    const h=parseDiffHunks("@@ -1,1 +1,1 @@\n-before\n+after").hunks[0];h.status="accepted";
+    for(const source of ["stale\n","before\nbefore\n"]) { const r=applyHunksToSource(source,[h]);expect(r.appliedCount).toBe(0);expect(r.result).toBe(source); }
+  });
+});

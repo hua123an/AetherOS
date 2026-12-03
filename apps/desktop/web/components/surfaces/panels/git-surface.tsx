@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { desktopApi as api } from "../../../api";
 import type { GitBranch, GitFileChange, GitStatusResult } from "../../../types";
+import { formatShortcut } from "../../../lib/platform";
+import { nextRefreshNonce } from "../../../lib/frontend-fixes";
 import { MiniDiffView } from "../../diff-viewer.tsx";
 import {
 	AlertCircle,
@@ -30,16 +32,29 @@ export interface GitSurfaceProps {
 	onClose?: () => void;
 }
 
-export function GitSurface({
+export function GitSurface(props: GitSurfaceProps) {
+	// Reset file selection, diff, branches, drafts and action state on workspace changes.
+	return <GitWorkspaceSurface key={props.cwd ?? ""} {...props} />;
+}
+
+function GitWorkspaceSurface({
 	gitStatus,
 	loading = false,
 	onRefresh,
 	cwd,
 	onClose,
 }: GitSurfaceProps) {
+	const mounted = useRef(true);
+	const branchRequest = useRef(0);
+	useEffect(() => {
+		mounted.current = true;
+		return () => { mounted.current = false; ++branchRequest.current; };
+	}, []);
 	const [selectedFile, setSelectedFile] = useState<GitFileChange | null>(null);
 	const [diffText, setDiffText] = useState<string>("");
 	const [loadingDiff, setLoadingDiff] = useState(false);
+	const [refreshNonce, setRefreshNonce] = useState(0);
+	const refreshGit = () => { if (!mounted.current) return; setRefreshNonce(nextRefreshNonce); onRefresh(); };
 	const [commitMessage, setCommitMessage] = useState("");
 	const [committing, setCommitting] = useState(false);
 	const [syncing, setSyncing] = useState<"pull" | "push" | null>(null);
@@ -62,15 +77,17 @@ export function GitSurface({
 		setActionError(null);
 		try {
 			const res = await api.gitResolveConflict({ cwd, path: filePath, strategy });
+			if (!mounted.current) return;
 			if (!res.ok) {
 				setActionError(res.error || "解决冲突失败");
 			} else {
-				onRefresh();
+				refreshGit();
 			}
 		} catch (err: any) {
+			if (!mounted.current) return;
 			setActionError(err?.message || String(err));
 		} finally {
-			setResolvingConflict(null);
+			if (mounted.current) setResolvingConflict(null);
 		}
 	};
 
@@ -108,13 +125,14 @@ export function GitSurface({
 		return () => {
 			cancelled = true;
 		};
-	}, [selectedFile, cwd]);
+	}, [selectedFile, cwd, refreshNonce]);
 
 	// Fetch branches
 	const loadBranches = async () => {
+		const request = ++branchRequest.current;
 		try {
 			const res = await api.getGitBranches(cwd);
-			if (res && res.branches) {
+			if (mounted.current && request === branchRequest.current && res && res.branches) {
 				setBranches(res.branches);
 			}
 		} catch {
@@ -123,18 +141,20 @@ export function GitSurface({
 	};
 
 	useEffect(() => {
-		if (isRepo) {
-			void loadBranches();
-		}
+		setBranches([]);
+		if (isRepo) void loadBranches();
+		return () => { ++branchRequest.current; };
 	}, [isRepo, cwd]);
 
 	const handleStage = async (path?: string, all?: boolean) => {
 		setActionError(null);
 		try {
 			const res = await api.gitStage({ cwd, paths: path ? [path] : undefined, all });
+			if (!mounted.current) return;
 			if (!res.ok) setActionError(res.error || "暂存失败");
-			onRefresh();
+			refreshGit();
 		} catch (e: any) {
+			if (!mounted.current) return;
 			setActionError(e.message || "暂存失败");
 		}
 	};
@@ -143,9 +163,11 @@ export function GitSurface({
 		setActionError(null);
 		try {
 			const res = await api.gitUnstage({ cwd, paths: path ? [path] : undefined, all });
+			if (!mounted.current) return;
 			if (!res.ok) setActionError(res.error || "取消暂存失败");
-			onRefresh();
+			refreshGit();
 		} catch (e: any) {
+			if (!mounted.current) return;
 			setActionError(e.message || "取消暂存失败");
 		}
 	};
@@ -155,9 +177,11 @@ export function GitSurface({
 		setActionError(null);
 		try {
 			const res = await api.gitDiscard({ cwd, paths: [path] });
+			if (!mounted.current) return;
 			if (!res.ok) setActionError(res.error || "放弃修改失败");
-			onRefresh();
+			refreshGit();
 		} catch (e: any) {
+			if (!mounted.current) return;
 			setActionError(e.message || "放弃修改失败");
 		}
 	};
@@ -176,16 +200,18 @@ export function GitSurface({
 				message: commitMessage.trim(),
 				stageAll,
 			});
+			if (!mounted.current) return;
 			if (res.ok) {
 				setCommitMessage("");
-				onRefresh();
+				refreshGit();
 			} else {
 				setActionError(res.error || "提交失败");
 			}
 		} catch (e: any) {
+			if (!mounted.current) return;
 			setActionError(e.message || "提交失败");
 		} finally {
-			setCommitting(false);
+			if (mounted.current) setCommitting(false);
 		}
 	};
 
@@ -194,15 +220,17 @@ export function GitSurface({
 		setSyncing(action);
 		try {
 			const res = await api.gitSync({ cwd, action });
+			if (!mounted.current) return;
 			if (!res.ok) {
 				setActionError(res.error || `${action} 失败`);
 			} else {
-				onRefresh();
+				refreshGit();
 			}
 		} catch (e: any) {
+			if (!mounted.current) return;
 			setActionError(e.message || `${action} 失败`);
 		} finally {
-			setSyncing(null);
+			if (mounted.current) setSyncing(null);
 		}
 	};
 
@@ -210,16 +238,18 @@ export function GitSurface({
 		setActionError(null);
 		try {
 			const res = await api.gitCheckout({ cwd, branch, create });
+			if (!mounted.current) return;
 			if (!res.ok) {
 				setActionError(res.error || "切换分支失败");
 			} else {
 				setShowBranchMenu(false);
 				setShowNewBranchInput(false);
 				setNewBranchName("");
-				onRefresh();
+				refreshGit();
 				void loadBranches();
 			}
 		} catch (e: any) {
+			if (!mounted.current) return;
 			setActionError(e.message || "切换分支失败");
 		}
 	};
@@ -228,12 +258,14 @@ export function GitSurface({
 		setActionError(null);
 		try {
 			const res = await api.gitInit(cwd);
+			if (!mounted.current) return;
 			if (res.ok) {
-				onRefresh();
+				refreshGit();
 			} else {
 				setActionError(res.error || "初始化 Git 仓库失败");
 			}
 		} catch (e: any) {
+			if (!mounted.current) return;
 			setActionError(e.message || "初始化 Git 仓库失败");
 		}
 	};
@@ -241,7 +273,7 @@ export function GitSurface({
 	if (!isRepo) {
 		return (
 			<section className="git-surface" aria-label="版本管理">
-				<header className="git-surface-header" data-tauri-drag-region>
+				<header className="git-surface-header">
 					<div className="git-header-left">
 						{onClose && (
 							<button
@@ -280,7 +312,7 @@ export function GitSurface({
 	return (
 		<section className="git-surface" aria-label="版本管理中心">
 			{/* Top Bar */}
-			<header className="git-surface-header" data-tauri-drag-region>
+				<header className="git-surface-header">
 				<div className="git-header-left">
 					{onClose && (
 						<button
@@ -389,7 +421,7 @@ export function GitSurface({
 						type="button"
 						className={`git-refresh-icon-btn ${loading ? "spinning" : ""}`}
 						title="刷新 Git 状态"
-						onClick={onRefresh}
+							onClick={refreshGit}
 					>
 						<RefreshCw size={14} />
 					</button>
@@ -414,7 +446,7 @@ export function GitSurface({
 					<div className="git-commit-box">
 						<textarea
 							rows={3}
-							placeholder="输入提交信息 (Cmd+Enter 提交)…"
+							placeholder={`输入提交信息 (${formatShortcut("⌘Enter")} 提交)…`}
 							value={commitMessage}
 							onChange={(e) => setCommitMessage(e.target.value)}
 							onKeyDown={(e) => {
@@ -705,7 +737,7 @@ export function GitSurface({
 									onApplied={onRefresh}
 									onRollback={async () => {
 										await api.gitDiscard({ cwd, paths: [selectedFile.path] });
-										onRefresh();
+										refreshGit();
 										setSelectedFile(null);
 									}}
 								/>

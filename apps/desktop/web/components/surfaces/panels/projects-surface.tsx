@@ -15,9 +15,23 @@ import type { AgentInstance } from "../../../types.ts";
 import { shortWorkspacePath } from "../../../lib/helpers.ts";
 import "../today/styles/today-os-dashboard.css";
 
+export function normalizeProjectSearch(value: string): string {
+return value.trim().toLocaleLowerCase().replace(/\s+/g, " ");
+}
+
+export function projectMatchesSearch(project: AgentInstance, query: string, title?: string): boolean {
+const normalizedQuery = normalizeProjectSearch(query);
+if (!normalizedQuery) return true;
+return [project.cwd, project.label, project.id, project.sessionId, title]
+.filter((value): value is string => Boolean(value))
+.some((value) => normalizeProjectSearch(value).includes(normalizedQuery));
+}
+
 interface ProjectsSurfaceProps {
 	projects?: AgentInstance[];
-	activeWorkspace?: string;
+		activeWorkspace?: string;
+		goalTitlesByWorkspace?: Record<string, string | undefined>;
+		conversationTitles?: Record<string, string | undefined>;
 	onOpenProject: (instanceId: string) => void;
 	onNewProjectSession: (workspace: string) => void;
 	onSelectProjectFolder: () => void;
@@ -25,7 +39,9 @@ interface ProjectsSurfaceProps {
 
 export function ProjectsSurface({
 	projects = [],
-	activeWorkspace,
+		activeWorkspace,
+		goalTitlesByWorkspace = {},
+		conversationTitles = {},
 	onOpenProject,
 	onNewProjectSession,
 	onSelectProjectFolder,
@@ -41,99 +57,57 @@ export function ProjectsSurface({
 		workspaceGroups.set(cwd, list);
 	}
 
-	const groups = Array.from(workspaceGroups.entries()).filter(([cwd]) => {
-		if (!search) return true;
-		return cwd.toLowerCase().includes(search.toLowerCase());
-	});
-
-	return (
-		<div style={{ flex: 1, height: "100%", overflowY: "auto", padding: "24px 32px", background: "var(--bg)", color: "var(--text)" }}>
-			{/* Top Hero Bar */}
-			<div
-				style={{
-					background: "var(--bg-elevated)",
-					border: "1px solid var(--border)",
-					borderRadius: 14,
-					padding: "20px 24px",
-					marginBottom: 20,
-					display: "flex",
-					alignItems: "center",
-					justifyContent: "space-between",
-					boxShadow: "var(--shadow-soft)",
-				}}
-			>
-				<div>
-					<div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-						<div
-							style={{
-								width: 32,
-								height: 32,
-								borderRadius: 8,
-								background: "var(--accent-soft)",
-								color: "var(--accent)",
-								display: "flex",
-								alignItems: "center",
-								justifyContent: "center",
-							}}
-						>
-							<Folder size={18} />
-						</div>
-						<h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "var(--text)" }}>
-							正在进行的项目工程 (Projects & Workspaces)
-						</h2>
+	const normalizedSearch = normalizeProjectSearch(search);
+const groups = Array.from(workspaceGroups.entries()).flatMap(([cwd, instances]) => {
+const workspaceMatches = normalizeProjectSearch(cwd).includes(normalizedSearch);
+const matchingInstances = normalizedSearch && !workspaceMatches
+	? instances.filter((instance) => projectMatchesSearch(instance, normalizedSearch, conversationTitles[instance.id]))
+: instances;
+return matchingInstances.length > 0 ? [[cwd, matchingInstances] as const] : [];
+});
+return (
+		<div className="goals-page">
+			<div className="goals-container" style={{ maxWidth: 1040 }}>
+				{/* Editorial Header */}
+				<header className="goals-header">
+					<div className="goals-title-group">
+						<h1 className="goals-title">项目</h1>
+						<span className="goals-summary">
+							{groups.length} 个工作区 · {groups.reduce((sum, [, list]) => sum + list.length, 0)} 个会话
+						</span>
 					</div>
-					<p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--text-secondary)" }}>
-						多工作空间与工程上下文隔离 · 自动代码审查与会话溯源 · 随时无缝切换到任意工程进行研发
-					</p>
-				</div>
-				<div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-					<button
-						type="button"
-						style={{
-							height: 34,
-							padding: "0 14px",
-							fontSize: 12.5,
-							fontWeight: 600,
-							borderRadius: 8,
-							border: "none",
-							background: "var(--accent)",
-							color: "var(--accent-contrast, #ffffff)",
-							cursor: "pointer",
-							display: "flex",
-							alignItems: "center",
-							gap: 6,
-						}}
-						onClick={onSelectProjectFolder}
-					>
-						<FolderPlus size={14} />
-						<span>打开新工程目录</span>
-					</button>
-				</div>
-			</div>
+					<div className="goals-header-controls">
+						<input
+							type="text"
+							placeholder="过滤项目路径或名称…"
+							value={search}
+							onChange={(e) => setSearch(e.target.value)}
+							style={{
+								width: 220,
+								height: 32,
+								background: "var(--bg-subtle)",
+								border: "1px solid var(--border)",
+								borderRadius: 9,
+								padding: "0 11px",
+								color: "var(--text)",
+								fontSize: 12.5,
+								outline: "none",
+							}}
+						/>
+						<button
+							type="button"
+							className="goals-primary-btn"
+							style={{ height: 32 }}
+							onClick={onSelectProjectFolder}
+						>
+							<FolderPlus size={14} />
+							<span>打开工程目录</span>
+						</button>
+					</div>
+				</header>
 
-			{/* Filter Search Input */}
-			<div style={{ marginBottom: 18, maxWidth: 360 }}>
-				<input
-					type="text"
-					placeholder="过滤项目路径或名称..."
-					value={search}
-					onChange={(e) => setSearch(e.target.value)}
-					style={{
-						width: "100%",
-						background: "var(--bg-elevated)",
-						border: "1px solid var(--border)",
-						borderRadius: 8,
-						padding: "8px 12px",
-						color: "var(--text)",
-						fontSize: 13,
-						outline: "none",
-						boxShadow: "var(--shadow-soft)",
-					}}
-				/>
-			</div>
-
-			{/* Project Cards Grid */}
-			<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(360px, 1fr))", gap: 16 }}>
+				{/* Project Cards Grid */}
+				<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(340px, 100%), 1fr))", gap: 14 }}>
 				{groups.map(([cwd, instances]) => {
 					const parts = cwd.split(/[/\\]/).filter(Boolean);
 					const folderName = parts[parts.length - 1] || cwd;
@@ -212,11 +186,15 @@ export function ProjectsSurface({
 							<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, fontSize: 11.5, background: "var(--bg-muted)", border: "1px solid var(--border-subtle)", padding: "10px", borderRadius: 8 }}>
 								<div>
 									<span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>GOALS (主线目标):</span>
-									<div style={{ color: "var(--text)", marginTop: 2 }}>Personal Agent OS · Reliability Layer</div>
+									<div style={{ color: "var(--text)", marginTop: 2 }}>
+										{goalTitlesByWorkspace[cwd] || "未关联目标"}
+									</div>
 								</div>
 								<div>
 									<span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>CONTEXT (环境与依赖):</span>
-									<div style={{ color: "var(--accent)", marginTop: 2 }}>Git Repository · Worktree · {instances.length} Sessions</div>
+									<div style={{ color: "var(--accent)", marginTop: 2 }}>
+										{shortWorkspacePath(cwd)} · {instances.length} 个会话
+									</div>
 								</div>
 							</div>
 
@@ -234,9 +212,11 @@ export function ProjectsSurface({
 							>
 								<span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>关联会话:</span>
 								{instances.slice(0, 3).map((inst) => (
-									<div
+									<button
 										key={inst.id}
-										onClick={() => onOpenProject(inst.id)}
+										className="project-session-link"
+										type="button"
+onClick={() => onOpenProject(inst.id)}
 										style={{
 											display: "flex",
 											alignItems: "center",
@@ -255,7 +235,7 @@ export function ProjectsSurface({
 											{inst.label || inst.id}
 										</span>
 										<ChevronRight size={12} color="var(--text-tertiary)" />
-									</div>
+									</button>
 								))}
 							</div>
 
@@ -311,9 +291,10 @@ export function ProjectsSurface({
 				{groups.length === 0 && (
 					<div style={{ textAlign: "center", padding: "40px 20px", color: "var(--text-secondary)", gridColumn: "1 / -1" }}>
 						<Folder size={36} style={{ opacity: 0.4, marginBottom: 10 }} />
-						<p style={{ margin: 0, fontSize: 14 }}>暂无项目，点击右上角“打开新工程目录”开始！</p>
+<p style={{ margin: 0, fontSize: 14 }}>{normalizedSearch ? `没有匹配“${search.trim()}”的项目或会话` : "暂无项目，点击右上角“打开新工程目录”开始！"}</p>
 					</div>
 				)}
+			</div>
 			</div>
 		</div>
 	);

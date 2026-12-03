@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { X } from "../../icons.tsx";
+import { useDialogEscape } from "./use-dialog-escape";
 
 export function EditProfileDialog({
 	profile,
@@ -14,6 +15,7 @@ export function EditProfileDialog({
 }) {
 	const [nickname, setNickname] = useState(profile.nickname ?? "");
 	const [avatarEmoji, setAvatarEmoji] = useState(profile.avatarEmoji ?? "");
+	useDialogEscape(true, onClose, busy);
 	return (
 		<div
 			className="dialog-backdrop"
@@ -23,6 +25,9 @@ export function EditProfileDialog({
 		>
 			<form
 				className="dialog conversation-dialog"
+				role="dialog"
+				aria-modal="true"
+				aria-label="编辑资料"
 				onSubmit={(event) => {
 					event.preventDefault();
 					void onSave({ nickname: nickname.trim(), avatarEmoji: avatarEmoji.trim() || undefined });

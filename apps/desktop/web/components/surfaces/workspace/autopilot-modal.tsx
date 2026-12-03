@@ -54,6 +54,20 @@ export function AutoPilotModal({
 	}, []);
 
 	useEffect(() => {
+		if (!task || ["merged", "discarded", "cancelled", "failed"].includes(task.status)) return;
+		let live = true;
+		const poll = async () => {
+			try {
+				const result = await desktopApi.getAutoPilotStatus({ taskId: task.taskId });
+				if (live && result.task) setTask((previous) => previous?.taskId === result.task?.taskId ? result.task : previous);
+			} catch { /* Keep the last task snapshot visible while the daemon reconnects. */ }
+		};
+		const timer = setInterval(() => void poll(), 1500);
+		void poll();
+		return () => { live = false; clearInterval(timer); };
+	}, [task?.taskId, task?.status]);
+
+	useEffect(() => {
 		if (viewTab === "logs") {
 			logsEndRef.current?.scrollIntoView({ behavior: "smooth" });
 		}
@@ -183,6 +197,7 @@ export function AutoPilotModal({
 				</div>
 
 				{statusMessage && <div className="autopilot-status-banner">{statusMessage}</div>}
+				{task?.status === "queued" && <div className="autopilot-status-banner">任务已进入 Worker 队列，空位释放后会自动创建隔离工作区并开始执行。</div>}
 
 				{/* Content Area */}
 				<div className="autopilot-body">
@@ -199,7 +214,7 @@ export function AutoPilotModal({
 								<textarea
 									rows={4}
 									className="autopilot-textarea"
-									placeholder="例如：重构用户登录鉴权中间件，补充单元测试并确保全部通过；或者：添加深色模式切换并修复所有构建报错..."
+										placeholder="例如：重构用户登录鉴权中间件，补充单元测试并确保全部通过；或者：添加深色模式切换并修复构建报错..."
 									value={prompt}
 									onChange={(e) => setPrompt(e.target.value)}
 									required
@@ -212,7 +227,7 @@ export function AutoPilotModal({
 									<input
 										type="text"
 										className="autopilot-input"
-										placeholder="例如：npm test、pytest 或 cargo test（留空则自动识别）"
+										placeholder="例如：yarn test 或 pytest（留空则自动识别）"
 										value={testCommand}
 										onChange={(e) => setTestCommand(e.target.value)}
 									/>
@@ -389,7 +404,7 @@ export function AutoPilotModal({
 							<div className="autopilot-actions-bar">
 								{task.discoveredIssues &&
 									task.discoveredIssues.length > 0 &&
-									(task.status === "ready_for_review" || task.status === "failed") && (
+									(task.status === "ready_for_review" || task.status === "cancelled" || task.status === "failed") && (
 										<button
 											type="button"
 											className="autopilot-btn-continue"
@@ -433,7 +448,7 @@ export function AutoPilotModal({
 									</>
 								)}
 
-								{(task.status === "merged" || task.status === "discarded" || task.status === "failed") && (
+								{(task.status === "merged" || task.status === "discarded" || task.status === "cancelled" || task.status === "failed") && (
 									<button
 										type="button"
 										className="autopilot-btn-primary"

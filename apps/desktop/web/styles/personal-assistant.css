@@ -1,4 +1,4 @@
-/* OpenPI — Personal Assistant Design System (Theme-Driven Dynamic Architecture) */
+/* AetherOS — Personal Assistant Design System (Theme-Driven Dynamic Architecture) */
 
 /* ── 1. Layout Container ── */
 html,
@@ -22,28 +22,38 @@ body,
 	grid-template-rows: 100% !important;
 	grid-template-columns: 220px minmax(0, 1fr) 280px !important;
 	overflow: hidden !important;
-	background: var(--bg) !important;
-	background-color: var(--bg) !important;
+	background: var(--bg-sidebar) !important;
+	background-color: var(--bg-sidebar) !important;
 	color: var(--text) !important;
-	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "SF Pro Text", Helvetica, Arial, sans-serif !important;
+	font-family: var(--font) !important;
 	margin: 0 !important;
 	padding: 0 !important;
-	transition: grid-template-columns 200ms ease;
+	transition: grid-template-columns var(--anim-med) var(--ease-out);
 }
 
 .reference-workspace.personal-assistant-theme.context-collapsed {
 	grid-template-columns: 220px minmax(0, 1fr) 0px !important;
-}
+	}
 
-.reference-workspace.personal-assistant-theme.left-collapsed {
-	grid-template-columns: 220px minmax(0, 1fr) 280px !important;
-}
+	.reference-workspace.personal-assistant-theme.left-collapsed {
+		grid-template-columns: 0px minmax(0, 1fr) 280px !important;
+	}
 
-.reference-workspace.personal-assistant-theme.left-collapsed.context-collapsed {
-	grid-template-columns: 220px minmax(0, 1fr) 0px !important;
-}
+	.reference-workspace.personal-assistant-theme.left-collapsed.context-collapsed {
+		grid-template-columns: 0px minmax(0, 1fr) 0px !important;
+	}
 
-/* ── 2. Three Columns Grid Placement ── */
+	/* The swarm board docks in the third column and needs more room than the
+	   280px context inspector: lane rows carry avatar, name, role, status. */
+	.reference-workspace.personal-assistant-theme.swarm-docked {
+		grid-template-columns: 220px minmax(0, 1fr) 420px !important;
+	}
+
+	.reference-workspace.personal-assistant-theme.swarm-docked.left-collapsed {
+		grid-template-columns: 0px minmax(0, 1fr) 420px !important;
+	}
+
+	/* ── 2. Three Columns Grid Placement ── */
 .personal-assistant-theme > .pa-sidebar {
 	grid-column: 1 !important;
 	grid-row: 1 !important;
@@ -52,12 +62,12 @@ body,
 	max-width: 220px !important;
 	height: 100vh !important;
 	height: 100dvh !important;
-	background: var(--bg-elevated) !important;
-	background-color: var(--bg-elevated) !important;
-	border-right: 1px solid var(--border) !important;
+	background: transparent !important;
+	background-color: transparent !important;
+	border-right: none !important;
 	display: flex !important;
 	flex-direction: column !important;
-	padding: 14px 12px !important;
+	padding: 14px 10px 14px 12px !important;
 	box-sizing: border-box !important;
 	user-select: none !important;
 	overflow: hidden !important;
@@ -68,10 +78,14 @@ body,
 .personal-assistant-theme > .reference-main {
 	grid-column: 2 !important;
 	grid-row: 1 !important;
-	width: 100% !important;
-	height: 100vh !important;
-	height: 100dvh !important;
+	width: auto !important;
+	min-width: 0 !important;
+	height: calc(100vh - 16px) !important;
+	height: calc(100dvh - 16px) !important;
 	min-height: 0 !important;
+	margin: 8px 8px 8px 0 !important;
+	border-radius: 14px !important;
+	box-shadow: var(--sheet-shadow, 0 1px 3px rgba(15, 23, 42, 0.05), 0 0 0 1px var(--border)) !important;
 	background: var(--bg) !important;
 	background-color: var(--bg) !important;
 	color: var(--text) !important;
@@ -81,17 +95,24 @@ body,
 	box-sizing: border-box !important;
 }
 
+.personal-assistant-theme.left-collapsed > .reference-main {
+	margin-left: 8px !important;
+}
+
 .personal-assistant-theme > .pa-inspector-sidebar {
 	grid-column: 3 !important;
 	grid-row: 1 !important;
-	width: 280px !important;
-	min-width: 280px !important;
-	max-width: 280px !important;
-	height: 100vh !important;
-	height: 100dvh !important;
+	width: 272px !important;
+	min-width: 272px !important;
+	max-width: 272px !important;
+	height: calc(100vh - 16px) !important;
+	height: calc(100dvh - 16px) !important;
+	margin: 8px 8px 8px 0 !important;
+	border-radius: 14px !important;
+	box-shadow: var(--sheet-shadow, 0 1px 3px rgba(15, 23, 42, 0.05), 0 0 0 1px var(--border)) !important;
 	background: var(--bg-elevated) !important;
 	background-color: var(--bg-elevated) !important;
-	border-left: 1px solid var(--border) !important;
+	border-left: none !important;
 	display: flex !important;
 	flex-direction: column !important;
 	box-sizing: border-box !important;
@@ -100,24 +121,32 @@ body,
 	color: var(--text) !important;
 }
 
-/* macOS Window Controls */
-.pa-window-controls {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	padding: 2px 4px 14px;
-	-webkit-app-region: drag;
+.personal-assistant-theme.context-collapsed > .pa-inspector-sidebar {
+	width: 0 !important;
+	min-width: 0 !important;
+	margin: 0 !important;
+	box-shadow: none !important;
+	border-radius: 0 !important;
 }
 
-.pa-dot {
-	width: 12px;
-	height: 12px;
-	border-radius: 50%;
-	display: inline-block;
+.personal-assistant-theme.swarm-docked > .swarm-canvas-panel {
+	height: calc(100vh - 16px) !important;
+	height: calc(100dvh - 16px) !important;
+	margin: 8px 8px 8px 0 !important;
+	border-radius: 14px !important;
+	box-shadow: var(--sheet-shadow, 0 1px 3px rgba(15, 23, 42, 0.05), 0 0 0 1px var(--border)) !important;
+	border-left: none !important;
+	overflow: hidden !important;
 }
-.pa-dot.red { background: #ff5f56; border: 1px solid #e0443e; }
-.pa-dot.yellow { background: #ffbd2e; border: 1px solid #dea123; }
-.pa-dot.green { background: #27c93f; border: 1px solid #1aab29; }
+
+/* macOS: reserves space under the NATIVE traffic lights (titleBarStyle Overlay)
+   and gives the top-left corner a drag region. The dots themselves come from
+   the system — do not draw fake ones. */
+.pa-window-controls {
+	height: 28px;
+	flex-shrink: 0;
+	-webkit-app-region: drag;
+}
 
 /* Brand Header */
 .pa-brand-header {
@@ -167,12 +196,22 @@ body,
 	display: flex;
 	align-items: center;
 	gap: 10px;
+	width: 100%;
+	border: 0;
+	background: transparent;
+	font-family: inherit;
+	text-align: left;
 	padding: 8px 12px;
 	border-radius: 8px;
 	font-size: 13.5px;
 	color: var(--text-secondary);
 	cursor: pointer;
 	transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.pa-nav-item:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
 }
 
 .pa-nav-item:hover {
@@ -333,13 +372,34 @@ body,
 	transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
 
-.pa-project-row:hover .pa-project-add-session-btn {
+.pa-project-remove-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 18px;
+	height: 18px;
+	border-radius: 4px;
+	border: none;
+	background: transparent;
+	color: var(--text-tertiary);
+	cursor: pointer;
+	opacity: 0;
+	transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.pa-project-row:hover .pa-project-add-session-btn,
+.pa-project-row:hover .pa-project-remove-btn {
 	opacity: 1;
 }
 
 .pa-project-add-session-btn:hover {
 	background: var(--bg-muted);
 	color: var(--text);
+}
+
+.pa-project-remove-btn:hover {
+	background: var(--danger-soft, #fee2e2);
+	color: var(--danger, #ef4444);
 }
 
 .pa-project-sessions {
@@ -351,6 +411,24 @@ body,
 	border-left: 1.5px solid var(--border);
 	margin-top: 2px;
 	margin-bottom: 4px;
+}
+
+.pa-project-more {
+	align-self: flex-start;
+	margin-top: 1px;
+	padding: 3px 6px;
+	border: 0;
+	border-radius: 5px;
+	background: transparent;
+	color: var(--text-tertiary);
+	font: inherit;
+	font-size: 11px;
+	cursor: pointer;
+}
+
+.pa-project-more:hover {
+	background: var(--bg-muted);
+	color: var(--text);
 }
 
 .pa-project-session-item {
@@ -493,6 +571,13 @@ body,
 	border-radius: 50%;
 	overflow: hidden;
 	background: var(--bg-muted);
+	color: var(--text-secondary);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1;
 	flex-shrink: 0;
 }
 
@@ -566,12 +651,16 @@ body,
 	font-size: 12.5px;
 	cursor: pointer;
 	text-align: left;
-	transition: all 0.15s ease;
+	transition: background-color var(--anim-fast) var(--ease-out), color var(--anim-fast) var(--ease-out), transform var(--anim-press);
 }
 
 .today-os-popover-item:hover {
-	background: var(--bg-muted);
+	background: var(--bg-hover);
 	color: var(--text);
+}
+
+.today-os-popover-item:active {
+	transform: scale(0.985);
 }
 
 /* ── 3. Center Workspace ── */
@@ -694,7 +783,7 @@ body,
 }
 .pa-focus-dot.blue { background: var(--accent); }
 .pa-focus-dot.green { background: var(--ok, #10b981); }
-.pa-focus-dot.orange { background: var(--warn, #f59e0b); }
+.pa-focus-dot.orange { background: var(--warn); }
 
 .pa-focus-card-body {
 	font-size: 11.5px;
@@ -795,17 +884,17 @@ body,
 }
 
 .pa-orb-working .pa-orb-core {
-	background: #f59e0b;
-	box-shadow: inset -3px -4px 8px rgba(0, 0, 0, 0.25), 0 0 14px rgba(245, 158, 11, 0.45);
+	background: var(--warn);
+	box-shadow: inset -3px -4px 8px rgba(0, 0, 0, 0.25), 0 0 14px color-mix(in srgb, var(--warn) 45%, transparent);
 }
 
 .pa-orb-working .pa-orb-ring {
-	border-color: #f59e0b;
+	border-color: var(--warn);
 	animation-duration: 1.2s;
 }
 
 .pa-orb-confirm .pa-orb-core {
-	background: #b45309;
+	background: color-mix(in srgb, var(--warn) 72%, black);
 }
 
 @keyframes pa-orb-pulse {
@@ -946,12 +1035,16 @@ body,
 }
 
 .pa-bubble-warn {
-	border-color: rgba(245, 158, 11, 0.45);
-	background: rgba(245, 158, 11, 0.08);
+	border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+	background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
+
+.pa-bubble-warn .pa-bubble-icon {
+	color: var(--warn);
 }
 
 .pa-bubble-icon {
-	color: #f59e0b;
+	color: var(--text-secondary);
 	display: inline-flex;
 	margin-top: 1px;
 	flex-shrink: 0;
@@ -991,14 +1084,14 @@ body,
 }
 
 .personal-assistant-theme .reference-message-row.user .reference-user-card {
-	background: var(--accent-soft) !important;
+	background: var(--accent-2-soft, var(--accent-soft)) !important;
 	color: var(--text) !important;
-	border: 1px solid var(--border) !important;
-	border-radius: 16px 16px 4px 16px !important;
-	box-shadow: var(--shadow-soft) !important;
+	border: 1px solid var(--accent-2-border, transparent) !important;
+	border-radius: 18px 18px 4px 18px !important;
+	box-shadow: none !important;
 	padding: 10px 16px !important;
-	font-size: 13.5px !important;
-	line-height: 1.45 !important;
+	font-size: 14px !important;
+	line-height: 1.55 !important;
 	max-width: 580px !important;
 }
 
@@ -1009,25 +1102,25 @@ body,
 
 /* Assistant Message (Left Aligned) */
 .personal-assistant-theme .reference-message-row.assistant {
-	margin: 12px 0 !important;
+	margin: 6px 0 !important;
 }
 
 .personal-assistant-theme .reference-message-row.assistant .reference-assistant-card {
-	background: var(--bg-elevated) !important;
+	background: transparent !important;
 	color: var(--text) !important;
-	border: 1px solid var(--border) !important;
-	border-radius: 14px !important;
-	box-shadow: var(--shadow-soft) !important;
-	padding: 16px 20px !important;
-	max-width: 85% !important;
+	border: 0 !important;
+	border-radius: 0 !important;
+	box-shadow: none !important;
+	padding: 4px 0 !important;
+	max-width: 100% !important;
 	backdrop-filter: none !important;
 	-webkit-backdrop-filter: none !important;
 }
 
-.personal-assistant-theme .reference-message-row.assistant .reference-assistant-card p,
-.personal-assistant-theme .reference-message-row.assistant .reference-assistant-card span,
-.personal-assistant-theme .reference-message-row.assistant .reference-assistant-card div,
-.personal-assistant-theme .reference-message-row.assistant .reference-assistant-card li {
+/* Force the card's own text to ink, but never reach into a Notchset component:
+   its root and everything under it carry data-notchset, and the components'
+   own colour utilities must decide there. */
+.personal-assistant-theme .reference-message-row.assistant .reference-assistant-card :is(p, span, div, li):not([data-notchset]):not([data-notchset] *) {
 	color: var(--text) !important;
 }
 
@@ -1085,14 +1178,24 @@ body,
 	max-width: 100% !important;
 	background: var(--bg-elevated) !important;
 	border: 1px solid var(--border) !important;
-	border-radius: 16px !important;
-	box-shadow: var(--shadow) !important;
-	padding: 12px 16px !important;
+	border-radius: 20px !important;
+	box-shadow: 0 6px 24px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04) !important;
+	padding: 14px 18px !important;
 	backdrop-filter: none !important;
 	-webkit-backdrop-filter: none !important;
 }
 
-.personal-assistant-theme .reference-composer:focus-within,
+.personal-assistant-theme .reference-composer:focus-within {
+	border-color: var(--border) !important;
+	box-shadow: var(--shadow) !important;
+}
+/* Text inputs can match :focus-visible even after a mouse click. Keep that
+   cue neutral, single-layered and on the outer composer, never a blue glow.
+   Toolbar buttons retain their own focus-visible indicators. */
+.personal-assistant-theme .reference-composer:has(textarea:focus-visible) {
+	border-color: var(--text-secondary) !important;
+}
+
 .personal-assistant-theme .today-os-dock-floating:focus-within {
 	border-color: var(--accent) !important;
 	box-shadow: 0 4px 20px var(--accent-soft) !important;
@@ -1384,4 +1487,249 @@ body,
 .personal-assistant-theme textarea.field-input:focus {
 	border-color: var(--accent) !important;
 	box-shadow: 0 0 0 3px var(--accent-soft) !important;
+}
+
+/* A collapsed track must not leave a fixed-width, focusable sidebar over the main view. */
+.personal-assistant-theme.left-collapsed > .pa-sidebar {
+    visibility: hidden !important;
+    pointer-events: none;
+}
+.personal-assistant-theme > .pa-sidebar { position: relative; }
+.pa-sidebar-collapse-button,
+.pa-sidebar-restore-button {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+}
+.pa-sidebar-collapse-button {
+    position: absolute;
+    top: 14px;
+    right: 12px;
+}
+.pa-window-controls ~ .pa-sidebar-collapse-button { top: 40px; }
+.pa-brand-header { padding-right: 32px; }
+.pa-sidebar-restore-bar {
+    flex: 0 0 42px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 14px;
+    -webkit-app-region: drag;
+}
+.pa-sidebar-restore-bar button {
+    -webkit-app-region: no-drag;
+}
+.platform-darwin .reference-workspace.personal-assistant-theme.left-collapsed .pa-sidebar-restore-bar,
+.platform-darwin .reference-workspace.personal-assistant-theme.left-collapsed .pa-unified-chat-header {
+    padding-left: 84px;
+}
+.pa-sidebar-collapse-button:hover,
+.pa-sidebar-restore-button:hover { background: var(--bg-muted); color: var(--text); }
+
+.pa-context-toggle { margin-left: auto; }
+
+/* Unified single-row macOS chat header (Left status · Center scene stepper · Right toolbar) */
+.pa-unified-chat-header {
+    flex: 0 0 46px;
+    height: 46px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+    -webkit-app-region: drag;
+}
+.pa-unified-header-left {
+    justify-self: start;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    -webkit-app-region: no-drag;
+}
+.pa-unified-header-center {
+    justify-self: center;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    max-width: min(520px, 46cqw);
+    overflow: hidden;
+    -webkit-app-region: no-drag;
+}
+.pa-unified-header-right {
+    justify-self: end;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    flex-shrink: 0;
+    -webkit-app-region: no-drag;
+}
+.pa-header-divider {
+    width: 1px;
+    height: 14px;
+    background: var(--border);
+    margin: 0 3px;
+    flex-shrink: 0;
+}
+.pa-header-icon-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.pa-header-icon-btn:hover {
+    background: var(--bg-muted);
+    color: var(--text);
+}
+.pa-header-icon-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+.pa-header-icon-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+@container workspace-main (max-width: 980px) {
+    .pa-unified-chat-header .pa-chat-status-detail { display: none; }
+    .pa-unified-header-center { max-width: min(360px, 44cqw); }
+}
+@container workspace-main (max-width: 760px) {
+    .pa-unified-chat-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+    }
+    .pa-unified-header-center {
+        flex: 0 1 auto;
+        max-width: none;
+    }
+    .pa-unified-chat-header .ls-filmstrip-bar.is-header-embedded .ls-scene-title {
+        display: none;
+    }
+}
+
+/* Reserve conversation/composer space even when both sidebars are open and
+   recent activity or focus cards wrap into many lines. Nothing is discarded:
+   the overview and the message feed scroll independently. */
+.personal-assistant-theme > .reference-main {
+    container-type: inline-size;
+    container-name: workspace-main;
+}
+.pa-chat-overview {
+    flex: 0 0 36px;
+    min-height: 0;
+    min-width: 0;
+    height: 36px;
+    max-height: 36px;
+    overflow-x: hidden;
+    overflow-y: hidden;
+}
+.personal-assistant-theme .workspace-preview-split-container {
+    flex: 1 1 0;
+    height: auto;
+    min-height: 0;
+    min-width: 0;
+}
+.personal-assistant-theme .workspace-preview-chat-pane {
+    min-height: 0;
+    min-width: 0;
+}
+.personal-assistant-theme .reference-custom-container {
+    flex: 1 1 0;
+    height: auto;
+}
+@container workspace-main (max-width: 520px) {
+    .pa-presence-wrap { padding: 12px 16px 8px; }
+    .pa-presence-head { flex-wrap: wrap; }
+    .pa-presence-meta { flex: 1 1 150px; }
+    .pa-presence-sub { flex-wrap: wrap; }
+    .pa-presence-activity-toggle { margin-left: auto; }
+    .pa-focus-container { margin: 0 16px 12px; padding: 12px; }
+    .pa-focus-cards { grid-template-columns: minmax(0, 1fr); }
+}
+
+
+/* ==========================================================================
+   Unified Minimalist macOS Polish & Smoothness Layer
+   ========================================================================== */
+
+/* 1. Brand icon squircle in sidebar */
+.pa-brand-icon img,
+.aether-brand-mark {
+	width: 22px;
+	height: 22px;
+	border-radius: 6px;
+	object-fit: cover;
+	display: block;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+}
+
+/* 2. Crisp tactile feedback on sidebar navigation & session rows */
+.pa-nav-item,
+.pa-project-header,
+.pa-sidebar-collapse-button,
+.pa-sidebar-restore-button {
+	border-radius: var(--radius-sm);
+	transition:
+		background-color var(--anim-fast) var(--ease-out),
+		color var(--anim-fast) var(--ease-out),
+		border-color var(--anim-fast) var(--ease-out),
+		transform var(--anim-press);
+}
+
+.pa-nav-item:hover,
+.pa-project-header:hover {
+	background: var(--bg-hover);
+}
+
+.pa-nav-item:active,
+.pa-sidebar-collapse-button:active,
+.pa-sidebar-restore-button:active {
+	transform: scale(0.985);
+}
+
+/* 3. Smooth subtle view transition */
+@keyframes aether-view-enter {
+	from {
+		opacity: 0;
+		transform: translateY(3px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.pa-main-workspace > .pa-surface-view-enter {
+	animation: aether-view-enter var(--anim-fast) var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.pa-main-workspace > .pa-surface-view-enter {
+		animation: none;
+	}
 }

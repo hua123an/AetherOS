@@ -2,6 +2,7 @@ import { useState } from "react";
 import { X } from "../../icons.tsx";
 import { instanceTitle } from "../../../lib/helpers";
 import type { AgentInstance } from "../../../types";
+import { useDialogEscape } from "./use-dialog-escape";
 
 export function RenameConversationDialog({
 	conversation,
@@ -15,6 +16,7 @@ export function RenameConversationDialog({
 	onRename(name: string): Promise<void>;
 }) {
 	const [name, setName] = useState(() => instanceTitle(conversation) || "");
+	useDialogEscape(true, onClose, busy);
 	return (
 		<div
 			className="dialog-backdrop"
@@ -24,6 +26,9 @@ export function RenameConversationDialog({
 		>
 			<form
 				className="dialog conversation-dialog"
+				role="dialog"
+				aria-modal="true"
+				aria-label="重命名对话"
 				onSubmit={(event) => {
 					event.preventDefault();
 					void onRename(name);

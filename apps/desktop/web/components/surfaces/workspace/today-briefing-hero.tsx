@@ -61,8 +61,8 @@ export function TodayBriefingHero({
 				})
 				.catch(() => {});
 		};
-		window.addEventListener("openpi:proactive", handler);
-		return () => window.removeEventListener("openpi:proactive", handler);
+		window.addEventListener("aether:proactive", handler);
+		return () => window.removeEventListener("aether:proactive", handler);
 	}, []);
 
 	const projectName = useMemo(() => {
@@ -132,10 +132,10 @@ export function TodayBriefingHero({
 			id: "card-ci-guard",
 			badge: "Cross-Arch Guard",
 			title: "跨架构 CI 质量门禁守卫",
-			summary: "执行 aarch64 跨架构与 Clippy -D warnings 严苛编译检查，确保本地等价 CI 100% 全绿。",
+			summary: "执行 yarn typecheck、yarn build 与 yarn test 的本地 CI 等价检查，确保全绿。",
 			icon: "🛡️",
 			color: "var(--success)",
-			prompt: "请帮我执行本地 CI 等价代码审查与架构分支自检 (yarn check:targets) 并汇报详细结果。",
+			prompt: "请帮我执行本地 CI 等价检查（yarn typecheck && yarn build && yarn test）并汇报详细结果。",
 		});
 
 		if (changedCount > 0) {
@@ -166,7 +166,7 @@ export function TodayBriefingHero({
 			title: "架构铁律与原则自检",
 			summary: "核验改动是否严格遵循“冻结 Execution Core、WHY/WHAT 与 HOW 解耦”的长期准则。",
 			icon: "🧠",
-			color: "#8b5cf6",
+			color: "var(--text-secondary)",
 			prompt: "请检查当前项目最近的所有改动，确保严格符合 AGENTS.md 中约定的架构铁律，尤其是核心执行层的零污染原则。",
 		});
 
@@ -194,7 +194,7 @@ export function TodayBriefingHero({
 					padding: "16px 20px",
 					borderRadius: 14,
 					background: "linear-gradient(135deg, rgba(30, 41, 59, 0.7), rgba(15, 23, 42, 0.8))",
-					border: "1px solid rgba(99, 102, 241, 0.25)",
+					border: "1px solid var(--border)",
 					boxShadow: "0 8px 24px -6px rgba(0, 0, 0, 0.3)",
 				}}
 			>
@@ -204,13 +204,13 @@ export function TodayBriefingHero({
 							width: 44,
 							height: 44,
 							borderRadius: 12,
-							background: "linear-gradient(135deg, rgba(245, 158, 11, 0.25), rgba(99, 102, 241, 0.25))",
+							background: "var(--bg-muted)",
 							display: "flex",
 							alignItems: "center",
 							justifyContent: "center",
 							color: "var(--accent)",
 							fontSize: 22,
-							boxShadow: "0 0 16px rgba(99, 102, 241, 0.2)",
+							boxShadow: "0 0 16px var(--border)",
 						}}
 					>
 						π
@@ -222,7 +222,7 @@ export function TodayBriefingHero({
 						<div style={{ fontSize: 12.5, color: "var(--text-secondary)", display: "flex", alignItems: "center", gap: 8 }}>
 							<span>工程态势中心 · {projectName}</span>
 							<span>·</span>
-							<span style={{ color: "var(--text-muted)" }}>OpenPI Personal Agent OS</span>
+							<span style={{ color: "var(--text-muted)" }}>AetherOS Personal Agent OS</span>
 						</div>
 					</div>
 				</div>
@@ -272,8 +272,8 @@ export function TodayBriefingHero({
 				style={{
 					padding: "18px 22px",
 					borderRadius: 14,
-					background: "linear-gradient(135deg, rgba(99, 102, 241, 0.12), rgba(168, 85, 247, 0.06), rgba(15, 23, 42, 0.6))",
-					border: "1px solid rgba(99, 102, 241, 0.35)",
+					background: "var(--bg-elevated)",
+					border: "1px solid var(--border)",
 					position: "relative",
 					overflow: "hidden",
 				}}
@@ -285,7 +285,7 @@ export function TodayBriefingHero({
 								fontSize: 11,
 								padding: "2px 8px",
 								borderRadius: 6,
-								background: "rgba(99, 102, 241, 0.25)",
+								background: "var(--border)",
 								color: "var(--accent)",
 								fontWeight: 700,
 								textTransform: "uppercase",
@@ -338,9 +338,9 @@ export function TodayBriefingHero({
 						style={{
 							width: `${activeMission.progress}%`,
 							height: "100%",
-							background: "linear-gradient(90deg, #6366f1, #a855f7, #38bdf8)",
+							background: "var(--accent)",
 							borderRadius: 3,
-							boxShadow: "0 0 12px rgba(99, 102, 241, 0.5)",
+							boxShadow: "0 0 12px var(--border)",
 							transition: "width 0.4s ease",
 						}}
 					/>
@@ -465,18 +465,18 @@ export function TodayBriefingHero({
 					alignItems: "center",
 					justifyContent: "space-between",
 					background: "rgba(15, 23, 42, 0.5)",
-					border: "1px solid rgba(139, 92, 246, 0.2)",
+					border: "1px solid var(--border)",
 				}}
 			>
 				<div style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
-					<BrainCircuit size={18} style={{ color: "#a855f7", flexShrink: 0 }} />
+					<BrainCircuit size={18} style={{ color: "var(--text-secondary)", flexShrink: 0 }} />
 					<div style={{ flex: 1, minWidth: 0 }}>
 						<div style={{ fontSize: 12.5, fontWeight: 650, color: "var(--text-primary)", display: "flex", alignItems: "center", gap: 8 }}>
 							<span>已装载专属工程准则</span>
 							<span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 400 }}>· 1500 Tokens 严格预算保护</span>
 						</div>
 						<div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-							“冻结 Execution Core 底层；改动 Rust 必须跑 yarn check:targets；果断推理拒绝退化死循环。”
+							“保持 Pi SDK 原样；改动 daemon 后运行 yarn typecheck、yarn build 和 yarn test。”
 						</div>
 					</div>
 				</div>
@@ -500,7 +500,7 @@ export function TodayBriefingHero({
 						type="button"
 						className="reference-draft-chip"
 						style={{ padding: "4px 10px", fontSize: 12 }}
-						onClick={() => onSelectPrompt("请深入审查当前 openpi-daemon 与 desktop 的变动差异")}
+						onClick={() => onSelectPrompt("请深入审查当前 Node daemon 与 desktop 的变动差异")}
 					>
 						<span>🔍 审查核心模块改动</span>
 					</button>
@@ -508,7 +508,7 @@ export function TodayBriefingHero({
 						type="button"
 						className="reference-draft-chip"
 						style={{ padding: "4px 10px", fontSize: 12 }}
-						onClick={() => onSelectPrompt("请运行 Rust 工作区全量测试与回归验证并汇报")}
+						onClick={() => onSelectPrompt("请运行 TypeScript 类型检查、构建与桌面测试并汇报")}
 					>
 						<span>🧪 验证全量回归测试</span>
 					</button>

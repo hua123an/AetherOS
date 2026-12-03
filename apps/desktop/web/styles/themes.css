@@ -1,331 +1,7 @@
-/* OpenPI Desktop — Curated Theme Flavors & High-Precision Design System */
+/* AetherOS Desktop — High-Precision Design System.
 
-/* ==========================================================================
-   1. Dark Theme Flavors
-   ========================================================================== */
-
-/* ── 1.0 Claude Warm Dark (Espresso Paper — Solid Performance & 0 GPU Blur) ── */
-:root[data-theme-flavor="dark-warm"],
-[data-theme-flavor="dark-warm"] {
-	--bg: #181715;
-	--bg-elevated: #24221f;
-	--bg-muted: #1e1d1a;
-	--sidebar-bg: #181715;
-	--rail-bg: #131211;
-	--border: #33302b;
-	--border-subtle: #262421;
-	--border-strong: #4a453d;
-	--text: #ebe6dc;
-	--text-secondary: #a39c91;
-	--text-tertiary: #706a61;
-	--accent: #cc785c;
-	--accent-hover: #b8674c;
-	--accent-soft: rgba(204, 120, 92, 0.16);
-	--accent-contrast: #ffffff;
-	--focus: #d97757;
-	--danger: #e06c60;
-	--danger-soft: rgba(224, 108, 96, 0.16);
-	--ok: #739f72;
-	--ok-soft: rgba(115, 159, 114, 0.16);
-	--warn: #d4984d;
-	--warn-soft: rgba(212, 152, 77, 0.16);
-	--glass-bg: #22201d;
-	--glass-bg-subtle: #1a1917;
-	--glass-bg-elevated: #282622;
-	--glass-bg-hover: #302d28;
-	--shadow: 0 16px 44px rgba(10, 9, 8, 0.70), 0 2px 10px rgba(10, 9, 8, 0.40);
-	--shadow-soft: 0 4px 16px rgba(10, 9, 8, 0.50);
-	color-scheme: dark;
-}
-
-/* ── 1.1 Linear Titanium (Default Dark — Precision Liquid Glass Experience) ── */
-:root[data-theme="dark"][data-theme-flavor="dark-default"],
-[data-theme="dark"][data-theme-flavor="dark-default"],
-:root[data-theme="dark"]:not([data-theme-flavor]),
-[data-theme="dark"]:not([data-theme-flavor]) {
-	--bg: #0d0e12;
-	--bg-elevated: #161820;
-	--bg-muted: #111217;
-	--sidebar-bg: #0d0e12;
-	--rail-bg: #090a0d;
-	--border: rgba(255, 255, 255, 0.08);
-	--border-subtle: rgba(255, 255, 255, 0.04);
-	--border-strong: rgba(255, 255, 255, 0.16);
-	--text: #f0f2f7;
-	--text-secondary: #8b92a5;
-	--text-tertiary: #585e70;
-	--accent: #5e6ad2;
-	--accent-hover: #4e5ac0;
-	--accent-soft: rgba(94, 106, 210, 0.16);
-	--accent-contrast: #ffffff;
-	--focus: #717fe0;
-	--danger: #f87171;
-	--danger-soft: rgba(248, 113, 113, 0.16);
-	--ok: #34d399;
-	--ok-soft: rgba(52, 211, 153, 0.16);
-	--warn: #fbbf24;
-	--warn-soft: rgba(251, 191, 36, 0.16);
-	--glass-bg: rgba(22, 24, 32, 0.55);
-	--glass-bg-subtle: rgba(16, 17, 23, 0.35);
-	--glass-bg-elevated: rgba(26, 28, 38, 0.65);
-	--glass-bg-hover: rgba(36, 39, 52, 0.75);
-	--shadow: 0 14px 44px rgba(0, 0, 0, 0.65), 0 2px 10px rgba(0, 0, 0, 0.35);
-	--shadow-soft: 0 4px 16px rgba(0, 0, 0, 0.40);
-	color-scheme: dark;
-}
-
-/* ── 1.2 Geist Obsidian (Solid Performance — 0 GPU Blur) ── */
-:root[data-theme-flavor="dark-oled"],
-[data-theme-flavor="dark-oled"] {
-	--bg: #000000;
-	--bg-elevated: #111113;
-	--bg-muted: #0a0a0c;
-	--sidebar-bg: #000000;
-	--rail-bg: #000000;
-	--border: #232328;
-	--border-subtle: #17171a;
-	--border-strong: #383842;
-	--text: #f4f4f5;
-	--text-secondary: #909099;
-	--text-tertiary: #5c5c64;
-	--accent: #f4f4f5;
-	--accent-hover: #ffffff;
-	--accent-soft: rgba(244, 244, 245, 0.12);
-	--accent-contrast: #000000;
-	--focus: #a1a1aa;
-	--danger: #f87171;
-	--danger-soft: rgba(248, 113, 113, 0.16);
-	--ok: #4ade80;
-	--ok-soft: rgba(74, 222, 128, 0.16);
-	--warn: #facc15;
-	--warn-soft: rgba(250, 204, 21, 0.16);
-	--glass-bg: #111114;
-	--glass-bg-subtle: #09090b;
-	--glass-bg-elevated: #161619;
-	--glass-bg-hover: #1f1f23;
-	--shadow: 0 16px 48px rgba(0, 0, 0, 0.90), 0 2px 10px rgba(0, 0, 0, 0.60);
-	--shadow-soft: 0 4px 16px rgba(0, 0, 0, 0.65);
-	color-scheme: dark;
-}
-
-/* ── 1.3 Tokyo Night (Solid Performance — 0 GPU Blur) ── */
-:root[data-theme-flavor="dark-tokyo"],
-[data-theme-flavor="dark-tokyo"] {
-	--bg: #16161e;
-	--bg-elevated: #202230;
-	--bg-muted: #1a1b26;
-	--sidebar-bg: #16161e;
-	--rail-bg: #13141a;
-	--border: #272a3e;
-	--border-subtle: #1e2030;
-	--border-strong: #3e4466;
-	--text: #c0caf5;
-	--text-secondary: #9aa5ce;
-	--text-tertiary: #565f89;
-	--accent: #7aa2f7;
-	--accent-hover: #6388de;
-	--accent-soft: rgba(122, 162, 247, 0.18);
-	--accent-contrast: #15161e;
-	--focus: #bb9af7;
-	--danger: #f7768e;
-	--danger-soft: rgba(247, 118, 142, 0.18);
-	--ok: #9ece6a;
-	--ok-soft: rgba(158, 206, 106, 0.18);
-	--warn: #e0af68;
-	--warn-soft: rgba(224, 175, 104, 0.18);
-	--glass-bg: #1f2335;
-	--glass-bg-subtle: #16161e;
-	--glass-bg-elevated: #24283b;
-	--glass-bg-hover: #2f354f;
-	--shadow: 0 16px 44px rgba(10, 11, 18, 0.70), 0 2px 10px rgba(10, 11, 18, 0.40);
-	--shadow-soft: 0 4px 16px rgba(10, 11, 18, 0.50);
-	color-scheme: dark;
-}
-
-/* ── 1.4 Cyberpunk Neon (Solid Performance — 0 GPU Blur) ── */
-:root[data-theme-flavor="dark-cyberpunk"],
-[data-theme-flavor="dark-cyberpunk"] {
-	--bg: #08090f;
-	--bg-elevated: #141724;
-	--bg-muted: #0e1019;
-	--sidebar-bg: #08090f;
-	--rail-bg: #05050a;
-	--border: #1f253b;
-	--border-subtle: #141826;
-	--border-strong: rgba(0, 240, 255, 0.50);
-	--text: #f0f4fc;
-	--text-secondary: #94a3b8;
-	--text-tertiary: #64748b;
-	--accent: #00f0ff;
-	--accent-hover: #38f3ff;
-	--accent-soft: rgba(0, 240, 255, 0.16);
-	--accent-contrast: #07080d;
-	--focus: #ffe600;
-	--danger: #ff0055;
-	--danger-soft: rgba(255, 0, 85, 0.18);
-	--ok: #00ff9d;
-	--ok-soft: rgba(0, 255, 157, 0.18);
-	--warn: #ffbe00;
-	--warn-soft: rgba(255, 190, 0, 0.18);
-	--glass-bg: #151724;
-	--glass-bg-subtle: #0f101a;
-	--glass-bg-elevated: #1c1f30;
-	--glass-bg-hover: #262a40;
-	--shadow: 0 16px 48px rgba(0, 0, 0, 0.75), 0 0 24px rgba(0, 240, 255, 0.12);
-	--shadow-soft: 0 4px 16px rgba(0, 0, 0, 0.60);
-	color-scheme: dark;
-}
-
-/* ==========================================================================
-   2. Light Theme Flavors
-   ========================================================================== */
-
-/* ── 2.1 Studio Minimal (Default Light — Nordic Clean Experience) ── */
-:root[data-theme="light"][data-theme-flavor="light-default"],
-[data-theme="light"][data-theme-flavor="light-default"],
-:root[data-theme="light"]:not([data-theme-flavor]),
-[data-theme="light"]:not([data-theme-flavor]) {
-	--bg: #f8fafc;
-	--bg-elevated: #ffffff;
-	--bg-muted: #f1f5f9;
-	--sidebar-bg: #f8fafc;
-	--rail-bg: #f1f5f9;
-	--border: #e2e8f0;
-	--border-subtle: #edf2f7;
-	--border-strong: #cbd5e1;
-	--text: #0f172a;
-	--text-secondary: #475569;
-	--text-tertiary: #94a3b8;
-	--accent: #2563eb;
-	--accent-hover: #1d4ed8;
-	--accent-soft: rgba(37, 99, 235, 0.08);
-	--accent-contrast: #ffffff;
-	--focus: #2563eb;
-	--danger: #dc2626;
-	--danger-soft: rgba(220, 38, 38, 0.10);
-	--ok: #16a34a;
-	--ok-soft: rgba(22, 163, 74, 0.10);
-	--warn: #d97706;
-	--warn-soft: rgba(217, 119, 6, 0.10);
-	--glass-bg: #ffffff;
-	--glass-bg-subtle: #f8fafc;
-	--glass-bg-elevated: #ffffff;
-	--glass-bg-hover: #f1f5f9;
-	--shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
-	--shadow-soft: 0 1px 3px rgba(15, 23, 42, 0.03);
-	color-scheme: light;
-}
-
-/* ── 2.2 Warm Sand (Solid Performance — 0 GPU Blur) ── */
-:root[data-theme-flavor="light-warm"],
-[data-theme-flavor="light-warm"] {
-	--bg: #f5ede0;
-	--bg-elevated: #f4ecdf;
-	--bg-muted: #ede2d2;
-	--sidebar-bg: #f5ede0;
-	--rail-bg: #ebe0cf;
-	--border: #e2d6c3;
-	--border-subtle: #ece2d2;
-	--border-strong: #d2c1a8;
-	--text: #2a2320;
-	--text-secondary: #6c5d56;
-	--text-tertiary: #9c8b83;
-	--accent: #c2652b;
-	--accent-hover: #a6521e;
-	--accent-soft: rgba(194, 101, 43, 0.16);
-	--accent-contrast: #ffffff;
-	--focus: #a35832;
-	--danger: #c53030;
-	--danger-soft: rgba(197, 48, 48, 0.12);
-	--ok: #2f855a;
-	--ok-soft: rgba(47, 133, 90, 0.12);
-	--warn: #b7791f;
-	--warn-soft: rgba(183, 121, 31, 0.12);
-	--glass-bg: #f5efe4;
-	--glass-bg-subtle: #ede4d6;
-	--glass-bg-elevated: #f4ecdf;
-	--glass-bg-hover: #ede2d2;
-	--shadow: 0 14px 38px rgba(80, 60, 45, 0.08), 0 2px 8px rgba(80, 60, 45, 0.04);
-	--shadow-soft: 0 2px 8px rgba(80, 60, 45, 0.05);
-	color-scheme: light;
-}
-
-/* ── 2.3 Nord Frost (Solid Performance — 0 GPU Blur) ── */
-:root[data-theme-flavor="light-nord"],
-[data-theme-flavor="light-nord"] {
-	--bg: #eaf1f8;
-	--bg-elevated: #e2ebf4;
-	--bg-muted: #dfe8f2;
-	--sidebar-bg: #eaf1f8;
-	--rail-bg: #dfe8f2;
-	--border: #cadceb;
-	--border-subtle: #dbe6f2;
-	--border-strong: #b2ccdf;
-	--text: #1e293b;
-	--text-secondary: #475569;
-	--text-tertiary: #64748b;
-	--accent: #0284c7;
-	--accent-hover: #0369a1;
-	--accent-soft: rgba(2, 132, 199, 0.14);
-	--accent-contrast: #ffffff;
-	--focus: #38bdf8;
-	--danger: #e11d48;
-	--danger-soft: rgba(225, 29, 72, 0.12);
-	--ok: #059669;
-	--ok-soft: rgba(5, 150, 105, 0.12);
-	--warn: #d97706;
-	--warn-soft: rgba(217, 119, 6, 0.12);
-	--glass-bg: #eaf1f8;
-	--glass-bg-subtle: #dfe8f2;
-	--glass-bg-elevated: #e2ebf4;
-	--glass-bg-hover: #dfe8f2;
-	--shadow: 0 14px 40px rgba(35, 60, 85, 0.08), 0 2px 8px rgba(35, 60, 85, 0.03);
-	--shadow-soft: 0 2px 8px rgba(35, 60, 85, 0.04);
-	color-scheme: light;
-}
-
-/* ==========================================================================
-   3. Solid Performance Backing & 0 GPU Blur Engine
-   ========================================================================== */
-
-/* Disable GPU blur for all 6 non-liquid-glass themes */
-:root[data-theme-flavor="dark-warm"] *,
-:root[data-theme-flavor="dark-oled"] *,
-:root[data-theme-flavor="dark-tokyo"] *,
-:root[data-theme-flavor="dark-cyberpunk"] *,
-:root[data-theme-flavor="light-warm"] *,
-:root[data-theme-flavor="light-nord"] * {
-	backdrop-filter: none !important;
-	-webkit-backdrop-filter: none !important;
-}
-
-/* Ensure 100% solid, non-transparent surfaces so wallpaper vibrancy never bleeds through (main window only) */
-:root[data-theme-flavor="dark-warm"]:not(.island-mode),
-:root[data-theme-flavor="dark-oled"]:not(.island-mode),
-:root[data-theme-flavor="dark-tokyo"]:not(.island-mode),
-:root[data-theme-flavor="dark-cyberpunk"]:not(.island-mode),
-:root[data-theme-flavor="light-warm"]:not(.island-mode),
-:root[data-theme-flavor="light-nord"]:not(.island-mode),
-:root[data-theme-flavor="dark-warm"]:not(.island-mode) body:not(.island-mode),
-:root[data-theme-flavor="dark-oled"]:not(.island-mode) body:not(.island-mode),
-:root[data-theme-flavor="dark-tokyo"]:not(.island-mode) body:not(.island-mode),
-:root[data-theme-flavor="dark-cyberpunk"]:not(.island-mode) body:not(.island-mode),
-:root[data-theme-flavor="light-warm"]:not(.island-mode) body:not(.island-mode),
-:root[data-theme-flavor="light-nord"]:not(.island-mode) body:not(.island-mode),
-:root[data-theme-flavor="dark-warm"]:not(.island-mode) #root:not(.island-mode),
-:root[data-theme-flavor="dark-oled"]:not(.island-mode) #root:not(.island-mode),
-:root[data-theme-flavor="dark-tokyo"]:not(.island-mode) #root:not(.island-mode),
-:root[data-theme-flavor="dark-cyberpunk"]:not(.island-mode) #root:not(.island-mode),
-:root[data-theme-flavor="light-warm"]:not(.island-mode) #root:not(.island-mode),
-:root[data-theme-flavor="light-nord"]:not(.island-mode) #root:not(.island-mode),
-:root[data-theme-flavor="dark-warm"] .reference-workspace,
-:root[data-theme-flavor="dark-oled"] .reference-workspace,
-:root[data-theme-flavor="dark-tokyo"] .reference-workspace,
-:root[data-theme-flavor="dark-cyberpunk"] .reference-workspace,
-:root[data-theme-flavor="light-warm"] .reference-workspace,
-:root[data-theme-flavor="light-nord"] .reference-workspace {
-	background: var(--bg) !important;
-}
+   Light and dark palettes are defined in notchset-bridge.css. The eight curated
+   colour flavors and their solid/blur overrides were removed. */
 
 /* ==========================================================================
    4. High-Precision Structural Styles Across All Themes
@@ -370,54 +46,42 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 }
 
 /* ── 4.3 Left Sidebar (Conversations, Projects, Spaces) ── */
-.reference-leftbar,
 .conversation-sidebar {
 	background: var(--bg) !important;
 	border-right: 1px solid var(--border) !important;
 }
 
-.reference-brand,
 .sidebar-title {
 	border-bottom: 1px solid var(--border-subtle) !important;
 	background: var(--bg) !important;
 }
 
-.reference-brand strong,
 .brand-copy strong {
 	color: var(--text) !important;
 	font-weight: 650 !important;
 }
 
 /* ── 4.4 Search Input & Keybinding Pills ── */
-.reference-search,
-.search-box,
-.reference-memory-search {
+.search-box {
 	background: var(--bg-elevated) !important;
 	border: 1px solid var(--border) !important;
 	color: var(--text) !important;
 	transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
-.reference-search:focus-within,
-.search-box:focus-within,
-.reference-memory-search:focus-within {
+.search-box:focus-within {
 	border-color: var(--accent) !important;
 	box-shadow: 0 0 0 2px var(--accent-soft) !important;
 }
 
-.reference-search input,
-.search-box input,
-.reference-memory-search input {
+.search-box input {
 	color: var(--text) !important;
 }
 
-.reference-search input::placeholder,
-.search-box input::placeholder,
-.reference-memory-search input::placeholder {
+.search-box input::placeholder {
 	color: var(--text-tertiary) !important;
 }
 
-.reference-search kbd,
 .search-box kbd {
 	background: var(--bg-muted) !important;
 	border: 1px solid var(--border-subtle) !important;
@@ -438,105 +102,68 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 }
 
 /* ── 4.6 Session Rows, Spaces & Selected States ── */
-.reference-session-row,
 .conversation-row,
-.space-row,
-.reference-space,
-.reference-project-session-item {
+.space-row {
 	margin: 2px 0 !important;
 	border: 1px solid transparent !important;
-	transition: background-color 120ms ease, border-color 120ms ease;
+	border-radius: var(--radius-sm) !important;
+	transition: background-color var(--anim-fast) var(--ease-out), border-color var(--anim-fast) var(--ease-out), color var(--anim-fast) var(--ease-out), transform var(--anim-press);
 }
 
-.reference-session-row:hover,
 .conversation-row:hover,
-.space-row:hover,
-.reference-space:hover,
-.reference-project-session-item:hover {
-	background: var(--bg-muted) !important;
-	border-color: var(--border-subtle) !important;
+.space-row:hover {
+	background: var(--bg-hover) !important;
+	border-color: transparent !important;
 }
 
-.reference-session-row.selected,
+.conversation-row:active,
+.space-row:active {
+	transform: scale(0.99);
+}
+
 .conversation-row.selected,
-.space-row.selected,
-.reference-space.selected,
-.reference-project-session-item.selected,
-.reference-project-session-row.selected .reference-project-session-item {
+.space-row.selected {
 	background: var(--accent-soft) !important;
 	border-color: color-mix(in srgb, var(--accent) 32%, transparent) !important;
 	border-left: 3px solid var(--accent) !important;
 	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04) !important;
 }
 
-.reference-session-row strong,
 .conversation-row strong,
-.space-row strong,
-.reference-space strong,
-.reference-project-session-item strong {
+.space-row strong {
 	color: var(--text) !important;
 }
 
-.reference-session-title,
 .conversation-copy,
 .space-copy {
 	color: var(--text-secondary) !important;
 }
 
-.reference-session-row.selected strong,
 .conversation-row.selected strong,
-.space-row.selected strong,
-.reference-session-row.selected .reference-session-title,
-.reference-project-session-item.selected .reference-session-title,
-.reference-project-session-row.selected .reference-session-title {
+.space-row.selected strong {
 	font-weight: 650 !important;
 	color: var(--text) !important;
 }
 
-.reference-session-row.selected .reference-session-icon,
-.reference-project-session-item.selected .reference-session-icon,
-.reference-project-session-row.selected .reference-session-icon {
-	color: var(--accent) !important;
-}
-
 /* ── 4.7 Bottom User Account Profile Card ── */
-.reference-account,
 .sidebar-account {
 	background: var(--bg) !important;
 	border-top: 1px solid var(--border-subtle) !important;
 }
 
-.reference-account strong,
 .sidebar-account strong {
 	color: var(--text) !important;
 	font-weight: 650 !important;
 }
 
-.reference-account em {
-	background: var(--accent-soft) !important;
-	border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent) !important;
-	color: var(--accent) !important;
-	padding: 1px 6px !important;
-	font-size: 10px !important;
-	font-weight: 700 !important;
-	font-style: normal !important;
-}
-
-.reference-account-btn,
 .sidebar-account .icon-button {
 	color: var(--text-secondary) !important;
 	transition: all 120ms ease;
 }
 
-.reference-account-btn:hover,
 .sidebar-account .icon-button:hover {
 	background: var(--bg-muted) !important;
 	color: var(--text) !important;
-}
-
-.reference-account-btn.active {
-	background: var(--accent-soft) !important;
-	color: var(--accent) !important;
 }
 
 /* ── 4.8 Main Header & Titlebar ── */
@@ -549,23 +176,10 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 	border-bottom: 1px solid var(--border-subtle) !important;
 }
 
-.chat-surface,
 .operations-surface,
 .tasks-surface,
 .capabilities-surface {
 	background: var(--bg) !important;
-}
-
-.reference-title h1,
-.reference-title strong {
-	color: var(--text) !important;
-	font-weight: 650 !important;
-}
-
-.reference-title-folder {
-	background: var(--accent-soft) !important;
-	color: var(--accent) !important;
-	border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent) !important;
 }
 
 .reference-header-icon-btn {
@@ -677,60 +291,6 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 	border-top: 1px solid var(--border-subtle, var(--border)) !important;
 }
 
-/* ── 4.10 Reasoning (Deep Thinking) Block ── */
-.message-reasoning {
-	background: var(--bg-elevated) !important;
-	border: 1px solid var(--border) !important;
-	margin: 8px 0 !important;
-	box-shadow: var(--shadow-soft) !important;
-	overflow: hidden;
-}
-
-.message-reasoning.is-thinking {
-	border-color: var(--accent) !important;
-	box-shadow: 0 0 0 1.5px var(--accent-soft), var(--shadow-soft) !important;
-}
-
-.message-reasoning summary {
-	color: var(--text-secondary) !important;
-	padding: 8px 12px !important;
-	font-size: 12px !important;
-	font-weight: 550 !important;
-	cursor: pointer !important;
-	display: flex !important;
-	align-items: center !important;
-	gap: 7px !important;
-	user-select: none;
-}
-
-.message-reasoning summary:hover {
-	background: var(--bg-muted) !important;
-	color: var(--text) !important;
-}
-
-.reasoning-brain-icon {
-	color: var(--accent) !important;
-}
-
-.reasoning-chevron {
-	color: var(--text-tertiary) !important;
-}
-
-.message-reasoning pre {
-	background: var(--bg-muted) !important;
-	border-top: 1px solid var(--border-subtle) !important;
-	color: var(--text-secondary) !important;
-	font-family: var(--mono) !important;
-	font-size: 12px !important;
-	line-height: 1.6 !important;
-	padding: 10px 14px !important;
-	margin: 0 !important;
-	max-height: 380px !important;
-	overflow-y: auto !important;
-	white-space: pre-wrap !important;
-	word-break: break-word !important;
-}
-
 /* ── 4.11 Trajectory & Tool Execution Chains ── */
 .trajectory-header-btn {
 	background: var(--bg-elevated) !important;
@@ -834,22 +394,6 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 	color: var(--text) !important;
 }
 
-/* ── 4.12 Tool Trace Cards ── */
-.tool-trace {
-	background: var(--bg-elevated) !important;
-	border: 1px solid var(--border) !important;
-	overflow: hidden;
-}
-
-.tool-trace summary {
-	color: var(--text-secondary) !important;
-}
-
-.tool-trace summary:hover {
-	background: var(--bg-muted) !important;
-	color: var(--text) !important;
-}
-
 /* ── 4.13 Code Blocks in Markdown ── */
 .md-code-block {
 	background: var(--bg-elevated) !important;
@@ -947,7 +491,6 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 	border-top: 1px solid var(--border-subtle) !important;
 }
 
-.reference-model-control,
 .reference-attachment-chip {
 	background: var(--bg-muted) !important;
 	border: 1px solid var(--border-subtle) !important;
@@ -955,7 +498,6 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 	border-radius: 999px !important;
 }
 
-.reference-model-control:hover,
 .reference-attachment-chip:hover {
 	background: var(--bg-elevated) !important;
 	border-color: var(--border) !important;
@@ -1043,61 +585,21 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 	color: var(--text) !important;
 }
 
-/* ── 4.15.2 Sidebar Nav Bar & Item Badges ── */
-.reference-nav-item {
-	color: var(--text-secondary) !important;
-	border: 1px solid transparent !important;
-	transition: all 120ms ease;
-}
-
-.reference-nav-item:hover {
-	background: var(--bg-muted) !important;
-	color: var(--text) !important;
-	border-color: var(--border-subtle) !important;
-}
-
-.reference-nav-item.active {
-	background: var(--accent-soft) !important;
-	color: var(--accent) !important;
-	border-color: color-mix(in srgb, var(--accent) 30%, transparent) !important;
-	font-weight: 650 !important;
-}
-
-.reference-nav-count {
-	background: var(--bg-muted) !important;
-	color: var(--text-tertiary) !important;
-	border: 1px solid var(--border-subtle) !important;
-	border-radius: 10px !important;
-	padding: 1px 6px !important;
-	font-size: 10.5px !important;
-	font-weight: 600 !important;
-	margin-left: auto;
-}
-
-.reference-nav-item.active .reference-nav-count {
-	background: var(--accent) !important;
-	color: var(--accent-contrast) !important;
-	border-color: transparent !important;
-}
-
 /* ── 4.15.3 Page / Surface Headers ── */
 .surface-header,
 .operation-page-header,
-.capability-page-header,
 .task-page-header {
 	border-bottom: 1px solid var(--border-subtle) !important;
 	background: var(--bg) !important;
 }
 
 /* ── 4.16 Right Split View Panel (Live Preview & Markdown Artifacts) ── */
-.live-preview-panel,
-.reference-context {
+.live-preview-panel {
 	background: var(--bg) !important;
 	border-left: 1px solid var(--border) !important;
 }
 
-.live-preview-toolbar,
-.reference-context > header {
+.live-preview-toolbar {
 	background: var(--bg) !important;
 	border-bottom: 1px solid var(--border-subtle) !important;
 }
@@ -1206,32 +708,6 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 .theme-mode-card.active .theme-mode-card-icon {
 	background: color-mix(in srgb, var(--accent) 22%, var(--bg-muted)) !important;
 	border-color: var(--accent) !important;
-}
-
-.theme-flavor-card {
-	background: var(--bg-muted) !important;
-	border: 1px solid var(--border) !important;
-	transition: all 160ms ease !important;
-}
-
-.theme-flavor-card:hover {
-	border-color: var(--accent) !important;
-	transform: translateY(-2px);
-	box-shadow: var(--shadow-soft) !important;
-}
-
-.theme-flavor-card.active {
-	border-color: var(--accent) !important;
-	background: var(--accent-soft) !important;
-	box-shadow: 0 0 0 2px var(--accent) !important;
-}
-
-.theme-flavor-header strong {
-	color: var(--text) !important;
-}
-
-.theme-flavor-info p {
-	color: var(--text-tertiary) !important;
 }
 
 /* ── 4.17.1 Adaptive Primary & Action Buttons ── */
@@ -1388,9 +864,7 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 .dialog,
 .ui-popover-content,
 .ui-select-content,
-.reference-slash-menu,
-.reference-header-menu,
-.reference-project-menu {
+.reference-slash-menu {
 	background: var(--bg-elevated) !important;
 	border: 1px solid var(--border-strong) !important;
 	box-shadow: var(--shadow) !important;
@@ -1408,17 +882,11 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 	border-color: var(--border-hover, var(--border)) !important;
 }
 
-.reference-slash-menu button,
-.reference-header-menu button,
-.reference-project-menu button,
-.composer-plus-menu button {
+.reference-slash-menu button {
 	color: var(--text-secondary) !important;
 }
 
-.reference-slash-menu button:hover,
-.reference-header-menu button:hover,
-.reference-project-menu button:hover,
-.composer-plus-menu button:hover {
+.reference-slash-menu button:hover {
 	background: var(--bg-muted) !important;
 	color: var(--text) !important;
 }
@@ -1443,33 +911,6 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 }
 
 /* ── 4.20 Right Context Panel & Auxiliary Controls ── */
-.reference-context {
-	background: var(--bg) !important;
-	border-left: 1px solid var(--border) !important;
-	color: var(--text) !important;
-}
-
-.reference-context > header {
-	background: var(--bg) !important;
-	border-bottom: 1px solid var(--border-subtle) !important;
-}
-
-.reference-context > header strong {
-	color: var(--text) !important;
-}
-
-.reference-context > header button {
-	background: var(--bg-muted) !important;
-	color: var(--text-secondary) !important;
-	border: 1px solid var(--border-subtle) !important;
-}
-
-.reference-context > header button:hover {
-	background: var(--bg-elevated) !important;
-	color: var(--text) !important;
-	border-color: var(--border) !important;
-}
-
 .reference-context-card {
 	background: var(--bg-elevated) !important;
 	border: 1px solid var(--border) !important;
@@ -1490,12 +931,6 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 
 .reference-context-workspace small {
 	color: var(--text-tertiary) !important;
-}
-
-.reference-context-workspace .reference-title-folder {
-	background: var(--accent-soft) !important;
-	color: var(--accent) !important;
-	border: 1px solid var(--border-subtle) !important;
 }
 
 .reference-context-counts div {
@@ -1525,19 +960,6 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 
 .reference-environment strong {
 	color: var(--text) !important;
-}
-
-.reference-context-usage > div:first-child span,
-.reference-context-usage > span {
-	color: var(--text-tertiary) !important;
-}
-
-.reference-context-usage > div:first-child strong {
-	color: var(--text) !important;
-}
-
-.reference-context-usage > div:first-child strong.usage-warn {
-	color: var(--warn) !important;
 }
 
 .reference-context-progress {
@@ -1624,21 +1046,6 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 	color: var(--text-tertiary) !important;
 }
 
-.reference-memory-search {
-	background: var(--bg-muted) !important;
-	border: 1px solid var(--border) !important;
-	color: var(--text) !important;
-}
-
-.reference-memory-search input {
-	background: transparent !important;
-	color: var(--text) !important;
-}
-
-.reference-memory-search input::placeholder {
-	color: var(--text-tertiary) !important;
-}
-
 .reference-memory-list span {
 	background: var(--bg-muted) !important;
 	border: 1px solid var(--border-subtle) !important;
@@ -1688,104 +1095,8 @@ html:not(.island-mode), body:not(.island-mode), #root:not(.island-mode) {
 	color: var(--accent) !important;
 }
 
-/* ── 4.16 Streaming Typing Indicator & Turn Progress ── */
+/* ── 4.16 Streaming Typing Indicator ── */
 .reference-streaming-indicator span {
 	background: var(--accent) !important;
 	box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 45%, transparent) !important;
-}
-
-.turn-progress {
-	color: var(--text-secondary) !important;
-}
-
-.turn-progress-dots span,
-.turn-progress-dot {
-	background: var(--accent) !important;
-	box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 35%, transparent) !important;
-}
-
-.turn-progress-label {
-	color: var(--text) !important;
-	font-weight: 500 !important;
-}
-
-.turn-progress-elapsed {
-	color: var(--text-tertiary) !important;
-}
-
-/* ── 4.17 Left Sidebar Project Engineering Tree & Actions ── */
-.reference-folder,
-.reference-space-folder,
-.reference-title-folder,
-.reference-context-workspace .reference-title-folder {
-	color: var(--accent) !important;
-}
-
-.reference-project-toggle,
-.reference-space-toggle {
-	color: var(--text-tertiary) !important;
-}
-
-.reference-project-toggle:hover,
-.reference-space-toggle:hover {
-	color: var(--text) !important;
-	background: var(--bg-muted) !important;
-}
-
-.reference-project-select {
-	color: var(--text) !important;
-}
-
-.reference-project-meta strong {
-	color: var(--text) !important;
-}
-
-.reference-project-meta small {
-	color: var(--text-tertiary) !important;
-}
-
-.reference-project-sessions {
-	border-left: 1.5px solid var(--border) !important;
-}
-
-.reference-project-session-item {
-	color: var(--text-secondary) !important;
-}
-
-.reference-project-session-item:hover {
-	background: var(--bg-muted) !important;
-	color: var(--text) !important;
-}
-
-.reference-project-session-item.selected,
-.reference-project-session-row.selected {
-	background: var(--accent-soft) !important;
-	border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent) !important;
-	color: var(--accent) !important;
-}
-
-.reference-project-session-item.selected .reference-session-title,
-.reference-project-session-row.selected .reference-session-title {
-	color: var(--text) !important;
-	font-weight: 600 !important;
-}
-
-.reference-project-session-item.selected .reference-session-icon,
-.reference-project-session-row.selected .reference-session-icon {
-	color: var(--accent) !important;
-}
-
-.reference-project-actions button,
-.reference-session-actions button,
-.reference-project-new-session,
-.reference-project-more {
-	color: var(--text-tertiary) !important;
-}
-
-.reference-project-actions button:hover,
-.reference-session-actions button:hover,
-.reference-project-new-session:hover,
-.reference-project-more:hover {
-	background: var(--bg-muted) !important;
-	color: var(--text) !important;
 }

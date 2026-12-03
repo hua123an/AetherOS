@@ -1,33 +1,66 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { desktopApi } from "./api";
+import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { desktopApi, type ConversationWatchSnapshot } from "./api";
+import { setAgentOSLiveSession, setAgentOSRuntimeSnapshot } from "./lib/agent-os";
+import { useGitStatus } from "./lib/use-git-status";
+import { desktopCapabilities } from "./lib/platform";
+import { beginConversationRead, claimConversationResync, isLatestConversationRead } from "./lib/conversation-read-version";
+import { appendStreamingMessageTextDelta, restoreStreamingMessage, updateStreamingMessageText } from "./lib/streaming-snapshot";
+import { applyTurnRetryingEvent, hasNewMatchingUserMessage, hasToolCallStateChanged, LIVE_STREAM_ENTRY_PREFIX, mergeConversationResyncMessages, mergeIncrementalConversationMessages, replaceConversationMessages, settleInterruptedToolCalls, shouldShowConversationStreaming, trimMessagesAfterLastUser } from "./lib/conversation-poll-state";
+import { shouldRetryIpcCall } from "./lib/ipc-retry-policy";
+import { formatAgentError } from "./lib/agent-error";
+import { shouldDismissInterruptedStreamError, terminalTurnNotice } from "./lib/turn-progress";
+import { reusableSubmissionId, type AmbiguousSendRetry } from "./lib/ambiguous-send-retry";
+import { SendStopGate } from "./lib/send-stop-gate";
+import { SETTLED_TOOL_TTL_MS, type SettledTool } from "./lib/tool-timeline";
 import { ArrowLeft, Bell, RefreshCw, X } from "./components/icons.tsx";
-import {
-	type AppMode,
-	CapabilitiesSurface,
-	ConversationUiDialog,
-	CreateTaskDialog,
-	DaemonSurface,
-	DeleteConversationDialog,
-	DeleteProjectDialog,
-	type DeleteProjectTarget,
-	EditProfileDialog,
-	AuthAccountDialog,
-	IntelligenceSurface,
-	MemorySurface,
-	ProviderAuthDialog,
-	QuickSaveMemoryDialog,
-	ReferenceWorkspacePreview,
-	RenameConversationDialog,
-	ShortcutsDialog,
-	FilePreviewDialog,
-	TasksSurface,
-	GitSurface,
-	GoalsSurface,
-	ProjectsSurface,
-	ActivitySurface,
-	AgentSurface,
-	NowSurface,
-} from "./components/surfaces";
+import { ReferenceWorkspacePreview } from "./components/surfaces/workspace/workspace-preview";
+import type { AppMode } from "./components/surfaces/workspace/mode-tab-bar";
+import { ProviderAuthDialog } from "./components/surfaces/dialogs/provider-auth-dialog";
+import { EditProfileDialog } from "./components/surfaces/dialogs/edit-profile-dialog";
+import { AuthAccountDialog } from "./components/surfaces/dialogs/auth-account-dialog";
+import { RenameConversationDialog } from "./components/surfaces/dialogs/rename-conversation-dialog";
+import { DeleteConversationDialog } from "./components/surfaces/dialogs/delete-conversation-dialog";
+import { DeleteProjectDialog, type DeleteProjectTarget } from "./components/surfaces/dialogs/delete-project-dialog";
+import { ConversationUiDialog } from "./components/surfaces/dialogs/conversation-ui-dialog";
+import { CreateTaskDialog } from "./components/surfaces/dialogs/create-task-dialog";
+import { QuickSaveMemoryDialog } from "./components/surfaces/dialogs/quick-save-memory-dialog";
+import { ShortcutsDialog } from "./components/surfaces/dialogs/shortcuts-dialog";
+import { FilePreviewDialog } from "./components/surfaces/dialogs/file-preview-dialog";
+
+// Secondary surfaces are code-split via React.lazy to keep the initial Chat boot chunk lean & fast.
+const NowSurface = lazy(() =>
+	import("./components/surfaces/now/now-surface").then((m) => ({ default: m.NowSurface })),
+);
+const CapabilitiesSurface = lazy(() =>
+	import("./components/surfaces/panels/capabilities-surface").then((m) => ({ default: m.CapabilitiesSurface })),
+);
+const MemorySurface = lazy(() =>
+	import("./components/surfaces/panels/memory-surface").then((m) => ({ default: m.MemorySurface })),
+);
+const IntelligenceSurface = lazy(() =>
+	import("./components/surfaces/panels/intelligence-surface").then((m) => ({ default: m.IntelligenceSurface })),
+);
+const DaemonSurface = lazy(() =>
+	import("./components/surfaces/panels/daemon-surface").then((m) => ({ default: m.DaemonSurface })),
+);
+const TasksSurface = lazy(() =>
+	import("./components/surfaces/panels/tasks-surface").then((m) => ({ default: m.TasksSurface })),
+);
+const GitSurface = lazy(() =>
+	import("./components/surfaces/panels/git-surface").then((m) => ({ default: m.GitSurface })),
+);
+const GoalsSurface = lazy(() =>
+	import("./components/surfaces/panels/goals-surface").then((m) => ({ default: m.GoalsSurface })),
+);
+const ProjectsSurface = lazy(() =>
+	import("./components/surfaces/panels/projects-surface").then((m) => ({ default: m.ProjectsSurface })),
+);
+const ActivitySurface = lazy(() =>
+	import("./components/surfaces/panels/activity-surface").then((m) => ({ default: m.ActivitySurface })),
+);
+const AgentSurface = lazy(() =>
+	import("./components/surfaces/panels/agent-surface").then((m) => ({ default: m.AgentSurface })),
+);
 import { FilePreviewContext, type FilePreviewRequest } from "./lib/file-links";
 import {
 	type CapabilityTab,
@@ -53,17 +86,41 @@ import {
 	normalizeConversationModels,
 	getHighestThinkingLevel,
 } from "./lib/helpers";
-import { reduceTurnProgress, submittedTurnProgress, type TurnProgress } from "./lib/turn-progress";
+import { isDuplicateTurnSettlement, isTerminalTurnEvent, reconcileStaleTurnStreak, reduceTurnProgress, submittedTurnProgress, type TurnProgress } from "./lib/turn-progress";
 import { hashForView, initialView, isView, normalizeView, VIEW_STORAGE_KEY, viewFromHash } from "./lib/view-route";
 import { draftStore } from "./lib/draft-store";
+import { messageWithDocuments } from "./lib/attachment-prompt";
+import { followUpQueueEventMessage, parseFollowUpReply, reconcileQueuedFollowUp, shouldApplyFollowUpSnapshot } from "./lib/follow-up-queue";
+import { isSuccessfulActionResult } from "./lib/frontend-fixes";
 import { exportAndDownloadConversation } from "./lib/export-markdown";
+import { supportsMainNavigation } from "./components/surfaces/workspace/panel-controls";
 import { useGlobalKeybindings } from "./lib/keybindings";
 import { initTheme, toggleThemeMode } from "./lib/theme-manager";
 import { supabase } from "./lib/supabase-client";
+import { JevConfirmationCard, type JevConfirmationRequest } from "./components/jev-confirmation-card";
+import { mergePendingApprovals } from "./lib/pending-approvals";
 
-const SELECTED_INSTANCE_KEY = "openpi-selected-instance";
-const SNAPSHOT_CACHE_KEY = "openpi-snapshot-cache";
-const CONVERSATION_CACHE_PREFIX = "openpi-conv-cache:";
+const SELECTED_INSTANCE_KEY = "aether-selected-instance";
+const SNAPSHOT_CACHE_KEY = "aether-snapshot-cache";
+
+const CONVERSATION_CACHE_PREFIX = "aether-conv-cache:";
+
+function parseJevConfirmationRequest(sessionId: string, event: Record<string, unknown>): JevConfirmationRequest | undefined {
+	const requestId = typeof event.requestId === "string" ? event.requestId : "";
+	if (!requestId || typeof event.prompt !== "string") return undefined;
+	const parsedExpiry = typeof event.expiresAt === "string" ? Date.parse(event.expiresAt) : Number.NaN;
+	return {
+		requestId,
+		sessionId,
+		toolName: typeof event.toolName === "string" ? event.toolName : "tool",
+		prompt: event.prompt,
+		reasons: Array.isArray(event.reasons) ? event.reasons.filter((reason): reason is string => typeof reason === "string") : [],
+		arguments: event.arguments,
+		riskScore: typeof event.riskScore === "number" ? event.riskScore : 0,
+		allowRemember: event.allowRemember !== false,
+		expiresAt: Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 60_000,
+	};
+}
 
 import type {
 	AgentInstance,
@@ -76,33 +133,19 @@ import type {
 	ConversationUiResponse,
 	CreateTaskInput,
 	DesktopSnapshot,
-	GitStatusResult,
 	ImageContent,
 	RunningTool,
 	TaskRun,
+	TaskRunTraceEvent,
 	ThinkingLevel,
 	TodoState,
 	VisionFallbackConfig,
 	WorkspaceSummary,
 } from "./types";
 
-function escapeAttachmentName(name: string): string {
-	return name.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function messageWithDocuments(message: string, documents: DocumentAttachment[]): string {
-	if (documents.length === 0) return message;
-	const prompt = message.trim() || "请分析已附加的文件。";
-	const content = documents
-		.map((document) => {
-			const source = document.path ? ` path="${escapeAttachmentName(document.path)}"` : "";
-			return `<file name="${escapeAttachmentName(document.name)}"${source}>\n${document.text}\n</file>`;
-		})
-		.join("\n\n");
-	return `${prompt}\n\n<openpi-attachments>\n${content}\n</openpi-attachments>`;
-}
-
 export function App() {
+	const [jevConfirmations, setJevConfirmations] = useState<JevConfirmationRequest[]>([]);
+	const [respondingJevConfirmation, setRespondingJevConfirmation] = useState<string>();
 	const [setup, setSetup] = useState<{
 		checked: boolean;
 		enabled: boolean;
@@ -119,6 +162,7 @@ export function App() {
 		} catch {}
 		return emptySnapshot;
 	});
+	useEffect(() => { setAgentOSRuntimeSnapshot(snapshot); }, [snapshot]);
 	const [conversation, setConversation] = useState<ConversationSnapshot | undefined>(() => {
 		if (typeof window === "undefined") return undefined;
 		const id = window.localStorage.getItem(SELECTED_INSTANCE_KEY);
@@ -147,6 +191,24 @@ export function App() {
 	);
 	const [respondingConversationUiRequestId, setRespondingConversationUiRequestId] = useState<string>();
 	const [extensionNotice, setExtensionNotice] = useState<ExtensionNotice>();
+	const [providerRetry, setProviderRetry] = useState<{
+		instanceId: string;
+		status: number;
+		attempt: number;
+		retryAfterSec?: number;
+		retryUntil?: number;
+		message: string;
+	}>();
+	const [retryNowMs, setRetryNowMs] = useState(() => Date.now());
+	const reportedDiagnosticsRef = useRef<Set<string>>(new Set());
+	useEffect(() => {
+		if (!providerRetry?.retryUntil) return;
+		setRetryNowMs(Date.now());
+		const timer = window.setInterval(() => {
+			setRetryNowMs(Date.now());
+		}, 1000);
+		return () => window.clearInterval(timer);
+	}, [providerRetry?.retryUntil]);
 	useEffect(() => {
 		if (!extensionNotice) return;
 		const timer = setTimeout(() => {
@@ -181,11 +243,31 @@ export function App() {
 	const [startupReady, setStartupReady] = useState(true);
 	const [busy, setBusy] = useState<string>();
 	const [error, setError] = useState<string>();
+	const turnStreamErrorsRef = useRef(new Map<string, string>());
 	// Track which instances are actively processing (agent_start → agent_settled)
 	const [streamingInstances, setStreamingInstances] = useState<Set<string>>(new Set());
+	const [dispatchingInstances, setDispatchingInstances] = useState<Set<string>>(new Set());
+	const streamingInstancesRef = useRef(streamingInstances);
+	const dispatchingInstancesRef = useRef(dispatchingInstances);
+	const resyncPendingInstancesRef = useRef(new Set<string>());
+	const resyncCooldownsRef = useRef(new Map<string, number>());
+	streamingInstancesRef.current = streamingInstances;
+	dispatchingInstancesRef.current = dispatchingInstances;
+	/**
+	 * Follow-ups the daemon answered with `status: "queued"` (D4b), keyed by
+	 * instance: the message is parked behind the running turn. It exists because
+	 * a parked message used to be indistinguishable from a sent one. The daemon
+	 * owns the actual queue — this map is only that acknowledgement, and it is
+	 * cleared as soon as the parked turn starts (agent_start), the queue is
+	 * dropped/failed, or the run ends.
+	 */
+	const [queuedFollowUps, setQueuedFollowUps] = useState<Record<string, { position?: number; durable?: boolean; uncertain?: boolean }>>({});
+	const queuedFollowUpsRef = useRef(queuedFollowUps);
+	const queuedFollowUpRevisionsRef = useRef<Record<string, number>>({});
+	const queuedFollowUpSyncsRef = useRef<Record<string, number>>({});
 	const [turnProgress, setTurnProgress] = useState<TurnProgress>();
 	const [showCreateTask, setShowCreateTask] = useState(false);
-	const [taskPrefill, setTaskPrefill] = useState<{ title?: string; prompt?: string }>({});
+	const [taskPrefill, setTaskPrefill] = useState<{ title?: string; prompt?: string; goalId?: string }>({});
 	const [renamingConversation, setRenamingConversation] = useState<AgentInstance>();
 	const [deletingConversation, setDeletingConversation] = useState<AgentInstance>();
 	const [removingProject, setRemovingProject] = useState<DeleteProjectTarget>();
@@ -193,11 +275,15 @@ export function App() {
 	const [sidebarOpen, setSidebarOpen] = useState(true);
 	const [contextOpen, setContextOpen] = useState(false);
 	const [log, setLog] = useState<string>();
+	const [taskRunTraceEvents, setTaskRunTraceEvents] = useState<TaskRunTraceEvent[]>([]);
+	const logRequestId = useRef(0);
 	const [workspaceMemory, setWorkspaceMemory] = useState<string[]>([]);
 	const [workspaceSummary, setWorkspaceSummary] = useState<WorkspaceSummary>();
-	const [gitStatus, setGitStatus] = useState<GitStatusResult | null>(null);
-	const [gitLoading, setGitLoading] = useState(false);
 	const [runningTools, setRunningTools] = useState<RunningTool[]>([]);
+	// Tools that ended but whose result message has not arrived yet. They stay
+	// on screen briefly so the thread does not collapse in the gap between
+	// `tool_execution_end` and the `toolResult` message that follows it.
+	const [settledTools, setSettledTools] = useState<SettledTool[]>([]);
 	const [toolDurations, setToolDurations] = useState<Record<string, number>>({});
 	const [visionFallback, setVisionFallback] = useState<VisionFallbackConfig>();
 	const [workspaceIntelligenceRuns, setWorkspaceIntelligenceRuns] = useState<string[]>([]);
@@ -253,33 +339,70 @@ export function App() {
 	const [conversationOrder, setConversationOrder] = useState<Record<string, number>>({});
 	const [appMode, setAppMode] = useState<AppMode>(() => {
 		if (typeof window === "undefined") return "chat";
-		const stored = window.localStorage.getItem("openpi-app-mode");
+		const stored = window.localStorage.getItem("aether-app-mode");
 		return stored === "code" || stored === "personal" ? stored : "chat";
 	});
 	const [preferredMode, setPreferredMode] = useState<AgentMode>(() => {
 		if (typeof window === "undefined") return "work";
-		const stored = window.localStorage.getItem("openpi-agent-mode");
+		const stored = window.localStorage.getItem("aether-agent-mode");
 		return stored === "code" || stored === "personal" ? stored : "work";
 	});
 	const [codeWorkspace, setCodeWorkspace] = useState<string | undefined>(() => {
 		if (typeof window === "undefined") return undefined;
-		return window.localStorage.getItem("openpi-code-workspace") || undefined;
+		return window.localStorage.getItem("aether-code-workspace") || undefined;
 	});
 	const selectedInstanceIdRef = useRef(selectedInstanceId);
 	const runningToolsInstanceIdRef = useRef<string | undefined>(undefined);
-	const conversationCacheRef = useRef<Record<string, ConversationSnapshot>>({});
-	const routeInitializedRef = useRef(false);
-	const refreshCurrentViewRef = useRef<() => Promise<void>>(async () => undefined);
+		const conversationCacheRef = useRef<Record<string, ConversationSnapshot>>({});
+		// Durable journal cursor per conversation: the last message entry the UI
+		// already has, so a poll asks only for what came after it.
+		const entryCursorRef = useRef<Record<string, string | undefined>>({});
+		const routeInitializedRef = useRef(false);
+		const settingsReturnViewRef = useRef<View>("today");
+		const openSettings = useCallback(() => {
+			if (view !== "capabilities") settingsReturnViewRef.current = view;
+			setView("capabilities");
+		}, [view]);
+		const closeSettings = useCallback(() => {
+			setView(settingsReturnViewRef.current);
+		}, []);
+		const refreshCurrentViewRef = useRef<() => Promise<void>>(async () => undefined);
 	const turnStartTimesRef = useRef<Record<string, number>>({});
+	// A final daemon settlement wins over a stale `isStreaming` bit from a later
+	// snapshot. The next accepted turn start clears this fence for the session.
+	const settledTurnInstancesRef = useRef(new Set<string>());
+	const settledTurnKeysRef = useRef<Record<string, string>>({});
 	const lastStreamActivityRef = useRef<Record<string, number>>({});
+	const conversationReadVersionsRef = useRef<Record<string, number>>({});
 	// Liveness is proven, never assumed. This records the last moment the daemon
 	// actually answered a request; a frozen or killed daemon leaves the in-memory
 	// `runningTools`/`isStreaming` flags stuck, so those flags must never be the
 	// only thing gating recovery.
-	const lastDaemonContactRef = useRef<number>(Date.now());
 	/** Live token stream per instance, so text renders as it arrives instead of in
 	 *  poll-sized chunks (the poll only runs every few seconds while streaming). */
-	const liveStreamRef = useRef<Record<string, { text: string }>>({});
+	const liveStreamRef = useRef<Record<string, { text: string; turnKey?: string; pendingDelta?: string }>>({});
+	const streamFlushFrameRef = useRef<number | undefined>(undefined);
+	const flushPendingStreamText = useCallback((targetInstanceId?: string) => {
+		if (streamFlushFrameRef.current !== undefined) {
+			cancelAnimationFrame(streamFlushFrameRef.current);
+			streamFlushFrameRef.current = undefined;
+		}
+		const ids = targetInstanceId ? [targetInstanceId] : Object.keys(liveStreamRef.current);
+		for (const id of ids) {
+			const live = liveStreamRef.current[id];
+			if (!live || !live.pendingDelta) continue;
+			const delta = live.pendingDelta;
+			const accumulatedText = live.text;
+			const turnKey = live.turnKey ?? "active";
+			live.pendingDelta = "";
+			setConversation((current) =>
+				appendStreamingMessageTextDelta(current, id, turnKey, accumulatedText, delta),
+			);
+		}
+	}, []);
+	const ambiguousSendRetriesRef = useRef<Record<string, AmbiguousSendRetry>>({});
+	const sendStopGateRef = useRef(new SendStopGate());
+	const dispatchRequestByInstanceRef = useRef<Record<string, string>>({});
 	const clearRunningTools = useCallback((instanceId?: string): void => {
 		if (
 			instanceId !== undefined &&
@@ -290,15 +413,59 @@ export function App() {
 		}
 		runningToolsInstanceIdRef.current = undefined;
 		setRunningTools([]);
+		setSettledTools([]);
 	}, []);
+	/**
+	 * Drop every local "this turn is running" marker for one instance. The daemon
+	 * owns the authoritative run state, so both the settlement event and the
+	 * reconciliation sweeper funnel through here.
+	 */
+	const settleLocalTurn = useCallback((instanceId: string, next?: Awaited<ReturnType<typeof desktopApi.getConversation>>): void => {
+		delete lastStreamActivityRef.current[instanceId];
+		clearRunningTools(instanceId);
+		setStreamingInstances((prev) => {
+			const remaining = new Set(prev);
+			remaining.delete(instanceId);
+			return remaining;
+		});
+		setDispatchingInstances((prev) => {
+			const remaining = new Set(prev);
+			remaining.delete(instanceId);
+			return remaining;
+		});
+		setTurnProgress((current) => current?.instanceId === instanceId ? undefined : current);
+		setOptimisticMessage((current) => current?.instanceId === instanceId ? undefined : current);
+		setBusy((current) => current === "send-message" ? undefined : current);
+		setPendingConversationUiRequests((current) => {
+			const filtered = current.filter((item) => item.instanceId !== instanceId);
+			return filtered.length === current.length ? current : filtered;
+		});
+		setConversation((current) => {
+			if (current?.instance?.id !== instanceId) return current;
+			if (!next) return { ...current, state: { ...current.state, isStreaming: false } };
+			return { ...next, state: { ...next.state, isStreaming: false }, messages: settleInterruptedToolCalls(next.messages) };
+		});
+	}, [clearRunningTools]);
 
-	const activeConversationUiRequest = pendingConversationUiRequests[0];
+	const selectedConversationUiRequest = selectedInstanceId
+		? pendingConversationUiRequests.find((item) => item.instanceId === selectedInstanceId)
+		: undefined;
+	const activeConversationUiRequest =
+		(view === "chat" ? selectedConversationUiRequest : undefined) ?? pendingConversationUiRequests[0];
+	const hasActiveOptimisticMessage = Boolean(
+		optimisticMessage &&
+		(optimisticMessage.instanceId === undefined || optimisticMessage.instanceId === selectedInstanceId),
+	);
 	const isStreaming = Boolean(
+		(turnProgress && turnProgress.instanceId === selectedInstanceId && turnProgress.stage !== "settled" && turnProgress.stage !== "error") ||
 		conversation?.state?.isStreaming ||
-		optimisticMessage ||
-		(selectedInstanceId && streamingInstances.has(selectedInstanceId)),
+		hasActiveOptimisticMessage ||
+		(selectedInstanceId && (streamingInstances.has(selectedInstanceId) || dispatchingInstances.has(selectedInstanceId))),
 	);
 	const isWorking = Boolean(isStreaming || busy === "send-message" || runningTools.length > 0);
+	// What the thread shows: the tools that are running plus the ones that just
+	// finished and are still waiting for their result message.
+	const visibleTools = useMemo(() => [...runningTools, ...settledTools], [runningTools, settledTools]);
 
 	const persistCacheTimerRef = useRef<number | undefined>(undefined);
 	useEffect(() => {
@@ -330,7 +497,6 @@ export function App() {
 			try {
 				const next = await desktopApi.getSnapshot({ includeStopped });
 				setSnapshot(next);
-				lastDaemonContactRef.current = Date.now();
 				if (next.instances) {
 					setConversationTitles((current) => {
 						let changed = false;
@@ -417,7 +583,7 @@ export function App() {
 			if (payload?.hash) processOAuthHash(payload.hash);
 		});
 
-		// 2. Global bridge handler callable directly via Rust webview eval
+		// 2. Global bridge handler callable from the Electron OAuth callback.
 		(window as any).__handleOAuthCallback = (hash: string) => {
 			processOAuthHash(hash);
 		};
@@ -425,7 +591,7 @@ export function App() {
 		const handleDomOAuth = (e: any) => {
 			if (e.detail?.hash) processOAuthHash(e.detail.hash);
 		};
-		window.addEventListener("openpi:oauth-callback", handleDomOAuth);
+		window.addEventListener("aether:oauth-callback", handleDomOAuth);
 
 		let disposed = false;
 		if (desktopApi.isNative) {
@@ -440,7 +606,7 @@ export function App() {
 			disposed = true;
 			if (typeof unlistenOAuth === "function") unlistenOAuth();
 			delete (window as any).__handleOAuthCallback;
-			window.removeEventListener("openpi:oauth-callback", handleDomOAuth);
+			window.removeEventListener("aether:oauth-callback", handleDomOAuth);
 		};
 	}, []);
 
@@ -459,18 +625,18 @@ export function App() {
 	}
 
 	useEffect(() => {
-		window.localStorage.setItem("openpi-app-mode", appMode);
+		window.localStorage.setItem("aether-app-mode", appMode);
 		// Sync preferredMode with appMode for new conversation creation
 		setPreferredMode(appMode === "code" ? "code" : appMode === "personal" ? "personal" : "work");
 	}, [appMode]);
 
 	useEffect(() => {
-		window.localStorage.setItem("openpi-agent-mode", preferredMode);
+		window.localStorage.setItem("aether-agent-mode", preferredMode);
 	}, [preferredMode]);
 
 	useEffect(() => {
-		if (codeWorkspace) window.localStorage.setItem("openpi-code-workspace", codeWorkspace);
-		else window.localStorage.removeItem("openpi-code-workspace");
+		if (codeWorkspace) window.localStorage.setItem("aether-code-workspace", codeWorkspace);
+		else window.localStorage.removeItem("aether-code-workspace");
 	}, [codeWorkspace]);
 
 	// Persist the selected conversation so a reload (Cmd/Ctrl+R) keeps focus
@@ -497,7 +663,7 @@ export function App() {
 
 	useEffect(() => {
 		const syncViewFromRoute = () => {
-			const nextView = viewFromHash(window.location.hash) ?? "chat";
+			const nextView = viewFromHash(window.location.hash) ?? "today";
 			const normalizedHash = hashForView(nextView);
 			if (window.location.hash !== normalizedHash) {
 				window.history.replaceState(null, "", normalizedHash);
@@ -532,11 +698,21 @@ export function App() {
 
 	useEffect(() => {
 		void refresh(!initialLoadComplete);
-		// Reconcile quickly while the daemon is starting, then back off.
+		// Reconcile quickly while the daemon is starting, then back off; skip ticks while window is hidden.
 		const intervalMs =
 			snapshot.daemonRunning && snapshot.health?.sessionsIndexed ? (isStreaming ? 5_000 : 15_000) : 750;
-		const timer = window.setInterval(() => void refresh(), intervalMs);
-		return () => window.clearInterval(timer);
+		const timer = window.setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden && snapshot.daemonRunning) return;
+			void refresh();
+		}, intervalMs);
+		const onVisible = () => {
+			if (typeof document !== "undefined" && !document.hidden) void refresh();
+		};
+		document.addEventListener("visibilitychange", onVisible);
+		return () => {
+			window.clearInterval(timer);
+			document.removeEventListener("visibilitychange", onVisible);
+		};
 	}, [refresh, isStreaming, snapshot.daemonRunning, snapshot.health?.sessionsIndexed]);
 
 	// Open external links in the system browser. The webview does not handle
@@ -596,7 +772,10 @@ export function App() {
 				.catch(() => {});
 		poll();
 		const intervalMs = isStreaming ? 3000 : 20000;
-		const timer = window.setInterval(poll, intervalMs);
+		const timer = window.setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden && !isStreaming) return;
+			poll();
+		}, intervalMs);
 		return () => {
 			disposed = true;
 			window.clearInterval(timer);
@@ -632,7 +811,10 @@ export function App() {
 				.catch(() => {});
 		poll();
 		const intervalMs = isStreaming ? 2000 : 15000;
-		const timer = window.setInterval(poll, intervalMs);
+		const timer = window.setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden && !isStreaming) return;
+			poll();
+		}, intervalMs);
 		return () => {
 			disposed = true;
 			window.clearInterval(timer);
@@ -642,22 +824,222 @@ export function App() {
 	useEffect(() => {
 		if (!desktopApi.isNative) return;
 		let disposed = false;
+		let polling = false;
+		const recoverPendingConfirmations = async () => {
+			if (polling || disposed) return;
+			polling = true;
+			try {
+				const result = await desktopApi.jevPendingConfirmations();
+				if (disposed || !Array.isArray(result.confirmations)) return;
+				const recovered = result.confirmations.flatMap(({ sessionId, event }) =>
+					isRecord(event) ? [parseJevConfirmationRequest(sessionId, event)].filter((request): request is JevConfirmationRequest => Boolean(request)) : [],
+				);
+				setJevConfirmations((current) => {
+					const active = current.filter((request) => request.expiresAt > Date.now());
+					const known = new Set(active.map((request) => request.requestId));
+					return [...active, ...recovered.filter((request) => request.expiresAt > Date.now() && !known.has(request.requestId))];
+				});
+			} catch {
+				// The event stream remains primary; polling only recovers approvals missed during startup/reconnect.
+			} finally {
+				polling = false;
+			}
+		};
+		void recoverPendingConfirmations();
+		const recoveryTimer = window.setInterval(() => {
+			if (typeof document === "undefined" || !document.hidden) void recoverPendingConfirmations();
+		}, 1_000);
 		const unlisten = desktopApi.onConversationEvent((payload) => {
 			if (disposed || !isRecord(payload.event)) return;
+			const event = payload.event;
+			const eventType = typeof event.type === "string" ? event.type : undefined;
+			if (eventType === "agent_start" || eventType === "turn_start") {
+				settledTurnInstancesRef.current.delete(payload.instanceId);
+			}
+			if (eventType === "jev_confirmation_resolved") {
+				setJevConfirmations((current) => current.filter((request) => request.requestId !== event.requestId));
+				return;
+			}
+			if (eventType === "jev_confirmation_requested") {
+				const request = parseJevConfirmationRequest(payload.instanceId, event);
+				if (!request) return;
+				setTurnProgress((current) => current?.instanceId === payload.instanceId
+					? { ...current, label: "等待安全审批，请在确认卡片中选择允许或拒绝。" }
+					: current);
+				setJevConfirmations((current) => current.some((item) => item.requestId === request.requestId)
+					? current
+					: [...current, request]);
+				return;
+			}
 			if (payload.instanceId === "task-scheduler") {
 				void refresh();
 				return;
 			}
+			if (eventType === "desktop_notification") {
+				void refresh();
+				setExtensionNotice({ id: crypto.randomUUID(), message: String(event.message ?? event.title ?? "任务状态已更新"), type: "info" });
+				return;
+			}
 			if (payload.instanceId === "proactive") {
 				// 主动服务事件（行动卡片 / 今日晨报）→ 广播给 Today 界面实时刷新
-				window.dispatchEvent(new CustomEvent("openpi:proactive", { detail: payload.event }));
+				window.dispatchEvent(new CustomEvent("aether:proactive", { detail: payload.event }));
 				return;
 			}
 			const currentId = selectedInstanceIdRef.current;
+			if (eventType === "stream_resync_required") {
+				const sessionId = payload.instanceId === "*" ? currentId : payload.instanceId;
+				if (!sessionId) return;
+				// A lagging daemon may emit resync markers continuously. Coalesce
+				// them so each session triggers at most one snapshot recovery per
+				// second instead of flooding the IPC channel with duplicate reads.
+				if (!claimConversationResync(resyncCooldownsRef.current, sessionId, Date.now())) return;
+				// Receiving a resync marker proves the event stream is live again.
+				// Without this, active sessions stay on the 250 ms reconnect poll.
+				setStreamConnectedInstanceId(sessionId);
+				syncQueuedFollowUps(sessionId);
+				lastStreamActivityRef.current[sessionId] = Date.now();
+				delete liveStreamRef.current[sessionId];
+				const readVersion = beginConversationRead(conversationReadVersionsRef, sessionId);
+				void desktopApi
+					.getConversation(sessionId)
+					.then((next) => {
+						if (
+							disposed ||
+							selectedInstanceIdRef.current !== sessionId ||
+							!isLatestConversationRead(conversationReadVersionsRef, sessionId, readVersion)
+						) return;
+						if (typeof next.state?.isDispatching === "boolean") {
+							resyncPendingInstancesRef.current.delete(sessionId);
+						}
+						reconcileDispatchingFromSnapshot(sessionId, next.state?.isDispatching);
+						if (!next.state?.isStreaming) clearRunningTools(sessionId);
+						setConversation(next);
+						setOptimisticMessage((pending) => pending?.instanceId === sessionId ? undefined : pending);
+						setStreamingInstances((previous) => {
+							const updated = new Set(previous);
+							if (next.state?.isStreaming) updated.add(sessionId);
+							else updated.delete(sessionId);
+							return updated;
+						});
+						setTurnProgress(next.state?.isStreaming ? {
+							instanceId: sessionId,
+							stage: "thinking",
+							label: "事件同步恢复，正在继续处理…",
+							startedAt: Date.now(),
+						} : undefined);
+						syncQueuedFollowUps(sessionId, (snapshot) => {
+							if (selectedInstanceIdRef.current !== sessionId) return;
+							setConversation((current) => restoreStreamingMessage(next, snapshot, current));
+							const now = Date.now();
+						const resumedTools: RunningTool[] = (snapshot.tools ?? []).flatMap((tool) => {
+							if (tool.status !== "running" || !tool.toolCallId || !tool.toolName) return [];
+							return [{
+								toolCallId: tool.toolCallId,
+								toolName: tool.toolName,
+								status: "running",
+								args: tool.args,
+								partialResult: tool.partialResult,
+								startedAt: now,
+								updatedAt: now,
+							}];
+						});
+						runningToolsInstanceIdRef.current = resumedTools.length > 0 ? sessionId : undefined;
+						setRunningTools(resumedTools);
+						if (typeof snapshot.running === "boolean") {
+							setStreamingInstances((previous) => {
+								const updated = new Set(previous);
+								if (snapshot.running) updated.add(sessionId);
+								else updated.delete(sessionId);
+								return updated;
+							});
+							setTurnProgress((current) => {
+								if (!snapshot.running) return current?.instanceId === sessionId ? undefined : current;
+								const toolName = resumedTools[0]?.toolName;
+								return {
+									instanceId: sessionId,
+									stage: toolName ? "tool" : "thinking",
+									label: toolName ? `正在运行工具：${toolName}` : "事件同步恢复，正在继续处理…",
+									startedAt: current?.instanceId === sessionId ? current.startedAt : now,
+									step: snapshot.step,
+									maxSteps: snapshot.maxSteps,
+									toolName,
+									toolCount: snapshot.tools?.length ?? current?.toolCount,
+								};
+							});
+						}
+						});
+						void desktopApi.getConversationStats(sessionId).then((stats) => {
+							if (!disposed && selectedInstanceIdRef.current === sessionId) setConversationStats(stats);
+						});
+					})
+					.catch((caught: unknown) => {
+						if (
+							!disposed &&
+							isLatestConversationRead(conversationReadVersionsRef, sessionId, readVersion)
+						) setError(caught instanceof Error ? caught.message : String(caught));
+					});
+				return;
+			}
 			const isMatch = currentId && (payload.instanceId === currentId || payload.instanceId.includes(currentId) || currentId.includes(payload.instanceId));
-			if (!isMatch) return;
-			const event = payload.event;
-			const eventType = typeof event.type === "string" ? event.type : undefined;
+			if (!isMatch) {
+				// Keep sidebar streaming/dispatching indicators and UI request queue accurate
+				// for background sessions even while the user views another page or chat.
+				if (eventType === "agent_start" || eventType === "turn_retrying") {
+					if (eventType === "agent_start") {
+						clearQueuedFollowUp(payload.instanceId);
+						syncQueuedFollowUps(payload.instanceId);
+					}
+					setStreamingInstances((prev) => new Set(prev).add(payload.instanceId));
+				} else if (eventType === "dispatch_member_start") {
+					const dispatchRequestId = dispatchRequestByInstanceRef.current[payload.instanceId];
+					if (!dispatchRequestId || !sendStopGateRef.current.isRequested(dispatchRequestId)) {
+						setDispatchingInstances((current) => new Set(current).add(payload.instanceId));
+					}
+				} else if (eventType === "dispatch_done") {
+					setDispatchingInstances((current) => {
+						const next = new Set(current);
+						next.delete(payload.instanceId);
+						return next;
+					});
+				} else if (eventType === "extension_ui_request") {
+					const request = blockingConversationUiRequest(payload.event);
+					if (request) {
+						setPendingConversationUiRequests((current) =>
+							current.some((pending) => pending.request.id === request.id)
+								? current
+								: [...current, { instanceId: payload.instanceId, request }],
+						);
+					}
+				} else if (isTerminalTurnEvent(eventType, event.status)) {
+					settledTurnInstancesRef.current.add(payload.instanceId);
+					const turnKey = typeof payload.event.turnKey === "string" ? payload.event.turnKey : undefined;
+					if (!isDuplicateTurnSettlement(turnKey, settledTurnKeysRef.current[payload.instanceId])) {
+						if (turnKey) settledTurnKeysRef.current[payload.instanceId] = turnKey;
+						delete liveStreamRef.current[payload.instanceId];
+						delete turnStartTimesRef.current[payload.instanceId];
+						delete lastStreamActivityRef.current[payload.instanceId];
+						resyncPendingInstancesRef.current.delete(payload.instanceId);
+						setStreamingInstances((prev) => {
+							const next = new Set(prev);
+							next.delete(payload.instanceId);
+							return next;
+						});
+						setDispatchingInstances((prev) => {
+							const next = new Set(prev);
+							next.delete(payload.instanceId);
+							return next;
+						});
+						setTurnProgress((current) => current?.instanceId === payload.instanceId ? undefined : current);
+						setOptimisticMessage((current) => current?.instanceId === payload.instanceId ? undefined : current);
+						setPendingConversationUiRequests((current) => {
+							const filtered = current.filter((pending) => pending.instanceId !== payload.instanceId);
+							return filtered.length === current.length ? current : filtered;
+						});
+						void refresh(false);
+					}
+				}
+				return;
+			}
 			const assistantMessageEvent = isRecord(event.assistantMessageEvent)
 				? {
 						type:
@@ -674,29 +1056,42 @@ export function App() {
 			const streamEventType = typeof streamEvent?.type === "string" ? streamEvent.type : undefined;
 			if (eventType === "message_update" && streamEventType) {
 				const streamInstanceId = payload.instanceId;
-				const live = (liveStreamRef.current[streamInstanceId] ??= { text: "" });
+				const live = (liveStreamRef.current[streamInstanceId] ??= { text: "", pendingDelta: "" });
+				const eventTurnKey = typeof event.turnKey === "string"
+					? event.turnKey
+					: typeof event.turnId === "string"
+						? event.turnId
+						: live.turnKey ?? String(turnStartTimesRef.current[streamInstanceId] ?? "active");
+				if (live.turnKey !== eventTurnKey) {
+					live.turnKey = eventTurnKey;
+					live.text = "";
+					live.pendingDelta = "";
+				}
 				if (streamEventType === "text_start") {
 					live.text = "";
+					live.pendingDelta = "";
+					setConversation((current) => updateStreamingMessageText(current, streamInstanceId, eventTurnKey, ""));
 				} else if (streamEventType === "text_delta") {
 					const delta = typeof streamEvent?.delta === "string" ? streamEvent.delta : "";
-					if (delta) live.text += delta;
-					setConversation((current) => {
-						if (current?.instance?.id !== streamInstanceId) return current;
-						if (!live.text) return current;
-						const messages = [...current.messages];
-						const lastIndex = messages.length - 1;
-						const last = messages[lastIndex];
-						// Only extend a materialized assistant message; until the poll
-						// creates one there is nothing to attach the deltas to.
-						if (!last || last.role !== "assistant") return current;
-						const pollText = contentText(last.content);
-						// Adopt the poll's text when it is ahead, so later deltas keep building on it.
-						if (pollText.length > live.text.length) live.text = pollText;
-						if (live.text === pollText) return current;
-						messages[lastIndex] = { ...last, content: [{ type: "text", text: live.text }] };
-						return { ...current, state: { ...current.state, isStreaming: true }, messages };
-					});
+					if (delta) {
+						live.text += delta;
+						live.pendingDelta = (live.pendingDelta ?? "") + delta;
+						if (streamFlushFrameRef.current === undefined) {
+							streamFlushFrameRef.current = requestAnimationFrame(() => {
+								streamFlushFrameRef.current = undefined;
+								flushPendingStreamText();
+							});
+						}
+					}
+				} else if (streamEventType === "text_end") {
+					flushPendingStreamText(streamInstanceId);
 				}
+			} else if (
+				eventType === "message_end" ||
+				eventType === "turn_end" ||
+				eventType === "agent_end"
+			) {
+				flushPendingStreamText(payload.instanceId);
 			}
 
 			setTurnProgress((current) =>
@@ -718,12 +1113,22 @@ export function App() {
 					message: event.message,
 				}),
 			);
+			if (eventType === "turn_start") {
+				turnStreamErrorsRef.current.delete(payload.instanceId);
+			}
+			if (isTerminalTurnEvent(eventType, event.status)) {
+				const notice = terminalTurnNotice(event.status, event.reason);
+				if (notice) setTurnMeta({ instanceId: payload.instanceId, message: notice });
+				const turnError = turnStreamErrorsRef.current.get(payload.instanceId);
+				turnStreamErrorsRef.current.delete(payload.instanceId);
+				if (turnError) {
+					setError((current) => shouldDismissInterruptedStreamError(event.status, turnError, current) ? undefined : current);
+				}
+			}
 			if (payload.instanceId) {
 				if (
-					eventType === "agent_settled" ||
-					eventType === "turn_end" ||
-					eventType === "stream_closed" ||
-					eventType === "stream_error"
+					isTerminalTurnEvent(eventType, event.status) ||
+					eventType === "stream_closed"
 				) {
 					delete lastStreamActivityRef.current[payload.instanceId];
 				} else {
@@ -731,6 +1136,70 @@ export function App() {
 					// after the stream has genuinely gone quiet.
 					lastStreamActivityRef.current[payload.instanceId] = Date.now();
 				}
+			}
+			if (eventType === "provider_retry_status") {
+				if (payload.event.recovered === true) {
+					setProviderRetry((current) => (current?.instanceId === payload.instanceId ? undefined : current));
+					return;
+				}
+				const status = typeof payload.event.status === "number" ? payload.event.status : 429;
+				const attempt = typeof payload.event.attempt === "number" ? payload.event.attempt : 1;
+				const retryAfterSec = typeof payload.event.retryAfterSec === "number" ? payload.event.retryAfterSec : undefined;
+				const retryUntil = typeof payload.event.retryUntil === "number"
+					? payload.event.retryUntil
+					: retryAfterSec
+						? Date.now() + retryAfterSec * 1000
+						: undefined;
+				const message = typeof payload.event.message === "string"
+					? payload.event.message
+					: `模型触发 ${status}，正在自动第 ${attempt} 次重试`;
+				setProviderRetry({
+					instanceId: payload.instanceId,
+					status,
+					attempt,
+					retryAfterSec,
+					retryUntil,
+					message,
+				});
+				return;
+			}
+			if (eventType === "pi_runtime_diagnostics") {
+				const list = Array.isArray(payload.event.diagnostics) ? payload.event.diagnostics : [];
+				for (const rawDiag of list) {
+					if (!isRecord(rawDiag) || typeof rawDiag.message !== "string") continue;
+					const diagType = rawDiag.type === "error" || rawDiag.type === "warning" ? rawDiag.type : "info";
+					const dedupeKey = `${payload.instanceId}:${diagType}:${rawDiag.message}`;
+					if (reportedDiagnosticsRef.current.has(dedupeKey)) continue;
+					reportedDiagnosticsRef.current.add(dedupeKey);
+					if (diagType === "info") {
+						setTurnMeta({ instanceId: payload.instanceId, message: rawDiag.message });
+					} else {
+						setExtensionNotice({
+							id: crypto.randomUUID(),
+							type: diagType,
+							message: rawDiag.message,
+						});
+					}
+				}
+				return;
+			}
+			if (eventType === "pi_session_notice") {
+				const message = typeof payload.event.message === "string" ? payload.event.message.trim() : "";
+				if (!message) return;
+				const severity = payload.event.severity === "warning" ? "warning" : "info";
+				if (severity === "warning") {
+					setExtensionNotice({
+						id: crypto.randomUUID(),
+						type: "warning",
+						message,
+					});
+				} else {
+					setTurnMeta({ instanceId: payload.instanceId, message });
+				}
+				return;
+			}
+			if (eventType === "message_update" || eventType === "agent_end" || eventType === "turn_end" || eventType === "agent_settled" || eventType === "pi_turn_complete" || eventType === "pi_error" || eventType === "stream_error") {
+				setProviderRetry((current) => (current?.instanceId === payload.instanceId ? undefined : current));
 			}
 			if (eventType === "extension_ui_request") {
 				if (payload.event.method === "auth" && typeof payload.event.provider === "string") {
@@ -787,69 +1256,70 @@ export function App() {
 			}
 			if (eventType === "rpc_ready") {
 				setStreamConnectedInstanceId(payload.instanceId);
+				// Queue state is reconciled on selection, reconnect and queue events.
+				// Older daemons emit rpc_ready for every RPC, including the queue
+				// query itself; querying here creates an unbounded feedback loop.
 				return;
 			}
-			if (eventType === "stream_closed" || eventType === "stream_error") {
+			if (eventType === "stream_error" || eventType === "pi_error") {
+				const error = payload.event.error ?? payload.event.message;
+				if (typeof error === "string") {
+					const message = formatAgentError(error);
+					turnStreamErrorsRef.current.set(payload.instanceId, message);
+					setError(message);
+				}
+				return;
+			}
+			if (eventType === "stream_closed") {
 				const isBroadcast = payload.instanceId === "*";
 				if (isBroadcast) {
+					for (const id of streamingInstancesRef.current) resyncPendingInstancesRef.current.add(id);
+					for (const id of dispatchingInstancesRef.current) resyncPendingInstancesRef.current.add(id);
+					if (currentId) resyncPendingInstancesRef.current.add(currentId);
+					for (const instanceId of Object.keys(queuedFollowUpsRef.current)) bumpQueuedFollowUpRevision(instanceId);
+					updateQueuedFollowUps((current) => Object.fromEntries(
+						Object.entries(current).map(([id, queued]) => [id, { ...queued, uncertain: true }]),
+					));
 					setStreamConnectedInstanceId(undefined);
-					clearRunningTools();
-					setStreamingInstances(new Set());
 					setPendingConversationUiRequests([]);
-					setTurnProgress(undefined);
-					setConversation((current) => {
-						if (!current) return current;
-						return {
-							...current,
-							state: { ...current.state, isStreaming: false },
-							messages: current.messages.map((m) => {
-								if (!m.toolCalls?.some((tc) => tc.status === "running")) return m;
-								return {
-									...m,
-									toolCalls: m.toolCalls.map((tc) =>
-										tc.status === "running" ? { ...tc, status: "error", result: "Daemon disconnected — run interrupted." } : tc
-									),
-								};
-							}),
-						};
-					});
 					return;
 				}
+				resyncPendingInstancesRef.current.add(payload.instanceId);
 				setStreamConnectedInstanceId((current) => (current === payload.instanceId ? undefined : current));
-				clearRunningTools(payload.instanceId);
-				setStreamingInstances((prev) => {
-					const next = new Set(prev);
-					next.delete(payload.instanceId);
-					return next;
-				});
 				setPendingConversationUiRequests((current) =>
 					current.filter((pending) => pending.instanceId !== payload.instanceId),
 				);
-				setConversation((current) => {
-					if (current?.instance?.id !== payload.instanceId) return current;
-					return {
-						...current,
-						state: { ...current.state, isStreaming: false },
-						messages: current.messages.map((m) => {
-							if (!m.toolCalls?.some((tc) => tc.status === "running")) return m;
-							return {
-								...m,
-								toolCalls: m.toolCalls.map((tc) =>
-									tc.status === "running" ? { ...tc, status: "error", result: "Stream closed abruptly before tool finished." } : tc
-								),
-							};
-						}),
-					};
-				});
-				if (eventType === "stream_error" && typeof payload.event.error === "string") {
-					setError(payload.event.error);
-				}
 				return;
 			}
 			if (eventType === "model_fallback_triggered") {
 				setError(undefined);
+				const readVersion = beginConversationRead(conversationReadVersionsRef, payload.instanceId);
 				void desktopApi.getConversation(payload.instanceId).then((next) => {
-					if (selectedInstanceIdRef.current === payload.instanceId) setConversation(next);
+					if (selectedInstanceIdRef.current === payload.instanceId && isLatestConversationRead(conversationReadVersionsRef, payload.instanceId, readVersion)) setConversation(next);
+				});
+				return;
+			}
+			// 对话内 @ 调度：每个被 @ 的 agent 的回答已经写进本对话的会话日志，
+			// 收到事件后重新拉取即可按原顺序显示（用户消息 → 各 agent 回答）。
+			if (eventType === "dispatch_member_start") {
+				setError(undefined);
+				const dispatchRequestId = dispatchRequestByInstanceRef.current[payload.instanceId];
+				if (!dispatchRequestId || !sendStopGateRef.current.isRequested(dispatchRequestId)) {
+					setDispatchingInstances((current) => new Set(current).add(payload.instanceId));
+				}
+				return;
+			}
+			if (eventType === "dispatch_member_done" || eventType === "dispatch_done") {
+				if (eventType === "dispatch_done") {
+					setDispatchingInstances((current) => {
+						const next = new Set(current);
+						next.delete(payload.instanceId);
+						return next;
+					});
+				}
+				const readVersion = beginConversationRead(conversationReadVersionsRef, payload.instanceId);
+				void desktopApi.getConversation(payload.instanceId).then((next) => {
+					if (selectedInstanceIdRef.current === payload.instanceId && isLatestConversationRead(conversationReadVersionsRef, payload.instanceId, readVersion)) setConversation(next);
 				});
 				return;
 			}
@@ -857,10 +1327,48 @@ export function App() {
 				setStreamConnectedInstanceId(payload.instanceId);
 				return;
 			}
+			if (eventType === "turn_retrying") {
+				const retryInstanceId = payload.instanceId;
+				const userEntryId = typeof event.userEntryId === "string" ? event.userEntryId : undefined;
+				const removedEntryIds = Array.isArray(event.removedEntryIds)
+					? event.removedEntryIds.filter((id): id is string => typeof id === "string")
+					: undefined;
+				delete entryCursorRef.current[retryInstanceId];
+				delete conversationCacheRef.current[retryInstanceId];
+				liveStreamRef.current[retryInstanceId] = { text: "" };
+				clearRunningTools(retryInstanceId);
+				if (selectedInstanceIdRef.current === retryInstanceId) {
+					setSettledTools([]);
+					setTurnMeta(undefined);
+					setError(undefined);
+				}
+				setStreamConnectedInstanceId(retryInstanceId);
+				setStreamingInstances((prev) => new Set(prev).add(retryInstanceId));
+				setConversation((current) => {
+					if (!current || current.instance.id !== retryInstanceId) return current;
+					const messages = applyTurnRetryingEvent(current.messages, { userEntryId, removedEntryIds });
+					return {
+						...current,
+						lastEntryId: userEntryId ?? current.lastEntryId,
+						state: { ...current.state, isStreaming: true, messageCount: messages.length },
+						messages,
+					};
+				});
+				return;
+			}
 			if (eventType === "agent_start") {
+				setError(undefined);
 				turnStartTimesRef.current[payload.instanceId] = Date.now();
-				liveStreamRef.current[payload.instanceId] = { text: "" };
+				liveStreamRef.current[payload.instanceId] = {
+					text: "",
+					turnKey: typeof event.turnKey === "string" ? event.turnKey : undefined,
+				};
 				clearRunningTools();
+				// A new turn started, so nothing is parked any more: the queued
+				// follow-up either just became this turn, or a different turn won
+				// the slot. Either way "排队中 #N" would now be a lie.
+				clearQueuedFollowUp(payload.instanceId);
+				syncQueuedFollowUps(payload.instanceId);
 				setStreamConnectedInstanceId(payload.instanceId);
 				setStreamingInstances((prev) => new Set(prev).add(payload.instanceId));
 				setConversation((current) =>
@@ -868,6 +1376,19 @@ export function App() {
 						? { ...current, state: { ...current.state, isStreaming: true } }
 						: current,
 				);
+				return;
+			}
+			if (eventType === "follow_up_dropped" || eventType === "follow_up_failed") {
+				// These events describe one or more queue entries, not necessarily the
+				// whole queue. A failed start is re-parked by the daemon, and dropping
+				// one duplicate can leave later entries pending, so reconcile the badge
+				// from the authoritative remaining count.
+				syncQueuedFollowUps(payload.instanceId);
+				setError(followUpQueueEventMessage(eventType, {
+					count: typeof event.count === "number" ? event.count : undefined,
+					reason: typeof event.reason === "string" ? event.reason : undefined,
+					error: typeof event.error === "string" ? event.error : undefined,
+				}));
 				return;
 			}
 			const anyEvent = payload.event as Record<string, any> | undefined;
@@ -893,15 +1414,40 @@ export function App() {
 				}
 				return;
 			}
-			if (eventType === "agent_settled" || eventType === "turn_end") {
+			if (isTerminalTurnEvent(eventType, event.status)) {
+				settledTurnInstancesRef.current.add(payload.instanceId);
+				const turnKey = typeof payload.event.turnKey === "string" ? payload.event.turnKey : undefined;
+				if (isDuplicateTurnSettlement(turnKey, settledTurnKeysRef.current[payload.instanceId])) return;
+				if (turnKey) settledTurnKeysRef.current[payload.instanceId] = turnKey;
+				if (payload.event.status && payload.event.status !== "succeeded" && typeof payload.event.reason === "string") {
+					setError(formatAgentError(payload.event.reason));
+				}
+				void desktopApi.getConversationCommands(payload.instanceId).then((commands) => {
+					if (selectedInstanceIdRef.current === payload.instanceId) setConversationCommands(commands);
+				}).catch(() => {});
 				// The authoritative message arrives via the fetch below.
 				delete liveStreamRef.current[payload.instanceId];
+				// Settlement is authoritative for the whole conversation turn. A
+				// dispatch can fail before `dispatch_done` is emitted, so clearing only
+				// streaming state leaves the composer stuck in its dispatching state.
+				resyncPendingInstancesRef.current.delete(payload.instanceId);
 				clearRunningTools(payload.instanceId);
+				setTurnProgress((current) => current?.instanceId === payload.instanceId ? undefined : current);
+				setPendingConversationUiRequests((current) => {
+					const filtered = current.filter((pending) => pending.instanceId !== payload.instanceId);
+					return filtered.length === current.length ? current : filtered;
+				});
 				setStreamingInstances((prev) => {
 					const next = new Set(prev);
 					next.delete(payload.instanceId);
 					return next;
 				});
+				setDispatchingInstances((prev) => {
+					const next = new Set(prev);
+					next.delete(payload.instanceId);
+					return next;
+				});
+				setBusy((current) => current === "send-message" ? undefined : current);
 				setOptimisticMessage((current) =>
 					current?.instanceId === payload.instanceId || !current?.instanceId ? undefined : current,
 				);
@@ -914,19 +1460,28 @@ export function App() {
 				delete turnStartTimesRef.current[payload.instanceId];
 				const duration = startTime ? Date.now() - startTime : 0;
 				const isUnfocused = typeof document !== "undefined" && (document.hidden || !document.hasFocus());
-				if (duration >= 5000 || isUnfocused) {
+				if (desktopCapabilities.desktopNotifications) {
 					void desktopApi.notifyTaskCompleted?.({
-						message: "任务执行完成",
+						message: payload.event.status === "succeeded"
+							? "对话任务已完成"
+							: `对话任务${payload.event.status === "cancelled" ? "已取消" : "执行失败"}${payload.event.reason ? `：${String(payload.event.reason).slice(0, 180)}` : ""}`,
+						title: payload.event.status === "succeeded" ? "AetherOS 任务完成" : "AetherOS 任务需要关注",
 						durationMs: duration,
+						force: isUnfocused || payload.event.status !== "succeeded",
 					});
 				}
+				const readVersion = beginConversationRead(conversationReadVersionsRef, payload.instanceId);
 				void desktopApi
 					.getConversation(payload.instanceId)
 					.then((next) => {
-						if (!disposed && selectedInstanceIdRef.current === payload.instanceId) setConversation(next);
+							if (!disposed && selectedInstanceIdRef.current === payload.instanceId && isLatestConversationRead(conversationReadVersionsRef, payload.instanceId, readVersion)) {
+								next.messages = settleInterruptedToolCalls(next.messages);
+								next.state = { ...next.state, isStreaming: false };
+								setConversation(next);
+							}
 					})
 					.catch((caught: unknown) => {
-						if (!disposed) setError(caught instanceof Error ? caught.message : String(caught));
+						if (!disposed && isLatestConversationRead(conversationReadVersionsRef, payload.instanceId, readVersion)) setError(caught instanceof Error ? caught.message : String(caught));
 					});
 				void desktopApi.getConversationStats(payload.instanceId).then((stats) => {
 					if (!disposed && selectedInstanceIdRef.current === payload.instanceId) setConversationStats(stats);
@@ -960,11 +1515,20 @@ export function App() {
 			if (eventType === "tool_execution_end") {
 				const toolCallId = typeof payload.event.toolCallId === "string" ? payload.event.toolCallId : undefined;
 				if (toolCallId && selectedInstanceIdRef.current === payload.instanceId) {
+					const now = Date.now();
 					setRunningTools((current) => {
 						const existing = current.find((tool) => tool.toolCallId === toolCallId);
 						if (existing) {
-							const duration = Math.max(1, Date.now() - existing.startedAt);
+							const duration = Math.max(1, now - existing.startedAt);
 							setToolDurations((prev) => ({ ...prev, [toolCallId]: duration }));
+							// Keep the card on screen until its result message
+							// arrives. Removing it here emptied that space and
+							// collapsed the thread, which the scroll owner read
+							// as the user scrolling up.
+							setSettledTools((prev) => [
+								...prev.filter((tool) => tool.toolCallId !== toolCallId),
+								{ ...existing, status: "completed", completedAt: now, settledAt: now },
+							]);
 						}
 						return current.filter((tool) => tool.toolCallId !== toolCallId);
 					});
@@ -973,6 +1537,8 @@ export function App() {
 			}
 			if (eventType === "message_update") {
 				const amEvent = (payload.event as Record<string, any>).assistantMessageEvent;
+				// Text was already consumed by the turn-scoped live stream above.
+				if (amEvent?.type === "text_start" || amEvent?.type === "text_delta") return;
 				if (amEvent) {
 					setConversation((current) => {
 						if (!current || current.instance.id !== payload.instanceId) return current;
@@ -1049,9 +1615,9 @@ export function App() {
 								});
 								clearRunningTools(payload.instanceId);
 								if (block.type === "text") {
-									block.text = `${block.text}\n\n> ⚠️ *[OpenPI 智能熔断]* 检测到模型输出陷入自回归复读死循环，已自动终止生成，保护您的 Token 与上下文。`;
+									block.text = `${block.text}\n\n> ⚠️ *[AetherOS 智能熔断]* 检测到模型输出陷入自回归复读死循环，已自动终止生成，保护您的 Token 与上下文。`;
 								} else if (block.type === "thinking") {
-									block.thinking = `${block.thinking}\n\n> ⚠️ *[OpenPI 智能熔断]* 检测到模型在思考过程中陷入死循环，已自动熔断截停。`;
+									block.thinking = `${block.thinking}\n\n> ⚠️ *[AetherOS 智能熔断]* 检测到模型在思考过程中陷入死循环，已自动熔断截停。`;
 								}
 								return {
 									...current,
@@ -1086,29 +1652,131 @@ export function App() {
 						: current,
 				);
 			}
-			setConversation((current) => {
-				if (!current || current.instance.id !== payload.instanceId) return current;
-				const messages = mergeConversationMessage(current.messages, incoming);
-				const isAsstEnd = eventType === "message_end" && incoming.role === "assistant";
-				return {
-					...current,
-					state: {
-						...current.state,
-						isStreaming: isAsstEnd
-							? false
-							: eventType === "message_start"
-								? true
-								: Boolean(current.state?.isStreaming),
-						messageCount: messages.length,
-					},
-					messages,
-				};
-			});
+		setConversation((current) => {
+			if (!current || current.instance.id !== payload.instanceId) return current;
+			const messages = mergeConversationMessage(current.messages, incoming, eventType === "message_end");
+			// The tool's result has landed, so its settled card has served its
+			// purpose — retire it now instead of waiting out the grace period.
+			if (incoming.role === "toolResult" && incoming.toolCallId) {
+				setSettledTools((current) =>
+					current.filter((tool) => tool.toolCallId !== incoming.toolCallId),
+				);
+			}
+			return {
+				...current,
+				state: {
+					...current.state,
+					isStreaming: eventType === "message_start" ? true : Boolean(current.state?.isStreaming),
+					messageCount: messages.length,
+				},
+				messages,
+			};
+		});
 		});
 		return () => {
 			disposed = true;
+			window.clearInterval(recoveryTimer);
 			unlisten();
 		};
+	}, []);
+	// Safety net: a pending confirmation must never block a turn invisibly, so the
+	// renderer polls the daemon even though the daemon also pushes the event.
+	useEffect(() => {
+		if (!desktopApi.isNative) return;
+		let disposed = false;
+		const poll = async () => {
+			try {
+				const result = await desktopApi.listPendingApprovals(selectedInstanceIdRef.current ?? undefined);
+				if (disposed || !Array.isArray(result?.approvals)) return;
+				const incoming = result.approvals.flatMap((approval) => {
+					const expiresAt = Date.parse(approval.expiresAt);
+					if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return [];
+					return [{
+						requestId: approval.requestId,
+						sessionId: approval.sessionId,
+						toolName: approval.toolName,
+						prompt: approval.prompt,
+						reasons: Array.isArray(approval.reasons) ? approval.reasons.filter((reason): reason is string => typeof reason === "string") : [],
+						arguments: approval.arguments,
+						riskScore: typeof approval.riskScore === "number" ? approval.riskScore : 0,
+						allowRemember: approval.allowRemember !== false,
+						expiresAt,
+					}];
+				});
+				setJevConfirmations((current) => mergePendingApprovals(current, incoming));
+			} catch {
+				// The daemon may be mid-restart; the next tick retries.
+			}
+			// `ask_user` and extension dialogs block the turn the same way, and their event can
+			// be missed too, so they are recovered (and pruned once closed) through the same poll.
+			try {
+				const requestedScope = selectedInstanceIdRef.current ?? undefined;
+				const pendingUi = await desktopApi.listPendingUiRequests(requestedScope);
+				if (disposed || !Array.isArray(pendingUi?.requests)) return;
+				const recovered = pendingUi.requests.flatMap(({ sessionId: owner, event }) => {
+					const request = blockingConversationUiRequest(event);
+					return request ? [{ instanceId: owner, request }] : [];
+				});
+				const recoveredIds = new Set(recovered.map((item) => item.request.id));
+				setPendingConversationUiRequests((current) => {
+					const next = current.filter((pending) => {
+						if (requestedScope && pending.instanceId !== requestedScope) return true;
+						return recoveredIds.has(pending.request.id);
+					});
+					for (const item of recovered) {
+						if (next.some((pending) => pending.request.id === item.request.id)) continue;
+						next.push(item);
+					}
+					const unchanged =
+						next.length === current.length &&
+						next.every((item, index) => item.request.id === current[index]?.request.id);
+					return unchanged ? current : next;
+				});
+			} catch {
+				// Ignored: the event path may still deliver it.
+			}
+		};
+		void poll();
+		const timer = window.setInterval(poll, 3000);
+		return () => { disposed = true; window.clearInterval(timer); };
+	}, []);
+
+	useEffect(() => {
+		if (jevConfirmations.length === 0) return;
+		const interval = setInterval(() => {
+			const now = Date.now();
+			setJevConfirmations((current) => {
+				const active = current.filter((request) => request.expiresAt > now);
+				return active.length === current.length ? current : active;
+			});
+		}, 1000);
+		return () => clearInterval(interval);
+	}, [jevConfirmations.length]);
+	// Retire settled tools once their grace period passed. The result message
+	// normally arrives first and removes them earlier; this is the backstop for
+	// a tool that ended without a result message ever showing up.
+	useEffect(() => {
+		if (settledTools.length === 0) return;
+		const interval = setInterval(() => {
+			const now = Date.now();
+			setSettledTools((current) => {
+				const active = current.filter((tool) => now - tool.settledAt < SETTLED_TOOL_TTL_MS);
+				return active.length === current.length ? current : active;
+			});
+		}, 500);
+		return () => clearInterval(interval);
+	}, [settledTools.length]);
+	const respondToJevConfirmation = useCallback(async (request: (typeof jevConfirmations)[number], approved: boolean, remember = false) => {
+		setRespondingJevConfirmation(request.requestId);
+		try {
+			const response = await desktopApi.jevRespondConfirmation(request.sessionId, request.requestId, approved, remember);
+			setJevConfirmations((current) => current.filter((item) => item.requestId !== request.requestId));
+			if (!response.accepted) setError("确认请求已过期或 Agent 已停止；该操作没有执行。");
+		} catch (caught) {
+			setError(caught instanceof Error ? caught.message : String(caught));
+		} finally {
+			setRespondingJevConfirmation(undefined);
+		}
 	}, []);
 
 	// Inactivity Watchdog. A quiet stream is NOT proof the run ended: a model can
@@ -1117,69 +1785,97 @@ export function App() {
 	// recovering — otherwise the UI declares "stopped" while the agent is working.
 	useEffect(() => {
 		const QUIET_MS = 30_000;
-		// How long the daemon may go without answering ANY request before we treat
-		// it as dead. This bounds the "still running" lie to tens of seconds instead
-		// of hours, and it is cause-agnostic: freeze, crash, OOM, or kill all look
-		// the same from here — no successful contact.
-		const DAEMON_SILENCE_MS = 20_000;
 		const interval = setInterval(() => {
 			const activeId = selectedInstanceIdRef.current ?? selectedInstanceId;
 			if (!activeId) return;
 
-			const hasRunningTools = runningTools.length > 0;
-			const isMarkedStreaming = streamingInstances.has(activeId) || Boolean(conversation?.state?.isStreaming);
-			if (!isMarkedStreaming && !hasRunningTools) return;
-
 			const now = Date.now();
-
-			// Liveness first. Previously this returned early whenever a tool was
-			// marked running or a message was being sent, so a wedged daemon could
-			// keep the UI "executing" forever. Prove the daemon is alive instead of
-			// trusting the in-memory flags.
-			if (now - lastDaemonContactRef.current > DAEMON_SILENCE_MS) {
-				delete lastStreamActivityRef.current[activeId];
-				setStreamingInstances((prev) => {
-					const remaining = new Set(prev);
-					remaining.delete(activeId);
-					return remaining;
-				});
-				clearRunningTools();
-				setTurnProgress(undefined);
-				setError("与 daemon 的连接已中断（进程可能已崩溃或卡死），本次运行已标记为中断。");
-				setSnapshot((current) => ({ ...current, daemonRunning: false }));
-				return;
-			}
+			const hasRunningTools = runningTools.length > 0;
+			const pendingStartedAt = optimisticMessage?.instanceId === activeId
+				? optimisticMessage.message.timestamp
+				: undefined;
+			const hasStaleSendBusy = busy === "send-message" && pendingStartedAt !== undefined &&
+				now - pendingStartedAt > QUIET_MS;
+			const hasActiveProgress = Boolean(
+				turnProgress &&
+				turnProgress.instanceId === activeId &&
+				turnProgress.stage !== "settled" &&
+				turnProgress.stage !== "error",
+			);
+			const isMarkedStreaming = streamingInstances.has(activeId) ||
+				dispatchingInstances.has(activeId) ||
+				Boolean(conversation?.state?.isStreaming) ||
+				hasActiveProgress ||
+				hasStaleSendBusy;
+			if (!isMarkedStreaming && !hasRunningTools) return;
 
 			// Otherwise ask the daemon (which owns the real run state): a quiet
 			// stream is not proof the run ended — a model or a tool can stay silent
 			// for a long time while still working.
-			const lastActivity = lastStreamActivityRef.current[activeId];
+			const lastActivity = lastStreamActivityRef.current[activeId] ?? pendingStartedAt;
 			if (lastActivity && now - lastActivity <= QUIET_MS) return;
 
 			// Re-arm first so overlapping ticks cannot pile up requests.
 			lastStreamActivityRef.current[activeId] = now;
+			const readVersion = beginConversationRead(conversationReadVersionsRef, activeId);
 			void desktopApi
 				.getConversation(activeId)
 				.then((next) => {
+					if (!isLatestConversationRead(conversationReadVersionsRef, activeId, readVersion)) return;
+					if (
+						resyncPendingInstancesRef.current.has(activeId) &&
+						typeof next.state?.isDispatching !== "boolean"
+					) return;
+					resyncPendingInstancesRef.current.delete(activeId);
+					reconcileDispatchingFromSnapshot(activeId, next.state?.isDispatching);
 					const isAliveAndStreaming = Boolean(next?.state?.isStreaming && next?.instance?.status !== "stopped");
 					if (isAliveAndStreaming) return; // still running — leave the UI alone
-					delete lastStreamActivityRef.current[activeId];
-					setStreamingInstances((prev) => {
-						const remaining = new Set(prev);
-						remaining.delete(activeId);
-						return remaining;
-					});
-					clearRunningTools();
-					setTurnProgress(undefined);
-					setConversation((curr) =>
-						curr?.instance?.id === activeId ? { ...next, state: { ...next.state, isStreaming: false } } : curr,
-					);
+					settleLocalTurn(activeId, next);
 				})
 				.catch(() => {});
 		}, 1500);
 
 		return () => clearInterval(interval);
-	}, [streamingInstances, conversation, runningTools.length, busy, selectedInstanceId, clearRunningTools]);
+	}, [streamingInstances, dispatchingInstances, conversation, runningTools.length, busy, optimisticMessage, selectedInstanceId, turnProgress, clearRunningTools, settleLocalTurn]);
+
+	// A settlement event can be lost (daemon restart, dropped socket, aborted turn),
+	// and the quiet-time watchdog above only reconciles the selected instance. Sweep
+	// every instance the UI still marks as running and let the daemon settle it.
+	useEffect(() => {
+		const activeProgressInstanceId =
+			turnProgress && turnProgress.stage !== "settled" && turnProgress.stage !== "error"
+				? turnProgress.instanceId
+				: undefined;
+		if (streamingInstances.size === 0 && dispatchingInstances.size === 0 && !activeProgressInstanceId) return;
+		let disposed = false;
+		const misses = new Map<string, number>();
+		const sweep = async () => {
+			const candidates = new Set([
+				...streamingInstancesRef.current,
+				...dispatchingInstancesRef.current,
+				...(activeProgressInstanceId ? [activeProgressInstanceId] : []),
+			]);
+			for (const instanceId of candidates) {
+				if (disposed) return;
+				try {
+					const next = await desktopApi.getConversation(instanceId);
+					if (disposed) return;
+					const streak = reconcileStaleTurnStreak(misses.get(instanceId), Boolean(next.state?.isStreaming));
+					if (!streak.settle) {
+						if (streak.misses === 0) misses.delete(instanceId);
+						else misses.set(instanceId, streak.misses);
+						continue;
+					}
+					misses.delete(instanceId);
+					settleLocalTurn(instanceId, next);
+				} catch {
+					// The daemon may be restarting; the next sweep retries.
+				}
+			}
+		};
+		const timer = window.setInterval(() => { void sweep(); }, 4000);
+		return () => { disposed = true; window.clearInterval(timer); };
+	}, [streamingInstances, dispatchingInstances, turnProgress, settleLocalTurn]);
 
 	useEffect(() => {
 		if (!activeConversationUiRequest) return;
@@ -1197,15 +1893,14 @@ export function App() {
 		let disposed = false;
 		void desktopApi
 			.watchConversation(selectedInstanceId)
-			.then(() => {
+			.then((connected) => {
 				if (!disposed) {
-					setStreamConnectedInstanceId(selectedInstanceId);
+					setStreamConnectedInstanceId(connected ? selectedInstanceId : undefined);
 				}
 			})
 			.catch((caught: unknown) => {
 				if (!disposed) {
 					setStreamConnectedInstanceId((current) => (current === selectedInstanceId ? undefined : current));
-					clearRunningTools(selectedInstanceId);
 					setError(caught instanceof Error ? caught.message : String(caught));
 				}
 			});
@@ -1213,6 +1908,8 @@ export function App() {
 			disposed = true;
 			setStreamConnectedInstanceId((current) => (current === selectedInstanceId ? undefined : current));
 			clearRunningTools(selectedInstanceId);
+			// This effect owns the daemon subscription. The conversation polling
+			// effect reruns for stream-state changes and must never unsubscribe it.
 			void desktopApi.stopWatchingConversation(selectedInstanceId);
 		};
 	}, [selectedInstanceId]);
@@ -1239,44 +1936,139 @@ export function App() {
 			})();
 		if (cached) {
 			conversationCacheRef.current[instanceId] = cached;
+			if (cached.lastEntryId) entryCursorRef.current[instanceId] = cached.lastEntryId;
 			setConversation(cached);
 		}
 		const poll = async () => {
 			let delay = 4_000;
+			const readVersion = beginConversationRead(conversationReadVersionsRef, instanceId);
+			const requestedCursor = entryCursorRef.current[instanceId];
 			try {
-				const next = await desktopApi.getConversation(instanceId);
-				conversationCacheRef.current[instanceId] = next;
+				const next = await desktopApi.getConversation(instanceId, requestedCursor);
+				if (!isLatestConversationRead(conversationReadVersionsRef, instanceId, readVersion)) {
+					if (!disposed) timer = window.setTimeout(poll, 0);
+					return;
+				}
+				if (
+					resyncPendingInstancesRef.current.has(instanceId) &&
+					typeof next.state?.isDispatching !== "boolean"
+				) {
+					delay = 1_000;
+					return;
+				}
+				resyncPendingInstancesRef.current.delete(instanceId);
+				if (next.lastEntryId) entryCursorRef.current[instanceId] = next.lastEntryId;
 				const pending = optimisticMessage?.instanceId === instanceId ? optimisticMessage : undefined;
-				const messageAccepted = pending
+				const cursorFallback = Boolean(requestedCursor && !next.incremental);
+				const knownEntryIds = new Set(
+					cursorFallback
+						? (conversationCacheRef.current[instanceId]?.messages ?? [])
+							.map((message) => message.entryId)
+							.filter((id): id is string => Boolean(id))
+						: [],
+				);
+				const knownMessages = cursorFallback
+					? conversationCacheRef.current[instanceId]?.messages ?? []
+					: [];
+				const pendingMessages = next.incremental
 					? next.messages
-							.slice(pending.baselineMessageCount)
-							.some(
-								(message) =>
-									message.role === "user" &&
-									conversationContentMatches(message.content, pending.message.content),
-							)
+					: cursorFallback
+						? next.messages
+						: next.messages.slice(pending?.baselineMessageCount ?? 0);
+				const messageAccepted = pending
+					? hasNewMatchingUserMessage(
+						pendingMessages,
+						pending.message.content,
+						knownEntryIds,
+						conversationContentMatches,
+						knownMessages,
+						pending.message.timestamp,
+					)
 					: false;
 				const streamConnected = streamConnectedInstanceId === instanceId;
-				delay = (pending && !messageAccepted) || (next.state?.isStreaming && !streamConnected) ? 250 : 15_000;
+				const settledSinceLastStart = settledTurnInstancesRef.current.has(instanceId);
+				const serverStreaming = Boolean(next.state?.isStreaming) && !settledSinceLastStart;
+				delay = (pending && !messageAccepted) || (serverStreaming && !streamConnected) ? 250 : 15_000;
 				if (!disposed) {
+					reconcileDispatchingFromSnapshot(instanceId, settledSinceLastStart ? false : next.state?.isDispatching);
 					const isServerStopped = next.instance?.status === "stopped";
-					const isActivelyStreaming = !isServerStopped && Boolean(
-						streamingInstances.has(instanceId) ||
-						Boolean(next.state?.isStreaming),
-					);
+					if (settledSinceLastStart && next.state?.isStreaming) {
+						next.state = { ...next.state, isStreaming: false };
+					}
+					const isActivelyStreaming = shouldShowConversationStreaming({
+						serverStreaming,
+						serverStopped: isServerStopped,
+						locallyStreaming: streamingInstances.has(instanceId) ||
+							dispatchingInstances.has(instanceId) ||
+							resyncPendingInstancesRef.current.has(instanceId),
+						awaitingSubmission: Boolean(pending && !messageAccepted),
+						settledSinceLastStart,
+					});
+					if (isServerStopped || !isActivelyStreaming) {
+						next.messages = settleInterruptedToolCalls(next.messages);
+					}
+					// An incremental reply is a fragment; caching it would truncate the
+					// conversation on the next mount.
+					if (!next.incremental) conversationCacheRef.current[instanceId] = next;
 					setConversation((current) => {
+						if (!isLatestConversationRead(conversationReadVersionsRef, instanceId, readVersion)) return current;
+						if (next.replaced && current && current.instance.id === next.instance.id) {
+							const messages = replaceConversationMessages(
+								current.messages,
+								next.messages,
+								Boolean(next.state?.isStreaming),
+							);
+							return {
+								...next,
+								state: { ...next.state, isStreaming: isActivelyStreaming },
+								messages: isActivelyStreaming ? messages : settleInterruptedToolCalls(messages),
+							};
+						}
+						if (next.incremental && current && current.instance.id === next.instance.id) {
+							return {
+								...next,
+								state: { ...next.state, isStreaming: isActivelyStreaming },
+								messages: isActivelyStreaming
+									? mergeIncrementalConversationMessages(
+										current.messages,
+										next.messages,
+										Boolean(next.state?.isStreaming),
+									)
+									: settleInterruptedToolCalls(mergeIncrementalConversationMessages(
+										current.messages,
+										next.messages,
+										Boolean(next.state?.isStreaming),
+									)),
+							};
+						}
+						if (requestedCursor && current && current.instance.id === next.instance.id) {
+							const messages = mergeConversationResyncMessages(
+								current.messages,
+								next.messages,
+								Boolean(next.state?.isStreaming),
+							);
+							const reconciled = {
+								...next,
+								state: { ...next.state, isStreaming: isActivelyStreaming },
+								messages: isActivelyStreaming ? messages : settleInterruptedToolCalls(messages),
+							};
+							return reconciled;
+						}
 						if (!current || current.instance.id !== next.instance.id) {
 							return isServerStopped ? { ...next, state: { ...next.state, isStreaming: false } } : next;
 						}
 						if (isActivelyStreaming) {
 							if (current.messages.length > next.messages.length) {
+								// Only carry forward volatile live/unpersisted messages during
+								// streaming; never resurrect superseded journaled entries that
+								// disappeared after a branch rollback/retry.
+								const volatileTail = current.messages
+									.slice(next.messages.length)
+									.filter((message) => !message.entryId || message.entryId.startsWith(LIVE_STREAM_ENTRY_PREFIX));
 								return {
 									...next,
 									state: { ...next.state, isStreaming: true },
-									messages: [
-										...next.messages,
-										...current.messages.slice(next.messages.length),
-									],
+									messages: volatileTail.length > 0 ? [...next.messages, ...volatileTail] : next.messages,
 								};
 							}
 							const lastCurrent = current.messages[current.messages.length - 1];
@@ -1306,6 +2098,7 @@ export function App() {
 						// return current to preserve object identity and completely prevent React re-rendering!
 						if (
 							current.messages.length === next.messages.length &&
+							!hasToolCallStateChanged(current.messages, next.messages) &&
 							current.state?.sessionName === targetState?.sessionName &&
 							current.state?.isStreaming === targetState?.isStreaming &&
 							current.instance.status === next.instance.status
@@ -1329,19 +2122,25 @@ export function App() {
 								return nextSet;
 							});
 						}
+						if (isServerStopped || next.state?.isDispatching !== true) {
+							setDispatchingInstances((prev) => {
+								if (!prev.has(instanceId)) return prev;
+								const nextSet = new Set(prev);
+								nextSet.delete(instanceId);
+								return nextSet;
+							});
+						}
 						clearRunningTools(instanceId);
+						setTurnProgress((current) => current?.instanceId === instanceId ? undefined : current);
 						setOptimisticMessage((current) =>
 							current?.instanceId === instanceId || !current?.instanceId ? undefined : current,
 						);
-						next.messages = next.messages.map((m) => {
-							if (!m.toolCalls?.some((tc) => tc.status === "running")) return m;
-							return {
-								...m,
-								toolCalls: m.toolCalls.map((tc) =>
-									tc.status === "running" ? { ...tc, status: "error", result: "Stream closed abruptly before tool finished." } : tc
-								),
-							};
-						});
+						if (isServerStopped) {
+							setPendingConversationUiRequests((current) => {
+								const filtered = current.filter((item) => item.instanceId !== instanceId);
+								return filtered.length === current.length ? current : filtered;
+							});
+						}
 					}
 					if (messageAccepted) {
 						setOptimisticMessage((current) => (current === pending ? undefined : current));
@@ -1354,7 +2153,10 @@ export function App() {
 				}
 			} catch (caught) {
 				const msg = caught instanceof Error ? caught.message : String(caught);
-				if (!disposed) {
+				if (
+					!disposed &&
+					isLatestConversationRead(conversationReadVersionsRef, instanceId, readVersion)
+				) {
 					// Dead instance: stop polling and drop selection so we don't spam Unknown instance
 					if (/Unknown instance|对话已失效|已删除/i.test(msg)) {
 						setConversation(undefined);
@@ -1375,9 +2177,6 @@ export function App() {
 		return () => {
 			disposed = true;
 			if (timer !== undefined) window.clearTimeout(timer);
-			if (instanceId) {
-				void desktopApi.stopConversationStream(instanceId).catch(() => {});
-			}
 		};
 	}, [selectedInstanceId, optimisticMessage, streamConnectedInstanceId, streamingInstances]);
 
@@ -1419,8 +2218,12 @@ export function App() {
 				.then(setVisionFallback)
 				.catch(() => undefined);
 		};
-		window.addEventListener("openpi:model-providers-changed", handleModelProvidersChanged);
-		return () => window.removeEventListener("openpi:model-providers-changed", handleModelProvidersChanged);
+		window.addEventListener("aether:model-providers-changed", handleModelProvidersChanged);
+		window.addEventListener("aether:app-settings-changed", handleModelProvidersChanged);
+		return () => {
+			window.removeEventListener("aether:model-providers-changed", handleModelProvidersChanged);
+			window.removeEventListener("aether:app-settings-changed", handleModelProvidersChanged);
+		};
 	}, [loadConversationModels]);
 
 	useEffect(() => {
@@ -1430,28 +2233,27 @@ export function App() {
 			.catch(() => undefined);
 	}, []);
 
-	const loadCapabilities = useCallback(async (instanceId: string, reload = false): Promise<void> => {
+	const loadCapabilities = useCallback(async (instanceId?: string, reload = false): Promise<void> => {
 		setLoadingCapabilities(true);
 		setError(undefined);
 		try {
 			const next = reload
 				? await desktopApi.reloadConversationCapabilities(instanceId)
 				: await desktopApi.getConversationCapabilities(instanceId);
-			if (selectedInstanceIdRef.current === instanceId) setCapabilities(next);
+			if ((selectedInstanceIdRef.current ?? undefined) === instanceId) setCapabilities(next);
 		} catch (caught) {
 			setError(caught instanceof Error ? caught.message : String(caught));
 		} finally {
-			if (selectedInstanceIdRef.current === instanceId) setLoadingCapabilities(false);
+			if ((selectedInstanceIdRef.current ?? undefined) === instanceId) setLoadingCapabilities(false);
 		}
 	}, []);
 
 	useEffect(() => {
-		setCapabilities(undefined);
-		if (!selectedInstanceId || view !== "capabilities") {
+		if (view !== "capabilities") {
 			setLoadingCapabilities(false);
 			return;
 		}
-		void loadCapabilities(selectedInstanceId);
+		void loadCapabilities(selectedInstanceId ?? undefined);
 	}, [selectedInstanceId, view, loadCapabilities]);
 
 	const tasks = useMemo(() => {
@@ -1474,6 +2276,10 @@ export function App() {
 	const conversationList = useMemo(() => {
 		const normalized = chatQuery.trim().toLowerCase();
 		const filtered = snapshot.instances.filter((instance) => {
+			// 群聊成员和 swarm 临时子代理会话只服务内部协同，不混进用户项目或普通会话列表。
+			if (instance.id.startsWith("crew-session-")) return false;
+			if (instance.label?.startsWith("swarm · ")) return false;
+			if (instance.cwd?.replaceAll("\\", "/").includes("/swarm/worktrees/")) return false;
 			return (
 				!normalized ||
 				`${instanceTitle(instance, conversationTitles[instance.id])} ${instance.cwd}`
@@ -1528,29 +2334,15 @@ export function App() {
 	const operationView =
 		view === "memory" || view === "intelligence" || view === "daemon" || view === "git";
 
-	const loadGitStatus = useCallback(
-		async (cwd?: string) => {
-			const targetCwd = cwd ?? selectedWorkspace;
-			if (!targetCwd) {
-				setGitStatus(null);
-				return;
-			}
-			setGitLoading(true);
-			try {
-				const res = await desktopApi.getGitStatus(targetCwd);
-				setGitStatus(res);
-			} catch {
-				setGitStatus(null);
-			} finally {
-				setGitLoading(false);
-			}
-		},
-		[selectedWorkspace],
-	);
-
+	const { gitStatus, gitLoading, loadGitStatus } = useGitStatus(selectedWorkspace ?? setup.workspace);
 	useEffect(() => {
-		void loadGitStatus();
-	}, [loadGitStatus]);
+		setAgentOSLiveSession({
+			instanceId: selectedInstanceId ?? undefined,
+			workspace: selectedWorkspace ?? setup.workspace,
+			isStreaming: Boolean(selectedInstanceId && isStreaming),
+			runningTools: selectedInstanceId ? visibleTools : [],
+		});
+	}, [selectedInstanceId, selectedWorkspace, setup.workspace, isStreaming, visibleTools]);
 
 	useEffect(() => {
 		if (!selectedWorkspace) {
@@ -1656,7 +2448,8 @@ export function App() {
 		setBusy(key);
 		setError(undefined);
 		try {
-			await action();
+		const result = await action();
+		if (!isSuccessfulActionResult(result)) throw new Error("操作返回失败");
 			await refresh();
 			return true;
 		} catch (caught) {
@@ -1671,13 +2464,17 @@ export function App() {
 		setBusy("new-conversation");
 		setError(undefined);
 		try {
-			let workspace =
-				mode === "code"
-					? (requestedWorkspace ?? selectedWorkspace ?? codeWorkspace ?? setup.workspace)
-					: requestedWorkspace;
-			if (mode === "code" && !workspace) {
-				workspace = await desktopApi.selectWorkspace(codeWorkspace ?? selectedWorkspace ?? setup.workspace);
-				if (!workspace) return;
+			// Strict workspace boundary:
+			// - Project sessions (`code`) MUST explicitly bind to a chosen project directory.
+			// - General chats (`work` / `personal`) MUST NOT inherit any previous project's cwd;
+			//   leaving `cwd` undefined lets the daemon place them in the dedicated chat directory.
+			let workspace: string | undefined;
+			if (mode === "code") {
+				workspace = requestedWorkspace ?? (selectedAgentInstance?.mode === "code" ? selectedAgentInstance.cwd : codeWorkspace);
+				if (!workspace) {
+					workspace = await desktopApi.selectWorkspace(codeWorkspace);
+					if (!workspace) return;
+				}
 			}
 			const instance = await desktopApi.createConversation({ mode, cwd: workspace });
 			setPreferredMode(mode);
@@ -1715,18 +2512,82 @@ export function App() {
 		}
 	}
 
+	async function forkConversationFromPoint(options: {
+		upToEntryId?: string;
+		excludeTarget?: boolean;
+		initialPrompt?: string;
+		images?: ImageContent[];
+	}): Promise<void> {
+		const sourceId = selectedInstanceIdRef.current ?? selectedInstanceId;
+		if (!sourceId) return;
+		setBusy("new-conversation");
+		setError(undefined);
+		try {
+			const forked = await desktopApi.forkConversation({
+				sourceInstanceId: sourceId,
+				upToEntryId: options.upToEntryId,
+				excludeTarget: options.excludeTarget,
+			});
+			selectedInstanceIdRef.current = forked.id;
+			setSelectedInstanceId(forked.id);
+			setConversation(undefined);
+			setOptimisticMessage(undefined);
+			setView("chat");
+			if (forked.label) {
+				setConversationTitles((current) => ({ ...current, [forked.id]: forked.label! }));
+			}
+			setSnapshot((current) => ({
+				...current,
+				daemonRunning: true,
+				instances: [
+					{
+						id: forked.id,
+						status: "online",
+						mode: forked.mode,
+						cwd: forked.cwd,
+						label: forked.label,
+						sessionId: forked.sessionId,
+						sessionFile: forked.sessionFile,
+						createdAt: forked.createdAt,
+						lastSeenAt: forked.lastSeenAt,
+					},
+					...current.instances.filter((entry) => entry.id !== forked.id),
+				],
+			}));
+			const loaded = await desktopApi.getConversation(forked.id).catch(() => undefined);
+			if (loaded && selectedInstanceIdRef.current === forked.id) {
+				setConversation(loaded);
+			}
+			setBusy(undefined);
+			if (options.initialPrompt?.trim() || (options.images && options.images.length > 0)) {
+				await sendMessage(options.initialPrompt ?? "", options.images ?? [], [], forked.id);
+			} else {
+				window.setTimeout(() => {
+					void refresh().catch(() => undefined);
+				}, 300);
+			}
+		} catch (caught) {
+			setError(caught instanceof Error ? caught.message : String(caught));
+			setBusy(undefined);
+		}
+	}
+
 	async function sendMessage(
 		message: string,
 		images: ImageContent[],
 		documents: DocumentAttachment[] = [],
+		targetInstanceId = selectedInstanceId,
 	): Promise<void> {
 		setTurnMeta(undefined);
 		setBusy("send-message");
 		setError(undefined);
+		if (targetInstanceId) settledTurnInstancesRef.current.delete(targetInstanceId);
 		const prompt = messageWithDocuments(message, documents);
-		const selectedConversation = conversation?.instance?.id === selectedInstanceId ? conversation : undefined;
+		const selectedConversation = conversation?.instance?.id === targetInstanceId ? conversation : undefined;
+		const retryCandidate = targetInstanceId ? ambiguousSendRetriesRef.current[targetInstanceId] : undefined;
 		const pending: OptimisticUserMessage = {
-			instanceId: selectedInstanceId,
+			instanceId: targetInstanceId,
+			submissionId: reusableSubmissionId(retryCandidate, prompt, images) ?? crypto.randomUUID(),
 			baselineMessageCount: selectedConversation?.messages.length ?? 0,
 			message: {
 				role: "user",
@@ -1734,23 +2595,29 @@ export function App() {
 				timestamp: Date.now(),
 			},
 		};
+		sendStopGateRef.current.begin(pending.submissionId, targetInstanceId);
 		setOptimisticMessage(pending);
-		setTurnProgress(submittedTurnProgress(selectedInstanceId ?? "pending"));
-		let instanceId = selectedInstanceId;
+		setTurnProgress(submittedTurnProgress(targetInstanceId ?? "pending"));
+		let instanceId = targetInstanceId;
 		try {
 			if (!instanceId) {
 				const newMode = appMode === "code" ? "code" : appMode === "personal" ? "personal" : "work";
 				let workspace =
 					newMode === "code"
-						? (codeWorkspace ?? selectedWorkspace ?? setup.workspace)
+						? (selectedAgentInstance?.mode === "code" ? selectedAgentInstance.cwd : codeWorkspace)
 						: undefined;
 				if (newMode === "code" && !workspace) {
-					workspace = await desktopApi.selectWorkspace(setup.workspace);
+					workspace = await desktopApi.selectWorkspace(codeWorkspace);
 					if (!workspace) throw new Error("请选择一个项目后再发送。");
 					setCodeWorkspace(workspace);
 				}
+				if (sendStopGateRef.current.isRequested(pending.submissionId)) {
+					throw new Error("发送已停止，草稿已保留。");
+				}
 				const instance = await desktopApi.createConversation({ mode: newMode, cwd: workspace });
 				instanceId = instance.id;
+				settledTurnInstancesRef.current.delete(instance.id);
+				sendStopGateRef.current.attach(pending.submissionId, instance.id);
 				selectedInstanceIdRef.current = instance.id;
 				setSnapshot((current) => ({
 					...current,
@@ -1801,13 +2668,63 @@ export function App() {
 				}));
 			}
 			if (desktopApi.isNative) {
-				await desktopApi.watchConversation(activeInstanceId);
-				setStreamConnectedInstanceId(activeInstanceId);
+				const connected = await desktopApi.watchConversation(activeInstanceId);
+				setStreamConnectedInstanceId(connected ? activeInstanceId : undefined);
+			}
+			// Stop may have arrived while creating the session or subscribing to its
+			// event stream. Do not admit a prompt after that request has completed.
+			if (sendStopGateRef.current.isRequested(pending.submissionId)) {
+				throw new Error("发送已停止，草稿已保留。");
 			}
 			lastStreamActivityRef.current[activeInstanceId] = Date.now();
 			setStreamingInstances((prev) => new Set(prev).add(activeInstanceId));
-			await desktopApi.sendMessage(activeInstanceId, prompt, images, sessionName);
+			const reply = await desktopApi.sendMessage(
+				activeInstanceId,
+				prompt,
+				images,
+				pending.submissionId,
+				sessionName,
+			);
+			const stopRequestedDuringSend = sendStopGateRef.current.consume(pending.submissionId);
+			delete ambiguousSendRetriesRef.current[activeInstanceId];
+			// Admission refused after repeated crash repairs. Do not leave the
+			// optimistic message looking like a successful send.
+			if (reply && typeof reply === "object" && reply.status === "restart_limited") {
+				throw new Error(reply.error ?? "连续启动失败，已停止自动重试；可手动强制继续。");
+			}
+			if (reply && typeof reply === "object" && ["failed", "cancelled", "interrupted"].includes(String(reply.status))) {
+				throw new Error(reply.error ?? (reply.status === "interrupted" ? "这条消息在守护进程重启时中断了，请确认对话记录后重新发送。" : "这条消息未能完成。"));
+			}
+			if (stopRequestedDuringSend) {
+				// The first abort can beat prompt admission on the daemon socket. Follow
+				// the successful admission with another abort so Stop cannot lose that race.
+				try {
+					await desktopApi.abortConversation(activeInstanceId, "user_action");
+				} catch (caught) {
+					setError(`停止请求尚未确认：${caught instanceof Error ? caught.message : String(caught)}`);
+					const readVersion = beginConversationRead(conversationReadVersionsRef, activeInstanceId);
+					void desktopApi.getConversation(activeInstanceId).then((next) => {
+						if (!isLatestConversationRead(conversationReadVersionsRef, activeInstanceId, readVersion)) return;
+						if (selectedInstanceIdRef.current === activeInstanceId) setConversation(next);
+						setStreamingInstances((current) => {
+							const updated = new Set(current);
+							if (next.state?.isStreaming && next.instance?.status !== "stopped") updated.add(activeInstanceId);
+							else updated.delete(activeInstanceId);
+							return updated;
+						});
+					}).catch(() => {});
+				}
+			}
 		} catch (caught) {
+			const stopRequestedDuringFailure = sendStopGateRef.current.consume(pending.submissionId);
+			let stopError: string | undefined;
+			if (stopRequestedDuringFailure && instanceId) {
+				try {
+					await desktopApi.abortConversation(instanceId, "user_action");
+				} catch (abortError) {
+					stopError = abortError instanceof Error ? abortError.message : String(abortError);
+				}
+			}
 			if (instanceId) {
 				const targetId = instanceId;
 				setStreamingInstances((prev) => {
@@ -1822,36 +2739,346 @@ export function App() {
 				current === pending || current?.message === pending.message ? undefined : current,
 			);
 			const messageText = caught instanceof Error ? caught.message : String(caught);
-			if (/已停止|aborted|abort/i.test(messageText)) return;
-			setError(messageText);
+			if (
+				instanceId &&
+				!stopRequestedDuringFailure &&
+				shouldRetryIpcCall("send_message", { submissionId: pending.submissionId }, messageText)
+			) {
+				const retryInstanceId = instanceId;
+				const retry = {
+					submissionId: pending.submissionId,
+					prompt,
+					images,
+					expiresAt: Date.now() + 5 * 60_000,
+				};
+				ambiguousSendRetriesRef.current[retryInstanceId] = retry;
+				window.setTimeout(() => {
+					if (ambiguousSendRetriesRef.current[retryInstanceId]?.submissionId === retry.submissionId) {
+						delete ambiguousSendRetriesRef.current[retryInstanceId];
+					}
+				}, 5 * 60_000);
+			} else if (instanceId) {
+				delete ambiguousSendRetriesRef.current[instanceId];
+			}
+			if (stopError) setError(`发送结果不确定，停止请求也未确认：${stopError}`);
+			else if (!stopRequestedDuringFailure && !/已停止|aborted|abort/i.test(messageText)) setError(messageText);
 			throw caught;
 		} finally {
+			sendStopGateRef.current.finish(pending.submissionId);
 			setBusy(undefined);
 		}
 	}
 
-	async function steerMessage(message: string, images: ImageContent[] = []): Promise<void> {
+	async function retryLastTurn(targetEntryId?: string): Promise<void> {
 		const instanceId = selectedInstanceIdRef.current ?? selectedInstanceId;
 		if (!instanceId) return;
+		if (streamingInstances.has(instanceId) || dispatchingInstances.has(instanceId)) return;
+		const rollbackConversation = conversation?.instance?.id === instanceId ? conversation : undefined;
+		const rollbackCursor = entryCursorRef.current[instanceId];
+		const rollbackCache = conversationCacheRef.current[instanceId];
+		const submissionId = crypto.randomUUID();
+		settledTurnInstancesRef.current.delete(instanceId);
+		setTurnMeta(undefined);
+		setBusy("send-message");
+		setError(undefined);
+		sendStopGateRef.current.begin(submissionId, instanceId);
+		clearRunningTools(instanceId);
+		setSettledTools([]);
+		liveStreamRef.current[instanceId] = { text: "" };
+		delete entryCursorRef.current[instanceId];
+		delete conversationCacheRef.current[instanceId];
+		setConversation((current) => {
+			if (!current || current.instance.id !== instanceId) return current;
+			const trimmed = trimMessagesAfterLastUser(current.messages);
+			return {
+				...current,
+				lastEntryId: trimmed[trimmed.length - 1]?.entryId,
+				state: { ...current.state, isStreaming: true, messageCount: trimmed.length },
+				messages: trimmed,
+			};
+		});
+		setTurnProgress(submittedTurnProgress(instanceId));
 		try {
-			await desktopApi.steerConversation(instanceId, message, images);
+			if (desktopApi.isNative) {
+				const connected = await desktopApi.watchConversation(instanceId);
+				setStreamConnectedInstanceId(connected ? instanceId : undefined);
+			}
+			if (sendStopGateRef.current.isRequested(submissionId)) {
+				throw new Error("重试已停止。");
+			}
+			lastStreamActivityRef.current[instanceId] = Date.now();
+			setStreamingInstances((prev) => new Set(prev).add(instanceId));
+			const journalTargetEntryId =
+				targetEntryId && !targetEntryId.startsWith(LIVE_STREAM_ENTRY_PREFIX)
+					? targetEntryId
+					: undefined;
+			const reply = await desktopApi.retryLastTurn({
+				instanceId,
+				submissionId,
+				...(journalTargetEntryId ? { targetEntryId: journalTargetEntryId } : {}),
+			});
+			const stopRequestedDuringRetry = sendStopGateRef.current.consume(submissionId);
+			if (reply && typeof reply === "object" && reply.status === "restart_limited") {
+				throw new Error(reply.error ?? "连续启动失败，已停止自动重试；可手动强制继续。");
+			}
+			if (reply && typeof reply === "object" && ["failed", "cancelled", "interrupted"].includes(String(reply.status))) {
+				throw new Error(reply.error ?? "重试未能完成。");
+			}
+			if (stopRequestedDuringRetry) {
+				try {
+					await desktopApi.abortConversation(instanceId, "user_action");
+				} catch (caught) {
+					setError(`停止请求尚未确认：${caught instanceof Error ? caught.message : String(caught)}`);
+					const readVersion = beginConversationRead(conversationReadVersionsRef, instanceId);
+					void desktopApi.getConversation(instanceId).then((next) => {
+						if (!isLatestConversationRead(conversationReadVersionsRef, instanceId, readVersion)) return;
+						if (selectedInstanceIdRef.current === instanceId) setConversation(next);
+						setStreamingInstances((current) => {
+							const updated = new Set(current);
+							if (next.state?.isStreaming && next.instance?.status !== "stopped") updated.add(instanceId);
+							else updated.delete(instanceId);
+							return updated;
+						});
+					}).catch(() => {});
+				}
+			}
 		} catch (caught) {
+			const stopRequestedDuringFailure = sendStopGateRef.current.consume(submissionId);
+			let stopError: string | undefined;
+			if (stopRequestedDuringFailure) {
+				try {
+					await desktopApi.abortConversation(instanceId, "user_action");
+				} catch (abortError) {
+					stopError = abortError instanceof Error ? abortError.message : String(abortError);
+				}
+			}
+			setStreamingInstances((prev) => {
+				const next = new Set(prev);
+				next.delete(instanceId);
+				return next;
+			});
+			clearRunningTools(instanceId);
+			setTurnProgress(undefined);
+			if (rollbackCursor !== undefined) entryCursorRef.current[instanceId] = rollbackCursor;
+			if (rollbackCache !== undefined) conversationCacheRef.current[instanceId] = rollbackCache;
+			if (rollbackConversation) {
+				setConversation((current) =>
+					current?.instance?.id === instanceId ? rollbackConversation : current,
+				);
+			}
 			const messageText = caught instanceof Error ? caught.message : String(caught);
-			setError(messageText);
+			if (stopError) setError(`重试结果不确定，停止请求也未确认：${stopError}`);
+			else if (!stopRequestedDuringFailure && !/已停止|aborted|abort/i.test(messageText)) setError(messageText);
+			throw caught;
+		} finally {
+			sendStopGateRef.current.finish(submissionId);
+			setBusy(undefined);
+		}
+	}
+
+	async function sendTodayPrompt(prompt: string): Promise<void> {
+		try {
+			await sendMessage(prompt, []);
+			setView("chat");
+		} catch (caught) {
+			// sendMessage may already have navigated to chat while creating a
+			// conversation, so this notice must outlive the Today surface.
+			setError(`发送失败，今日草稿已保留，可返回「今日」重试：${caught instanceof Error ? caught.message : String(caught)}`);
 			throw caught;
 		}
 	}
 
-	async function followUpMessage(message: string, images: ImageContent[] = []): Promise<void> {
+	async function dispatchConversation(message: string, targets: { label: string; model: string }[]): Promise<void> {
 		const instanceId = selectedInstanceIdRef.current ?? selectedInstanceId;
-		if (!instanceId) return;
+		if (!instanceId) throw new Error("未选择对话。");
+		settledTurnInstancesRef.current.delete(instanceId);
+		const requestId = crypto.randomUUID();
+		dispatchRequestByInstanceRef.current[instanceId] = requestId;
+		sendStopGateRef.current.begin(requestId, instanceId);
+		setDispatchingInstances((current) => new Set(current).add(instanceId));
 		try {
-			await desktopApi.followUpConversation(instanceId, message, images);
+			await desktopApi.conversationDispatch(instanceId, message, targets);
+			if (sendStopGateRef.current.consume(requestId)) {
+				try {
+					await desktopApi.abortConversation(instanceId, "user_action");
+				} catch (caught) {
+					throw new Error(`停止请求尚未确认：${caught instanceof Error ? caught.message : String(caught)}`);
+				}
+				throw new Error("发送已停止，草稿已保留。");
+			}
 		} catch (caught) {
-			const messageText = caught instanceof Error ? caught.message : String(caught);
-			setError(messageText);
+			if (sendStopGateRef.current.consume(requestId)) {
+				try {
+					await desktopApi.abortConversation(instanceId, "user_action");
+				} catch (abortError) {
+					setError(`调度结果不确定，停止请求也未确认：${abortError instanceof Error ? abortError.message : String(abortError)}`);
+				}
+			}
+			setDispatchingInstances((current) => {
+				const next = new Set(current);
+				next.delete(instanceId);
+				return next;
+			});
 			throw caught;
+		} finally {
+			sendStopGateRef.current.finish(requestId);
+			if (dispatchRequestByInstanceRef.current[instanceId] === requestId) {
+				delete dispatchRequestByInstanceRef.current[instanceId];
+			}
 		}
+	}
+
+	async function steerMessage(message: string, images: ImageContent[] = [], documents: DocumentAttachment[] = []): Promise<void> {
+		const instanceId = selectedInstanceIdRef.current ?? selectedInstanceId;
+		if (!instanceId) throw new Error("未选择对话。");
+		const requestId = crypto.randomUUID();
+		sendStopGateRef.current.begin(requestId, instanceId);
+		try {
+			if (sendStopGateRef.current.isRequested(requestId)) throw new Error("发送已停止，草稿已保留。");
+			await desktopApi.steerConversation(instanceId, messageWithDocuments(message, documents), images);
+			if (sendStopGateRef.current.consume(requestId)) {
+				try {
+					await desktopApi.abortConversation(instanceId, "user_action");
+				} catch (abortError) {
+					throw new Error(`停止请求尚未确认：${abortError instanceof Error ? abortError.message : String(abortError)}`);
+				}
+				throw new Error("发送已停止，草稿已保留。");
+			}
+		} catch (caught) {
+			let stopError: string | undefined;
+			if (sendStopGateRef.current.consume(requestId)) {
+				try {
+					await desktopApi.abortConversation(instanceId, "user_action");
+				} catch (abortError) {
+					stopError = abortError instanceof Error ? abortError.message : String(abortError);
+				}
+			}
+			const messageText = caught instanceof Error ? caught.message : String(caught);
+			if (stopError) setError(`发送结果不确定，停止请求也未确认：${stopError}`);
+			else if (!/已停止|aborted|abort/i.test(messageText)) setError(messageText);
+			throw caught;
+		} finally {
+			sendStopGateRef.current.finish(requestId);
+		}
+	}
+
+	async function followUpMessage(message: string, images: ImageContent[] = [], documents: DocumentAttachment[] = []): Promise<void> {
+		const instanceId = selectedInstanceIdRef.current ?? selectedInstanceId;
+		if (!instanceId) throw new Error("未选择对话。");
+		const requestId = crypto.randomUUID();
+		sendStopGateRef.current.begin(requestId, instanceId);
+		try {
+			if (sendStopGateRef.current.isRequested(requestId)) throw new Error("发送已停止，草稿已保留。");
+			const reply = await desktopApi.followUpConversation(instanceId, messageWithDocuments(message, documents), images);
+			if (sendStopGateRef.current.consume(requestId)) {
+				try {
+					await desktopApi.abortConversation(instanceId, "user_action");
+				} catch (abortError) {
+					throw new Error(`停止请求尚未确认：${abortError instanceof Error ? abortError.message : String(abortError)}`);
+				}
+				syncQueuedFollowUps(instanceId);
+				throw new Error("发送已停止，草稿已保留。");
+			}
+			// D4b: `follow_up` answers with `started` when the turn begins now and
+			// `queued` + position when it is parked behind the running turn. A full
+			// queue throws above and becomes the error banner — never a silent
+			// success. Only `queued` needs a surface here: `started` is covered by
+			// the ordinary streaming indicator.
+			const outcome = parseFollowUpReply(reply);
+			if (outcome.status === "queued") {
+				bumpQueuedFollowUpRevision(instanceId);
+				updateQueuedFollowUps((current) => ({
+					...current,
+					[instanceId]: { position: outcome.position, durable: outcome.durable },
+				}));
+			} else {
+				clearQueuedFollowUp(instanceId);
+			}
+		} catch (caught) {
+			let stopError: string | undefined;
+			if (sendStopGateRef.current.consume(requestId)) {
+				try {
+					await desktopApi.abortConversation(instanceId, "user_action");
+				} catch (abortError) {
+					stopError = abortError instanceof Error ? abortError.message : String(abortError);
+				}
+			}
+			// A rejected follow-up (for example, a full queue) says nothing about
+			// messages already parked in the daemon. Reconcile the badge from the
+			// authoritative queue snapshot instead of hiding those pending turns.
+			syncQueuedFollowUps(instanceId);
+			const messageText = caught instanceof Error ? caught.message : String(caught);
+			if (stopError) setError(`发送结果不确定，停止请求也未确认：${stopError}`);
+			else setError(messageText);
+			throw caught;
+		} finally {
+			sendStopGateRef.current.finish(requestId);
+		}
+	}
+
+	/**
+	 * Drop the "排队中 #N" acknowledgement for one instance. Local-only: it says
+	 * nothing about the daemon's queue, which is the single owner of that state.
+	 */
+	function clearQueuedFollowUp(instanceId: string): void {
+		bumpQueuedFollowUpRevision(instanceId);
+		updateQueuedFollowUps((current) => {
+			if (!(instanceId in current)) return current;
+			const next = { ...current };
+			delete next[instanceId];
+			return next;
+		});
+	}
+
+	function updateQueuedFollowUps(
+		update: (current: Record<string, { position?: number; durable?: boolean; uncertain?: boolean }>) =>
+			Record<string, { position?: number; durable?: boolean; uncertain?: boolean }>,
+	): void {
+		const next = update(queuedFollowUpsRef.current);
+		queuedFollowUpsRef.current = next;
+		setQueuedFollowUps(next);
+	}
+
+	function bumpQueuedFollowUpRevision(instanceId: string): number {
+		const revision = (queuedFollowUpRevisionsRef.current[instanceId] ?? 0) + 1;
+		queuedFollowUpRevisionsRef.current[instanceId] = revision;
+		return revision;
+	}
+
+	/** Reconcile the local acknowledgement with the daemon's live queue. */
+	function syncQueuedFollowUps(
+		instanceId: string,
+		onSnapshot?: (snapshot: ConversationWatchSnapshot) => void,
+	): void {
+		const revision = queuedFollowUpRevisionsRef.current[instanceId] ?? 0;
+		const sync = (queuedFollowUpSyncsRef.current[instanceId] ?? 0) + 1;
+		queuedFollowUpSyncsRef.current[instanceId] = sync;
+		void desktopApi.getConversationWatchState(instanceId).then((state) => {
+			if (selectedInstanceIdRef.current !== instanceId) return;
+			if (!shouldApplyFollowUpSnapshot(
+				revision,
+				queuedFollowUpRevisionsRef.current[instanceId] ?? 0,
+				sync,
+				queuedFollowUpSyncsRef.current[instanceId] ?? 0,
+			)) return;
+			const snapshot = state?.snapshot;
+			if (!snapshot) return;
+			const pending = snapshot.pendingFollowUps;
+			if (typeof pending === "number") {
+				bumpQueuedFollowUpRevision(instanceId);
+				updateQueuedFollowUps((current) => {
+					const reconciled = reconcileQueuedFollowUp(current[instanceId], pending);
+					if (!reconciled) {
+						if (!(instanceId in current)) return current;
+						const next = { ...current };
+						delete next[instanceId];
+						return next;
+					}
+					return { ...current, [instanceId]: reconciled };
+				});
+			}
+			onSnapshot?.(snapshot);
+		}).catch(() => {});
 	}
 
 	function selectConversation(instanceId: string): void {
@@ -1861,15 +3088,50 @@ export function App() {
 		setTurnMeta(undefined);
 		clearRunningTools();
 		selectedInstanceIdRef.current = instanceId;
+		if (cached) reconcileDispatchingFromSnapshot(instanceId, cached.state?.isDispatching);
 		setConversation(cached);
 		setSelectedInstanceId(instanceId);
+		// An idle session may still have parked work after a failed start. Events
+		// for unselected sessions are ignored, so always reconcile on selection.
+		syncQueuedFollowUps(instanceId);
+	}
+
+	function reconcileDispatchingFromSnapshot(instanceId: string, isDispatching: boolean | null | undefined): void {
+		// A pre-acceptance snapshot must not erase the optimistic in-flight state.
+		if (typeof isDispatching !== "boolean" || dispatchRequestByInstanceRef.current[instanceId]) return;
+		setDispatchingInstances((current) => {
+			if (current.has(instanceId) === isDispatching) return current;
+			const next = new Set(current);
+			if (isDispatching) next.add(instanceId);
+			else next.delete(instanceId);
+			return next;
+		});
 	}
 
 	function abortConversation(reason = "user_action"): void {
 		const instanceId = selectedInstanceIdRef.current;
-		if (!instanceId) return;
+		const pendingSends = sendStopGateRef.current.request(instanceId);
+		if (!instanceId) {
+			// A first prompt may still be creating its session. Mark it stopped now;
+			// sendMessage will see the gate before it submits that prompt.
+			setOptimisticMessage(undefined);
+			setTurnProgress(undefined);
+			if (pendingSends === 0) setBusy((current) => (current === "send-message" ? undefined : current));
+			return;
+		}
+		const wasStreaming = streamingInstances.has(instanceId) || dispatchingInstances.has(instanceId) ||
+			(conversation?.instance?.id === instanceId && Boolean(conversation.state?.isStreaming));
+		const previouslyQueued = queuedFollowUpsRef.current[instanceId];
 		console.log(`[App:abortConversation] Triggered for instance ${instanceId}, reason: ${reason}`);
+		// Stopping drops the daemon's queue for this session, so the parked-message
+		// badge has to go with it (the daemon also emits `follow_up_dropped`).
+		clearQueuedFollowUp(instanceId);
 		setStreamingInstances((prev) => {
+			const next = new Set(prev);
+			next.delete(instanceId);
+			return next;
+		});
+		setDispatchingInstances((prev) => {
 			const next = new Set(prev);
 			next.delete(instanceId);
 			return next;
@@ -1877,7 +3139,7 @@ export function App() {
 		setOptimisticMessage(undefined);
 		setTurnProgress(undefined);
 		clearRunningTools(instanceId);
-		setBusy((current) => (current === "send-message" ? undefined : current));
+		if (pendingSends === 0) setBusy((current) => (current === "send-message" ? undefined : current));
 		setConversation((current) => {
 			if (!current || current.instance.id !== instanceId) return current;
 			const next = { ...current, state: { ...current.state, isStreaming: false } };
@@ -1885,7 +3147,37 @@ export function App() {
 			return next;
 		});
 		void desktopApi.abortConversation(instanceId, reason).catch((caught: unknown) => {
-			clearRunningTools(instanceId);
+			// The optimistic stop is only final if the daemon accepted it. If IPC
+			// failed, restore authoritative turn state and any still-parked work.
+			if (wasStreaming) {
+				lastStreamActivityRef.current[instanceId] = Date.now();
+				setStreamingInstances((current) => new Set(current).add(instanceId));
+				if (dispatchingInstances.has(instanceId)) {
+					setDispatchingInstances((current) => new Set(current).add(instanceId));
+				}
+			}
+			if (previouslyQueued) {
+				bumpQueuedFollowUpRevision(instanceId);
+				updateQueuedFollowUps((current) => ({
+					...current,
+					[instanceId]: { ...previouslyQueued, uncertain: true },
+				}));
+			}
+			const readVersion = beginConversationRead(conversationReadVersionsRef, instanceId);
+			void desktopApi.getConversation(instanceId).then((next) => {
+				if (!isLatestConversationRead(conversationReadVersionsRef, instanceId, readVersion)) return;
+				if (selectedInstanceIdRef.current === instanceId) setConversation(next);
+				setStreamingInstances((current) => {
+					const updated = new Set(current);
+					if (next.state?.isStreaming && next.instance?.status !== "stopped") updated.add(instanceId);
+					else updated.delete(instanceId);
+					return updated;
+				});
+				if (next.state?.isStreaming && next.instance?.status !== "stopped") {
+					lastStreamActivityRef.current[instanceId] = Date.now();
+				}
+			}).catch(() => {});
+			syncQueuedFollowUps(instanceId);
 			setError(caught instanceof Error ? caught.message : String(caught));
 		});
 	}
@@ -1934,12 +3226,8 @@ export function App() {
 					},
 				};
 			});
-			if (newCwd) {
-				void loadGitStatus(newCwd);
-			} else {
-				setGitStatus(null);
-				setWorkspaceSummary(undefined);
-			}
+			// Git state follows the rendered workspace; do not refresh via an old closure.
+			if (!newCwd) setWorkspaceSummary(undefined);
 		} catch (caught) {
 			setError(caught instanceof Error ? caught.message : String(caught));
 		}
@@ -2007,12 +3295,20 @@ export function App() {
 		const isCode = appMode === "code";
 		const targetAgentMode: AgentMode = isCode ? "code" : "work";
 		const targetAppMode: AppMode = isCode ? "code" : "chat";
-		const targetWorkspace = isCode ? (codeWorkspace ?? selectedWorkspace) : undefined;
+		const targetWorkspace = isCode
+			? (selectedAgentInstance?.mode === "code" ? selectedAgentInstance.cwd : codeWorkspace)
+			: undefined;
 		setAppMode(targetAppMode);
 		setPreferredMode(targetAgentMode);
 		clearRunningTools();
 		void createConversation(targetAgentMode, targetWorkspace);
-	}, [appMode, codeWorkspace, selectedWorkspace, clearRunningTools, createConversation]);
+	}, [appMode, codeWorkspace, selectedAgentInstance, clearRunningTools, createConversation]);
+	const appEventHandlersRef = useRef({
+		onNewConversation: handleNewConversation,
+		selectConversation,
+		sendMessage,
+	});
+	appEventHandlersRef.current = { onNewConversation: handleNewConversation, selectConversation, sendMessage };
 
 	const handleKeyboardAbort = useCallback((source: "escape" | "cmd_dot") => {
 		const el = typeof document !== "undefined" ? document.activeElement : null;
@@ -2026,9 +3322,9 @@ export function App() {
 
 	useGlobalKeybindings({
 		onNewConversation: handleNewConversation,
-		onToggleSidebar: () => setSidebarOpen((prev) => !prev),
+		onToggleSidebar: supportsMainNavigation(view) ? () => setSidebarOpen((prev) => !prev) : undefined,
 		onAbort: handleKeyboardAbort,
-		onOpenSettings: () => setView("capabilities"),
+		onOpenSettings: openSettings,
 		onExportMarkdown: exportSelectedConversation,
 		onToggleGit: () => setView((prev) => (prev === "git" ? "chat" : "git")),
 		onOpenShortcuts: () => setShowShortcutsDialog((prev) => !prev),
@@ -2047,7 +3343,7 @@ export function App() {
 			}
 		});
 		const unsubNew = desktopApi.onNewConversation(() => {
-			handleNewConversation();
+			appEventHandlersRef.current.onNewConversation();
 			setView("chat");
 		});
 		const unsubPrefill = desktopApi.onComposerPrefill?.((draft) => {
@@ -2060,10 +3356,10 @@ export function App() {
 		});
 		const unsubSend = desktopApi.onSendMessage?.((payload) => {
 			setView("chat");
-			void sendMessage(payload.text, payload.images || []);
+			void appEventHandlersRef.current.sendMessage(payload.text, payload.images || []).catch(() => undefined);
 		});
-		const unsubSelect = (window as any).openpi?.onSelectConversation?.((id: string) => {
-			selectConversation(id);
+		const unsubSelect = (window as any).aether?.onSelectConversation?.((id: string) => {
+			appEventHandlersRef.current.selectConversation(id);
 			setView("chat");
 		});
 		return () => {
@@ -2073,7 +3369,7 @@ export function App() {
 			unsubPrefill?.();
 			unsubSend?.();
 		};
-	}, [handleNewConversation]);
+	}, []);
 
 	async function deleteSelectedConversation(): Promise<void> {
 		if (!deletingConversation) return;
@@ -2123,9 +3419,7 @@ export function App() {
 		setRemovingProject(undefined);
 
 		// Clear drafts for all project sessions
-		for (const inst of target.instances) {
-			draftStore.clearDraft(inst.id);
-		}
+
 
 		// Clean up titles and pending conversation UI requests
 		setConversationTitles((current) => {
@@ -2159,34 +3453,50 @@ export function App() {
 		// Reset codeWorkspace if it pointed to the removed project
 		if (codeWorkspace === target.cwd) {
 			setCodeWorkspace(undefined);
-			window.localStorage.removeItem("openpi-code-workspace");
+			window.localStorage.removeItem("aether-code-workspace");
 		}
 
 		// Concurrently remove each conversation from daemon
-		const results = await perform("remove-project", () =>
-			Promise.allSettled(target.instances.map((inst) => desktopApi.deleteConversation(inst.id))),
-		);
+		setBusy("remove-project");
+		const results = await Promise.allSettled(target.instances.map(async (inst) => {
+const deleted = await desktopApi.deleteConversation(inst.id);
+if (!deleted) throw new Error("delete_conversation returned false");
+return deleted;
+}));
+		setBusy(undefined);
 
-		// If completely failed, rollback
-		if (!results) {
-			setSnapshot((prev) => ({
-				...prev,
-				instances: [...prev.instances, ...backupInstances],
-			}));
+		const failedIds = new Set(results ? results.flatMap((result, index) => result.status === "rejected" ? [target.instances[index].id] : []) : target.instances.map((inst) => inst.id));
+		for (const inst of target.instances) if (!failedIds.has(inst.id)) draftStore.clearDraft(inst.id);
+		if (failedIds.size) {
+			setSnapshot((prev) => ({ ...prev, instances: [...prev.instances.filter((inst) => !failedIds.has(inst.id)), ...backupInstances.filter((inst) => failedIds.has(inst.id))] }));
+			setError(`${failedIds.size} 个会话删除失败，已保留其草稿和会话`);
+			if (codeWorkspace === target.cwd) { setCodeWorkspace(target.cwd); window.localStorage.setItem("aether-code-workspace", target.cwd); }
 		}
 	}
 
 	async function loadLog(run: TaskRun, stream: "stdout" | "stderr"): Promise<void> {
+		const requestId = ++logRequestId.current;
 		setSelectedRunId(run.id);
+		setLog(undefined);
 		setBusy(`log-${stream}`);
 		try {
-			setLog(await desktopApi.readRunLog(run.id, stream));
+			const result = await desktopApi.readRunLog(run.id, stream);
+			if (requestId === logRequestId.current) setLog(result);
 		} catch (caught) {
-			setError(caught instanceof Error ? caught.message : String(caught));
+			if (requestId === logRequestId.current) setError(caught instanceof Error ? caught.message : String(caught));
 		} finally {
-			setBusy(undefined);
+			if (requestId === logRequestId.current) setBusy(undefined);
 		}
 	}
+
+	const loadTaskRunTrace = useCallback(async (runId: string): Promise<void> => {
+		try {
+			const result = await desktopApi.listTaskRunTraceEvents(runId);
+			setTaskRunTraceEvents(result.events);
+		} catch (caught) {
+			setError(caught instanceof Error ? caught.message : String(caught));
+		}
+	}, []);
 
 	async function updateConversationConfiguration(
 		key: string,
@@ -2400,8 +3710,7 @@ export function App() {
 
 	async function refreshCurrentViewData(): Promise<void> {
 		if (view === "capabilities") {
-			if (selectedInstanceId) await loadCapabilities(selectedInstanceId, true);
-			else await refresh();
+			await loadCapabilities(selectedInstanceId ?? undefined, true);
 			return;
 		}
 		if (view === "memory") {
@@ -2416,8 +3725,10 @@ export function App() {
 		if (view !== "chat") return;
 		const instanceId = selectedInstanceIdRef.current;
 		if (!instanceId) return;
+		const readVersion = beginConversationRead(conversationReadVersionsRef, instanceId);
 		try {
 			const next = await desktopApi.getConversation(instanceId);
+			if (!isLatestConversationRead(conversationReadVersionsRef, instanceId, readVersion)) return;
 			if (!next.state?.isStreaming && !streamingInstances.has(instanceId)) {
 				next.messages = next.messages.map((m) => {
 					if (!m.toolCalls?.some((tc) => tc.status === "running")) return m;
@@ -2431,7 +3742,9 @@ export function App() {
 			}
 			if (selectedInstanceIdRef.current === instanceId) setConversation(next);
 		} catch (caught) {
-			setError(caught instanceof Error ? caught.message : String(caught));
+			if (isLatestConversationRead(conversationReadVersionsRef, instanceId, readVersion)) {
+				setError(caught instanceof Error ? caught.message : String(caught));
+			}
 		}
 	}
 
@@ -2463,15 +3776,13 @@ export function App() {
 				gitStatus={gitStatus}
 				gitLoading={gitLoading}
 				userProfile={userProfile}
-				instances={snapshot.instances}
-				taskRuns={snapshot.runs}
-				isStreaming={Boolean(isStreaming)}
-				runningTools={runningTools}
-				onNavigate={(next) => setView(next)}
-				onSendPrompt={(prompt) => void sendMessage(prompt, [])}
-				onRefreshGit={() => void loadGitStatus()}
-				onOpenSettings={() => setView("capabilities")}
-			/>
+				instanceId={selectedInstanceId ?? undefined}
+					onNavigate={(next) => setView(next)}
+					onSendPrompt={sendTodayPrompt}
+					sending={busy === "send-message"}
+					onRefreshGit={() => void loadGitStatus()}
+					onOpenSettings={openSettings}
+				/>
 		);
 	} else if (view === "capabilities") {
 		pageContent = (
@@ -2480,66 +3791,61 @@ export function App() {
 				capabilities={capabilities}
 				loading={loadingCapabilities}
 				busy={busy}
-				onClose={() => setView("chat")}
+				onClose={closeSettings}
+				onCapabilitiesChange={setCapabilities}
 				onReload={async () => {
-					if (selectedInstanceId) {
-						await loadCapabilities(selectedInstanceId, true);
-					}
+					await loadCapabilities(selectedInstanceId ?? undefined, true);
 					await desktopApi.getSnapshot().then(setSnapshot).catch(() => {});
 				}}
 				onUseSkill={(name) => openCapabilityPrompt(`/skill:${name} `)}
-				onConfigureMcp={() => openCapabilityPrompt("/mcp setup")}
 				onInstallPackage={(marketPackage) => {
-					if (marketPackage.kind === "skills") {
+					const isPackageSource =
+						marketPackage.source.startsWith("npm:") || marketPackage.source.startsWith("git:");
+					if (marketPackage.kind === "skills" && !isPackageSource) {
 						const skillId = marketPackage.id.replace(/^skill-/, "");
-						void mutateCapabilities(`install-skill-${skillId}`, (instanceId) =>
+						void mutateCapabilities(`install-market-${marketPackage.id}`, (instanceId) =>
 							desktopApi.installSkill({
 								id: skillId,
 								name: marketPackage.name,
 								description: marketPackage.description,
 								content: marketPackage.skillContent,
-								instanceId,
+								instanceId: instanceId || undefined,
 							}),
 						);
 						return;
 					}
 					void mutateCapabilities(`install-market-${marketPackage.id}`, (instanceId) =>
-						desktopApi.installConversationPackage(instanceId, marketPackage.source),
+						desktopApi.installConversationPackage(instanceId || undefined, marketPackage.source),
 					);
 				}}
 				onInstallSkill={(skill) => {
 					const skillId = skill.id.replace(/^skill-/, "");
-					void mutateCapabilities(`install-skill-${skillId}`, (instanceId) =>
+					void mutateCapabilities(`install-market-${skill.id}`, (instanceId) =>
 						desktopApi.installSkill({
 							id: skillId,
 							name: skill.name,
 							description: skill.description,
 							content: skill.skillContent,
-							instanceId,
+							instanceId: instanceId || undefined,
 						}),
 					);
 				}}
 				onRemoveSkill={(id) => {
 					const skillId = id.replace(/^skill-/, "").replace(/^skill:/, "");
 					void mutateCapabilities(`remove-skill-${skillId}`, (instanceId) =>
-						desktopApi.removeSkill({ id: skillId, instanceId }),
+						desktopApi.removeSkill({ id: skillId, instanceId: instanceId || undefined }),
 					);
 				}}
-				onRemoveMcp={(source, local) =>
-					void mutateCapabilities("remove-mcp", (instanceId) =>
-						desktopApi.removeConversationPackage(instanceId, source, local),
-					)
-				}
 				onRemovePackage={(source) => {
 					if (source.startsWith("skill:")) {
 						const skillId = source.replace(/^skill:/, "");
 						void mutateCapabilities(`remove-skill-${skillId}`, (instanceId) =>
-							desktopApi.removeSkill({ id: skillId, instanceId }),
+							desktopApi.removeSkill({ id: skillId, instanceId: instanceId || undefined }),
 						);
 						return;
 					}
 					void mutateCapabilities(`remove-${source}`, (instanceId) =>
-						desktopApi.removeConversationPackage(instanceId, source),
+						desktopApi.removeConversationPackage(instanceId || undefined, source),
 					);
 				}}
 			/>
@@ -2562,6 +3868,7 @@ export function App() {
 				selectedTask={selectedTask}
 				taskRuns={taskRuns}
 				selectedRun={selectedRun}
+				traceEvents={taskRunTraceEvents}
 				filter={taskFilter}
 				query={taskQuery}
 				log={log}
@@ -2581,10 +3888,12 @@ export function App() {
 				onOpenSidebar={() => setSidebarOpen(true)}
 				onClose={() => setView("chat")}
 				onRun={(taskId) => perform("run", () => desktopApi.runTask(taskId))}
+				onResume={(runId) => perform("resume", () => desktopApi.resumeTaskRun(runId))}
 				onPause={(taskId, paused) => perform("pause", () => desktopApi.setTaskPaused(taskId, paused))}
 				onDelete={(taskId) => perform("delete", () => desktopApi.deleteTask(taskId))}
 				onCancel={(runId) => perform("cancel", () => desktopApi.cancelRun(runId))}
 				onLoadLog={loadLog}
+				onLoadTrace={loadTaskRunTrace}
 			/>
 		);
 	} else if (view === "memory") {
@@ -2645,6 +3954,17 @@ export function App() {
 		pageContent = (
 			<GoalsSurface
 				workspace={selectedWorkspace}
+				tasks={snapshot.tasks}
+				taskRuns={snapshot.runs}
+				onSelectTask={(taskId) => {
+					setSelectedTaskId(taskId);
+					setSelectedRunId(undefined);
+					setView("tasks");
+				}}
+				onCreateGoalTask={(goalId) => {
+					setTaskPrefill({ goalId });
+					setShowCreateTask(true);
+				}}
 				onStartGoalWork={(goalTitle) => {
 					setView("chat");
 					setComposerDraftRequest({
@@ -2657,9 +3977,10 @@ export function App() {
 		);
 	} else if (view === "projects") {
 		pageContent = (
-			<ProjectsSurface
-				projects={conversationList.projects}
-				activeWorkspace={selectedWorkspace}
+						<ProjectsSurface
+							projects={conversationList.projects}
+							conversationTitles={conversationTitles}
+							activeWorkspace={selectedWorkspace}
 				onOpenProject={(instanceId) => {
 					setView("chat");
 					const project = snapshot.instances.find((instance) => instance.id === instanceId);
@@ -2695,7 +4016,6 @@ export function App() {
 				cwd={selectedWorkspace ?? setup.workspace}
 				gitStatus={gitStatus}
 				loading={gitLoading}
-				taskRuns={taskRuns}
 				onRefresh={() => void loadGitStatus()}
 				onClose={() => setView("today")}
 			/>
@@ -2705,26 +4025,44 @@ export function App() {
 			<AgentSurface
 				safetyStatus={null}
 				snapshot={snapshot}
+				selectedInstanceId={selectedInstanceId}
 				onClose={() => setView("today")}
 				onNavigate={(next) => setView(next as View)}
 			/>
 		);
 	}
 
+	const inlineConversationUiRequest =
+		view === "chat" ? selectedConversationUiRequest : undefined;
+
 	mainContent = (
 		<ReferenceWorkspacePreview
 			activeView={view}
-			customContent={pageContent}
+			customContent={
+				pageContent ? (
+					<Suspense fallback={<div className="surface-loading-fallback">正在加载页面…</div>}>
+						{pageContent}
+					</Suspense>
+				) : null
+			}
+			pendingUiRequest={inlineConversationUiRequest?.request}
+			respondingUiRequest={
+				inlineConversationUiRequest
+					? respondingConversationUiRequestId === inlineConversationUiRequest.request.id
+					: false
+			}
+			onRespondUiRequest={respondToConversationUi}
 			projectInstances={conversationList.projects}
 			chatInstances={conversations}
 			selectedInstanceId={selectedInstanceId}
 			conversation={conversation}
 			conversationTitles={conversationTitles}
 			workspaceSummary={workspaceSummary}
-			runningTools={runningTools}
+			runningTools={visibleTools}
 			taskRuns={snapshot.runs}
 			toolDurations={toolDurations}
 			turnProgress={turnProgress}
+			turnMeta={turnMeta && turnMeta.instanceId === selectedInstanceId ? turnMeta.message : undefined}
 			todoState={todoState}
 			optimisticMessage={
 				optimisticMessage &&
@@ -2741,6 +4079,9 @@ export function App() {
 			loadingModels={loadingConversationModels}
 			configuring={busy === "set-model" || busy === "set-thinking"}
 			sending={busy === "send-message"}
+			dispatching={Boolean(selectedInstanceId && dispatchingInstances.has(selectedInstanceId))}
+			streaming={isStreaming}
+			queuedFollowUp={selectedInstanceId ? queuedFollowUps[selectedInstanceId] : undefined}
 			appMode={appMode}
 			sidebarOpen={sidebarOpen}
 			userProfile={userProfile}
@@ -2775,11 +4116,14 @@ export function App() {
 				setAppMode("chat");
 				setPreferredMode("work");
 				clearRunningTools();
-				void createConversation("work", undefined);
+				void createConversation("work");
 			}}
-			onOpenSettings={() => setView("capabilities")}
+			onForkConversation={forkConversationFromPoint}
+			onOpenSettings={openSettings}
 			onOpenShortcuts={() => setShowShortcutsDialog((prev) => !prev)}
 			onSend={sendMessage}
+			onRetry={retryLastTurn}
+			onDispatch={dispatchConversation}
 			onSteer={steerMessage}
 			onFollowUp={followUpMessage}
 			onAbort={handleButtonAbort}
@@ -2837,6 +4181,35 @@ export function App() {
 
 	return (
 		<FilePreviewContext.Provider value={filePreviewContextValue}>
+			{jevConfirmations.length > 0 && <div className="jev-confirmation-stack" aria-live="assertive">
+				{jevConfirmations.map((request) => <JevConfirmationCard
+					key={request.requestId}
+					request={request}
+					busy={respondingJevConfirmation === request.requestId}
+					now={Date.now()}
+					onRespond={(approved, remember) => void respondToJevConfirmation(request, approved, remember)}
+				/>)}
+			</div>}
+			{providerRetry && providerRetry.instanceId === selectedInstanceId && (
+				<div className="pi-provider-retry-pill" role="status" aria-live="polite">
+					<span className="pi-provider-retry-dot" aria-hidden="true" />
+					<span>{providerRetry.message}</span>
+					{providerRetry.retryUntil && providerRetry.retryUntil > retryNowMs && (
+						<span className="pi-provider-retry-countdown">
+							剩余 {Math.max(1, Math.ceil((providerRetry.retryUntil - retryNowMs) / 1000))}s
+						</span>
+					)}
+					<button
+						type="button"
+						className="icon-button quiet"
+						title="隐藏重试提示"
+						aria-label="隐藏重试提示"
+						onClick={() => setProviderRetry(undefined)}
+					>
+						<X size={13} />
+					</button>
+				</div>
+			)}
 			{extensionNotice && (
 				<div className={`notice-banner ${extensionNotice.type}`} style={{ position: "fixed", top: 12, right: 24, zIndex: 9999, maxWidth: 460 }}>
 					<Bell size={15} />
@@ -2871,6 +4244,7 @@ export function App() {
 					busy={busy === "create-task"}
 					initialTitle={taskPrefill.title}
 					initialPrompt={taskPrefill.prompt}
+					initialGoalId={taskPrefill.goalId}
 					initialCwd={selectedWorkspace ?? ""}
 					onClose={() => {
 						setShowCreateTask(false);
@@ -2977,7 +4351,7 @@ export function App() {
 				onClose={() => setShowShortcutsDialog(false)}
 			/>
 
-			{activeConversationUiRequest && (
+			{activeConversationUiRequest && !inlineConversationUiRequest && (
 				<ConversationUiDialog
 					key={activeConversationUiRequest.request.id}
 					request={activeConversationUiRequest.request}

@@ -1,10 +1,12 @@
-import { useMemo } from "react";
-import type { TaskDefinition, TaskRun, TaskStepDefinition } from "../../../types";
-import { Check, Clock3, RefreshCw, X, Zap } from "../../icons.tsx";
+import { useEffect, useMemo, useState } from "react";
+import { desktopApi } from "../../../api";
+import type { TaskDefinition, TaskRun, TaskStepDefinition, TaskStepRun } from "../../../types";
+import { AlertCircle, Check, Clock3, RefreshCw, X, Zap } from "../../icons.tsx";
 
 export interface TaskDagFlowProps {
 	task: TaskDefinition;
 	run?: TaskRun;
+	stepRuns?: TaskStepRun[];
 }
 
 interface StepNode {
@@ -12,66 +14,121 @@ interface StepNode {
 	title: string;
 	prompt: string;
 	dependsOn: string[];
-	status: "pending" | "running" | "succeeded" | "failed" | "skipped";
+	status: "pending" | "running" | "succeeded" | "failed" | "cancelled" | "skipped" | "interrupted" | "needs_review" | "retry_approved";
+	stepRunId?: string;
+	error?: string;
 }
 
-export function TaskDagFlow({ task, run }: TaskDagFlowProps) {
+export function taskStepStatus(stepId: string, stepRuns: TaskStepRun[] = []): StepNode["status"] {
+	const stepRun = stepRuns.find((item) => item.stepId === stepId);
+	if (!stepRun) return "pending";
+	if (["running", "succeeded", "failed", "cancelled", "skipped", "interrupted", "needs_review", "retry_approved"].includes(stepRun.status)) {
+		return stepRun.status as StepNode["status"];
+	}
+	return "pending";
+}
+
+const statusLabels: Record<StepNode["status"], string> = {
+	pending: "待开始",
+	running: "执行中",
+	succeeded: "已完成",
+	failed: "失败",
+	cancelled: "已取消",
+	skipped: "未运行",
+	interrupted: "已中断",
+	needs_review: "需核验副作用",
+	retry_approved: "已审核，可重跑",
+};
+
+export function TaskDagFlow({ task, run, stepRuns: suppliedStepRuns }: TaskDagFlowProps) {
 	const hasSteps = Array.isArray(task.steps) && task.steps.length > 0;
+	const [loaded, setLoaded] = useState<{ runId: string; stepRuns: TaskStepRun[] }>();
+	const [reviewingStep, setReviewingStep] = useState<string>();
+	const [reviewError, setReviewError] = useState<string>();
+	const stepRuns = suppliedStepRuns ?? (loaded && loaded.runId === run?.id ? loaded.stepRuns : undefined);
+	const loadingSteps = hasSteps && run?.status === "running" && stepRuns === undefined;
+
+	useEffect(() => {
+		if (!hasSteps || !run?.id || suppliedStepRuns !== undefined) return;
+		let active = true;
+		const refresh = async () => {
+			try {
+				const result = await desktopApi.listTaskStepRuns(run.id);
+				if (active) setLoaded({ runId: run.id, stepRuns: result.stepRuns });
+			} catch {
+				if (active) setLoaded({ runId: run.id, stepRuns: [] });
+			}
+		};
+		void refresh();
+		const timer = run.status === "running" ? window.setInterval(() => void refresh(), 1500) : undefined;
+		return () => {
+			active = false;
+			if (timer) window.clearInterval(timer);
+		};
+	}, [hasSteps, run?.id, run?.status, suppliedStepRuns]);
 
 	// Multi-step topological graph
 	const nodes: StepNode[] = useMemo(() => {
 		if (!hasSteps || !task.steps) return [];
 		return task.steps.map((step: TaskStepDefinition) => {
-			let status: StepNode["status"] = "pending";
-			if (run) {
-				if (run.status === "succeeded") {
-					status = "succeeded";
-				} else if (run.status === "failed") {
-					status = "failed";
-				} else if (run.status === "running") {
-					status = "running";
-				}
-			}
+			const status = taskStepStatus(step.id, stepRuns);
+			const stepRun = stepRuns?.find((item) => item.stepId === step.id);
 			return {
 				id: step.id,
 				title: step.title || `步骤 ${step.id}`,
 				prompt: step.prompt,
 				dependsOn: step.dependsOn || [],
 				status,
+				stepRunId: stepRun?.id,
+				error: stepRun?.error,
 			};
 		});
-	}, [hasSteps, task.steps, run]);
+	}, [hasSteps, task.steps, stepRuns]);
+
+	const resolveReview = async (stepRunId: string, resolution: "completed" | "retry") => {
+		const message = resolution === "completed"
+			? "请检查工作区和 Action Ledger，确认这个步骤的副作用已经完成。恢复时会跳过该步骤并继续后续步骤。确认吗？"
+			: "请检查工作区和 Action Ledger，确认这个步骤需要重试。恢复时会跳过此前已完成步骤，只重试此步骤及后续步骤。确认吗？";
+		if (!run?.id || !window.confirm(message)) return;
+		setReviewingStep(stepRunId);
+		setReviewError(undefined);
+		try {
+			await desktopApi.resolveTaskStepReview(stepRunId, resolution);
+			const result = await desktopApi.listTaskStepRuns(run.id);
+			setLoaded({ runId: run.id, stepRuns: result.stepRuns });
+		} catch (error) {
+			setReviewError(error instanceof Error ? error.message : String(error));
+		} finally {
+			setReviewingStep(undefined);
+		}
+	};
 
 	// Standard lifecycle stages for single-prompt tasks
 	const canonicalStages = useMemo(() => {
 		const isRunning = run?.status === "running";
 		const isSucceeded = run?.status === "succeeded";
 		const isFailed = run?.status === "failed";
+		const isCancelled = run?.status === "cancelled";
+		const isFinished = Boolean(run?.finishedAt) || isSucceeded || isFailed || isCancelled;
 
 		return [
 			{
 				id: "trigger",
-				title: "计划触发",
-				desc: task.schedule.kind === "cron" ? `Cron ${task.schedule.expression}` : "单次 / 手动触发",
+				title: "任务触发",
+				desc: run ? (run.trigger === "scheduled" ? "由计划调度启动" : "由用户手动启动") : "尚未创建运行记录",
 				status: run ? "succeeded" : "pending",
 			},
 			{
-				id: "setup",
-				title: "环境准备",
-				desc: "隔离运行环境与凭据装载",
-				status: run ? (isRunning ? "running" : isSucceeded || isFailed ? "succeeded" : "pending") : "pending",
-			},
-			{
 				id: "execute",
-				title: "Agent 推理执行",
-				desc: "模型自主推理与工具调用链",
-				status: isRunning ? "running" : isSucceeded ? "succeeded" : isFailed ? "failed" : "pending",
+				title: "Agent 执行",
+				desc: run ? `整体运行状态：${run.status}` : "等待任务运行",
+				status: isRunning ? "running" : isSucceeded ? "succeeded" : isFailed ? "failed" : isCancelled ? "cancelled" : "pending",
 			},
 			{
-				id: "settle",
-				title: "结果审计与沉淀",
-				desc: "输出日志、事件审计与持久化",
-				status: isSucceeded ? "succeeded" : isFailed ? "failed" : "pending",
+				id: "receipt",
+				title: "运行回执",
+				desc: run?.finishedAt ? `结束时间：${run.finishedAt}` : run?.result || run?.error ? "结果已记录" : "等待最终回执",
+				status: isFinished ? (isFailed ? "failed" : isCancelled ? "cancelled" : "succeeded") : "pending",
 			},
 		];
 	}, [task, run]);
@@ -89,6 +146,8 @@ export function TaskDagFlow({ task, run }: TaskDagFlowProps) {
 			</div>
 
 			{hasSteps ? (
+				<>
+				{loadingSteps && <p className="task-dag-progress-note" role="status">正在读取实际步骤进度…</p>}
 				<div className="task-dag-nodes-row">
 					{nodes.map((node, index) => (
 						<div key={node.id} className="dag-node-wrapper">
@@ -96,19 +155,34 @@ export function TaskDagFlow({ task, run }: TaskDagFlowProps) {
 								<div className="dag-node-top">
 									<span className="dag-node-index">{index + 1}</span>
 									<span className="dag-node-title" title={node.title}>{node.title}</span>
-									<span className={`dag-node-status-icon ${node.status}`}>
+									<span className={`dag-node-status-icon ${node.status}`} aria-label={statusLabels[node.status]} title={statusLabels[node.status]}>
 										{node.status === "succeeded" ? (
 											<Check size={12} />
 										) : node.status === "running" ? (
 											<RefreshCw size={12} className="spinning" />
-										) : node.status === "failed" ? (
+						) : node.status === "needs_review" ? (
+							<AlertCircle size={12} />
+						) : node.status === "failed" || node.status === "cancelled" ? (
 											<X size={12} />
 										) : (
 											<Clock3 size={12} />
 										)}
 									</span>
 								</div>
+								<small className={`dag-node-status-text ${node.status}`}>{statusLabels[node.status]}</small>
 								<p className="dag-node-prompt" title={node.prompt}>{node.prompt}</p>
+								{node.error && <small className={`dag-node-recovery-note ${node.status}`}>{node.error}</small>}
+								{node.status === "needs_review" && node.stepRunId && (
+									<div className="dag-node-recovery-action">
+						<button type="button" className="button" disabled={Boolean(reviewingStep)} onClick={() => void resolveReview(node.stepRunId!, "completed")}>
+							{reviewingStep === node.stepRunId ? "正在记录审核…" : "确认步骤已完成"}
+										</button>
+						<button type="button" className="button" disabled={Boolean(reviewingStep)} onClick={() => void resolveReview(node.stepRunId!, "retry")}>
+							批准重试该步骤
+						</button>
+						<small>之后可从最近检查点恢复；先前完成的步骤会跳过。</small>
+									</div>
+								)}
 								{node.dependsOn.length > 0 && (
 									<div className="dag-node-deps">
 										<span>依赖:</span>
@@ -127,6 +201,7 @@ export function TaskDagFlow({ task, run }: TaskDagFlowProps) {
 						</div>
 					))}
 				</div>
+				</>
 			) : (
 				<div className="task-dag-pipeline-row">
 					{canonicalStages.map((stage, index) => (
@@ -138,7 +213,7 @@ export function TaskDagFlow({ task, run }: TaskDagFlowProps) {
 											<Check size={11} />
 										) : stage.status === "running" ? (
 											<RefreshCw size={11} className="spinning" />
-										) : stage.status === "failed" ? (
+										) : stage.status === "failed" || stage.status === "cancelled" ? (
 											<X size={11} />
 										) : (
 											<span>{index + 1}</span>
@@ -157,6 +232,7 @@ export function TaskDagFlow({ task, run }: TaskDagFlowProps) {
 					))}
 				</div>
 			)}
+			{reviewError && <p className="task-dag-recovery-error" role="alert">{reviewError}</p>}
 		</div>
 	);
 }

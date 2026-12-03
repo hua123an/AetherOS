@@ -1,4 +1,4 @@
-name: Release macOS Tauri Desktop
+name: Release macOS Electron Desktop
 
 on:
   push:
@@ -35,10 +35,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: x86_64
-            rust_target: x86_64-apple-darwin
+          - arch: x64
           - arch: arm64
-            rust_target: aarch64-apple-darwin
 
     steps:
       - name: Checkout release tag
@@ -58,25 +56,20 @@ jobs:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          test "$RELEASE_TAG" = "v$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          test "$RELEASE_TAG" = "v$(node -p "require('./apps/desktop/package.json').version")"
           test "$(git tag --points-at HEAD --list "$RELEASE_TAG")" = "$RELEASE_TAG"
 
       - name: Install dependencies
         run: yarn install --frozen-lockfile --non-interactive
 
-      - name: Add Rust cross-compile target
-        run: rustup target add ${{ matrix.rust_target }}
-
-      - name: Build and package complete Tauri app
-        env:
-          CARGO_TARGET: ${{ matrix.rust_target }}
-        run: bash scripts/package-tauri-app.sh
+      - name: Build and package Electron app
+        run: yarn --cwd apps/desktop package:electron:${{ matrix.arch }}
 
       - name: Upload verified app archive
         uses: actions/upload-artifact@v4
         with:
-          name: openpi-macos-${{ matrix.arch }}
-          path: target/${{ matrix.rust_target }}/release/bundle/OpenPI_*.zip
+          name: aether-macos-${{ matrix.arch }}
+          path: apps/desktop/release/*.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -94,7 +87,7 @@ jobs:
       - name: Download app archives
         uses: actions/download-artifact@v4
         with:
-          pattern: openpi-macos-*
+          pattern: aether-macos-*
           path: all-assets
           merge-multiple: true
 
@@ -102,26 +95,26 @@ jobs:
         run: |
           set -euo pipefail
           cd all-assets
-          test -f OpenPI_*_x86_64.zip
-          test -f OpenPI_*_arm64.zip
+          test "$(find . -maxdepth 1 -name '*.zip' | wc -l | tr -d ' ')" = "2"
           sha256sum -- *.zip > SHA256SUMS
           ls -lh
 
       - name: Publish or update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
           IS_DRAFT: ${{ github.event.inputs.draft == 'true' }}
           IS_PRERELEASE: ${{ github.event.inputs.prerelease == 'true' }}
         run: |
           set -euo pipefail
           cd all-assets
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" --clobber ./*.zip SHA256SUMS
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$GH_REPO" --clobber ./*.zip SHA256SUMS
           else
             flags=()
             if [[ "$IS_DRAFT" == true ]]; then flags+=(--draft); fi
             if [[ "$IS_PRERELEASE" == true ]]; then flags+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" ./*.zip SHA256SUMS \
-              --verify-tag --title "OpenPI $RELEASE_TAG" --generate-notes "${flags[@]}"
+            gh release create "$RELEASE_TAG" --repo "$GH_REPO" ./*.zip SHA256SUMS \
+              --verify-tag --title "AetherOS $RELEASE_TAG" --generate-notes "${flags[@]}"
           fi

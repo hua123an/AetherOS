@@ -79,14 +79,14 @@ OpenPI 不应该做成一个“功能更多的 Chat 界面”，也不应该重�
 | **Feedback** | 用户对 Agent 本身的评价与显式纠正 | 7 天 | 转化为经验后平滑归档 |
 | **Temporary** | 当日上下文、待办暂存 | 1 天 | 24 小时后自然过期 |
 
-* **1500 Tokens 硬顶动态上下文切片器 (`context_builder.rs`)**：
+* **1500 Tokens 硬顶动态上下文切片器 (`context_builder`)**：
   在主回复生成前，动态检索并打分候选记忆，按预算上限 1500 tokens 格式化切片注入 `[OpenPI Personal Memory Context]`，彻底防止 Prompt 无节制膨胀与成本失控。
 
-### 2.2 长程目标状态机 (`goal.rs`)
+### 2.2 长程目标状态机 (`goal`)
 * 状态拓扑：`Draft` $\to$ `Active` $\rightleftharpoons$ `Blocked` / `Waiting` $\to$ `Completed` / `Cancelled` $\to$ `Archived`。
 * 进度管理：`0.0 ~ 1.0` 连续标尺；当进度达到 `1.0` 时自动结项，跨越会话持续推动主线演进。
 
-### 2.3 主动服务与晨报引擎 (`proactive.rs`)
+### 2.3 主动服务与晨报引擎 (`proactive`)
 * 每天早晨或冷启动时，自动汇总：
   1. **时段智能问候**：根据时间与用户昵称个性化生成；
   2. **主线聚焦 (Daily Focus)**：当前最重要的 Active 目标与下一步具体行动；
@@ -96,7 +96,7 @@ OpenPI 不应该做成一个“功能更多的 Chat 界面”，也不应该重�
 
 ## 3. v1.1 工业级生产防线 (openpi-safety)
 
-### 3.1 故障模型与熔断器 (`circuit_breaker.rs`)
+### 3.1 故障模型与熔断器 (`circuit_breaker`)
 建立严密的状态转移机制，杜绝 Agent 因连续异常失控消耗系统资源：
 ```text
            [3次连续失败]              [30s 冷却结束]
@@ -115,7 +115,7 @@ OpenPI 不应该做成一个“功能更多的 Chat 界面”，也不应该重�
   * 子 Agent 递归调用深度 $\le 2$；
   * 全局 Kill Switch 强停通道（秒级释放全部子任务）。
 
-### 3.2 分层资源预算管理器 (`budget.rs`)
+### 3.2 分层资源预算管理器 (`budget`)
 * **30% vs 70% 配额拓扑**：
   * **30% Personal Agent 配额**：供感知、记忆索引、离散决策与主动晨报使用；
   * **70% Execution Core 配额**：供 Agent 主循环、子工具执行、多步工作流消耗。
@@ -123,14 +123,14 @@ OpenPI 不应该做成一个“功能更多的 Chat 界面”，也不应该重�
   $$\text{Reserve (预扣)} \longrightarrow \text{Execute (执行)} \longrightarrow \text{Meter (遥测核销)} \longrightarrow \text{Release (未耗释放)} \longrightarrow \text{Report (入账审计)}$$
 * 当资源使用率 $\ge 85\%$ 时，触发告警并强制降级行动（仅观察、不主动调用昂贵大模型）。
 
-### 3.3 离散可测决策矩阵 (`decision.rs`)
+### 3.3 离散可测决策矩阵 (`decision`)
 彻底废弃连续浮点数乘积，改用工程可单测的 0~3 标度离散等级与有限确定性规则集：
 * **输入维度**：`Importance (0~3)`, `GoalRelevance (0~3)`, `Confidence (0~3)`, `Risk (0~3)`, `ExpectedValue (0~3)`, `InterruptionCost (0~3)`, `ActionCost (0~3)`, `HasPermission (bool)`。
 * **有限动作输出**：
   `IGNORE`（静默忽略）、`REMEMBER`（记入经验）、`SUGGEST`（低打扰卡片提示）、`ASK`（征求用户确认）、`PREPARE`（就绪准备）、`EXECUTE`（自主执行）、`RESUME`（恢复执行）、`MONITOR`（持续观察）。
 * 保证所有决策分支均具备确定性单元测试覆盖。
 
-### 3.4 学习防污染与归因回滚层 (`attribution.rs`)
+### 3.4 学习防污染与归因回滚层 (`attribution`)
 * **归因分流三叉戟**：
   * `PreferenceChange`：用户行为模式改变 $\to$ 形成候选偏好 $\to$ 证据链沉淀；
   * `RequirementChange`：临时项目需求变动 $\to$ 仅作用于当前项目/会话，绝不污染全局偏好；

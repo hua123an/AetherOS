@@ -18,6 +18,11 @@ describe("initialView", () => {
 		expect(initialView("", "memory")).toBe("memory");
 	});
 
+	it("normalizes the legacy settings route to the settings surface", () => {
+		expect(initialView("#/settings", null)).toBe("capabilities");
+		expect(initialView("", "settings")).toBe("capabilities");
+	});
+
 	it("falls back to today for an unknown route", () => {
 		expect(initialView("#/nope", null)).toBe("today");
 	});
@@ -26,6 +31,7 @@ describe("initialView", () => {
 describe("viewFromHash", () => {
 	it("parses the view segment and rejects unknown routes", () => {
 		expect(viewFromHash("#/activity")).toBe("activity");
+		expect(viewFromHash("#/settings")).toBe("capabilities");
 		expect(viewFromHash("#/nope")).toBeUndefined();
 	});
 });

@@ -1,6 +1,6 @@
 /**
  * Cloud sync bridge — forwards the Supabase session (owned by the renderer) to
- * the Rust daemon, which does the actual data sync (Supabase PostgREST + RLS).
+ * the Node daemon, which does the actual data sync (Supabase PostgREST + RLS).
  *
  * The renderer is the single owner of the session because Supabase rotates the
  * refresh token; two independent refreshers would invalidate each other. So we
@@ -65,7 +65,7 @@ export function initCloudSyncBridge() {
 	void pushSession(supabase.getSession());
 
 	// Register the current workspace so its .pi/memory is included in the sync.
-	const workspace = window.localStorage.getItem("openpi-code-workspace");
+	const workspace = window.localStorage.getItem("aether-code-workspace");
 	if (workspace) {
 		void desktopApi.cloudRegisterProject(workspace).catch(() => {
 			/* daemon may be offline */

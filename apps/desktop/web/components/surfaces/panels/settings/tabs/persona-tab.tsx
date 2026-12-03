@@ -15,7 +15,7 @@ export const PersonaTab: FC = () => {
 	const [codeStyle, setCodeStyle] = useState("");
 
 	// Assistant persona fields
-	const [assistantName, setAssistantName] = useState("OpenPI 架构助手");
+	const [assistantName, setAssistantName] = useState("AetherOS 架构助手");
 	const [assistantRole, setAssistantRole] = useState("硬核结对工程师 / 交付参谋");
 	const [tone, setTone] = useState<"concise" | "professional" | "friendly" | "custom">("concise");
 	const [customTonePrompt, setCustomTonePrompt] = useState("");
@@ -66,7 +66,7 @@ export const PersonaTab: FC = () => {
 			setProfile(payload);
 			setSaveToast("人设与偏好已保存，即刻注入后续所有对话！");
 			setTimeout(() => setSaveToast(null), 3000);
-			window.dispatchEvent(new Event("openpi:profile-changed"));
+			window.dispatchEvent(new Event("aether:profile-changed"));
 		} catch (err) {
 			setSaveToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
 		} finally {
@@ -84,8 +84,8 @@ export const PersonaTab: FC = () => {
 			{/* Top Header Row with Action Button */}
 			<div className="persona-header-row">
 				<div className="settings-view-header">
-					<h2>人设定制与个性化偏好</h2>
-					<p>定制你的称谓、开发习惯与助手的语气人设，作为最高优先级系统元指令注入大模型。</p>
+						<h2>人设与偏好</h2>
+						<p>设置称呼、工作习惯，以及助手的回答方式。</p>
 				</div>
 				<button
 					type="button"
@@ -108,7 +108,7 @@ export const PersonaTab: FC = () => {
 						borderRadius: "12px",
 						background: saveToast.includes("失败") ? "rgba(239, 68, 68, 0.12)" : "rgba(34, 197, 94, 0.12)",
 						border: saveToast.includes("失败") ? "1px solid rgba(239, 68, 68, 0.3)" : "1px solid rgba(34, 197, 94, 0.3)",
-						color: saveToast.includes("失败") ? "var(--color-danger, #ef4444)" : "var(--color-success, #22c55e)",
+						color: saveToast.includes("失败") ? "var(--danger)" : "var(--ok)",
 						fontSize: "13px",
 						fontWeight: 500,
 					}}
@@ -126,8 +126,8 @@ export const PersonaTab: FC = () => {
 							<UserRound size={18} />
 						</div>
 						<div className="settings-section-card-title">
-							<h3>用户画像 (我是谁 & 我的习惯)</h3>
-							<span>便于助手精准对齐你的工程水准、沟通风格与交付契约</span>
+								<h3>关于你</h3>
+								<span>帮助助手适配你的背景与工作方式</span>
 						</div>
 					</div>
 				</div>
@@ -225,8 +225,8 @@ export const PersonaTab: FC = () => {
 							<Bot size={18} />
 						</div>
 						<div className="settings-section-card-title">
-							<h3>助手人设与语气风格 (助手是谁 & 怎么跟我说话)</h3>
-							<span>定制结对助手身份与语言风格契约</span>
+								<h3>助手风格</h3>
+								<span>设置助手的名称、角色与回答语气</span>
 						</div>
 					</div>
 				</div>
@@ -242,7 +242,7 @@ export const PersonaTab: FC = () => {
 								id="assistant-name"
 								type="text"
 								className="persona-input"
-								placeholder="例如：OpenPI 架构助手"
+								placeholder="例如：AetherOS 架构助手"
 								value={assistantName}
 								onChange={(e) => setAssistantName(e.target.value)}
 							/>
@@ -276,23 +276,23 @@ export const PersonaTab: FC = () => {
 								{[
 									{
 										id: "concise" as const,
-										title: "⚡ 极简干练",
-										desc: "直奔主题，避免套话与客套反问，先给结论并直接交付解法与代码。",
+											title: "极简干练",
+											desc: "直奔主题，先给结论和可执行方案。",
 									},
 									{
 										id: "professional" as const,
-										title: "🔬 严谨专业",
-										desc: "逻辑缜密，全面剖析系统根因，结构化分点陈述与权衡考量。",
+											title: "严谨专业",
+											desc: "结构化分析原因、方案与取舍。",
 									},
 									{
 										id: "friendly" as const,
-										title: "🤝 亲切自然",
-										desc: "温和耐受，通俗生动，如并肩作战的敏捷结对战友与伙伴。",
+											title: "亲切自然",
+											desc: "表达自然易懂，像并肩协作的伙伴。",
 									},
 									{
 										id: "custom" as const,
-										title: "🎨 自定义语气",
-										desc: "自由输入你期望的特定语气与交互约束细则。",
+											title: "自定义语气",
+											desc: "补充你偏好的语气和互动规则。",
 									},
 								].map((item) => {
 									const isSelected = tone === item.id;

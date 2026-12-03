@@ -1,4 +1,4 @@
-/* OpenPI Personal Agent OS - Today Dashboard Stylesheet (v1.1)
+/* AetherOS Personal Agent OS - Today Dashboard Stylesheet (v1.1)
  *
  * 注意：`TodayOsDashboard` 组件本身已被 `NowSurface` 取代并删除，但这份样式表
  * **仍在使用** —— Workspace / Projects / Goals / Activity 四个 surface 都 import 它。
@@ -49,7 +49,7 @@
 	border-radius: 50%;
 }
 .today-os-dot.red { background: #ff5f56; border: 1px solid #e0443e; }
-.today-os-dot.yellow { background: #ffbd2e; border: 1px solid #dea123; }
+.today-os-dot.yellow { background: #eab308; border: 1px solid #ca8a04; }
 .today-os-dot.green { background: #27c93f; border: 1px solid #1aab29; }
 
 .today-os-brand {
@@ -62,13 +62,13 @@
 .today-os-brand-logo {
 	width: 24px;
 	height: 24px;
-	background: linear-gradient(135deg, #f97316 0%, #ea580c 100%);
+	background: var(--accent);
 	border-radius: 7px;
 	display: flex;
 	align-items: center;
 	justify-content: center;
 	color: #fff;
-	box-shadow: 0 2px 8px rgba(249, 115, 22, 0.35);
+	box-shadow: 0 2px 8px var(--accent-soft);
 }
 
 .today-os-brand-titles {
@@ -110,8 +110,8 @@
 
 .today-os-search-input-wrap:focus-within {
 	background: rgba(255, 255, 255, 0.08);
-	border-color: rgba(249, 115, 22, 0.5);
-	box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.12);
+	border-color: var(--accent-soft);
+	box-shadow: 0 0 0 3px var(--accent-soft);
 	color: #f1f5f9;
 }
 
@@ -152,15 +152,15 @@
 	border-radius: 8px;
 	background: transparent;
 	border: none;
-	color: #94a3b8;
+	color: var(--text-tertiary);
 	cursor: pointer;
 	position: relative;
 	transition: all 0.15s ease;
 }
 
 .today-os-icon-btn:hover {
-	background: rgba(255, 255, 255, 0.08);
-	color: #f1f5f9;
+	background: var(--bg-hover);
+	color: var(--text);
 }
 
 .today-os-badge-dot {
@@ -170,7 +170,7 @@
 	width: 6px;
 	height: 6px;
 	border-radius: 50%;
-	background: #f97316;
+	background: var(--accent);
 }
 
 .today-os-avatar-btn {
@@ -194,8 +194,8 @@
 }
 
 .today-os-avatar-btn:hover {
-	border-color: #f97316;
-	box-shadow: 0 0 10px rgba(249, 115, 22, 0.3);
+	border-color: var(--accent);
+	box-shadow: 0 0 10px var(--accent-soft);
 }
 
 /* 主三栏视窗容器 */
@@ -233,7 +233,7 @@
 
 .today-os-sidebar-search-wrap:focus-within {
 	background: rgba(255, 255, 255, 0.08);
-	border-color: rgba(249, 115, 22, 0.4);
+	border-color: var(--accent-soft);
 	color: #f1f5f9;
 }
 
@@ -274,10 +274,10 @@
 }
 
 .today-os-nav-item.active {
-	background: linear-gradient(90deg, rgba(249, 115, 22, 0.16) 0%, rgba(249, 115, 22, 0.05) 100%);
-	color: #f97316;
+	background: var(--accent-soft);
+	color: var(--accent);
 	font-weight: 600;
-	border: 1px solid rgba(249, 115, 22, 0.3);
+	border: 1px solid var(--accent-soft);
 }
 
 .today-os-nav-item-icon {
@@ -305,7 +305,7 @@
 }
 
 .today-os-nav-item.active .today-os-nav-item-desc {
-	color: rgba(249, 115, 22, 0.75);
+	color: var(--accent-soft);
 }
 
 .today-os-sidebar-divider {
@@ -369,8 +369,8 @@
 }
 
 .today-os-project-item.selected {
-	background: rgba(249, 115, 22, 0.08);
-	border: 1px solid rgba(249, 115, 22, 0.35);
+	background: var(--accent-soft);
+	border: 1px solid var(--accent-soft);
 	color: #f1f5f9;
 }
 
@@ -488,9 +488,9 @@
 	width: 210px !important;
 	padding: 8px !important;
 	border-radius: 12px !important;
-	background: rgba(15, 23, 42, 0.95) !important;
-	border: 1px solid rgba(255, 255, 255, 0.12) !important;
-	box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5) !important;
+	background: var(--bg-elevated) !important;
+	border: 1px solid var(--border) !important;
+	box-shadow: 0 12px 32px color-mix(in srgb, var(--text) 22%, transparent) !important;
 	backdrop-filter: blur(24px) !important;
 	-webkit-backdrop-filter: blur(24px) !important;
 	z-index: 1000 !important;
@@ -508,9 +508,9 @@
 	height: 32px;
 	border-radius: 50%;
 	overflow: hidden;
-	background: #334155;
+	background: var(--bg-muted);
 	flex-shrink: 0;
-	border: 1px solid rgba(255, 255, 255, 0.15);
+	border: 1px solid var(--border);
 }
 
 .today-os-popover-avatar img {
@@ -522,20 +522,20 @@
 .today-os-popover-name {
 	font-size: 13px;
 	font-weight: 600;
-	color: #f8fafc;
+	color: var(--text);
 	line-height: 1.2;
 }
 
 .today-os-popover-desc {
 	font-size: 10.5px;
-	color: #10b981;
+	color: var(--text-muted);
 	line-height: 1.2;
 	margin-top: 2px;
 }
 
 .today-os-profile-popover-divider {
 	height: 1px;
-	background: rgba(255, 255, 255, 0.08);
+	background: var(--border-subtle);
 	margin: 6px 0;
 }
 
@@ -548,7 +548,7 @@
 	border-radius: 8px;
 	background: transparent;
 	border: none;
-	color: #cbd5e1;
+	color: var(--text-secondary);
 	font-size: 12px;
 	font-weight: 500;
 	cursor: pointer;
@@ -557,8 +557,8 @@
 }
 
 .today-os-popover-item:hover {
-	background: rgba(255, 255, 255, 0.08);
-	color: #f8fafc;
+	background: var(--bg-hover);
+	color: var(--text);
 }
 
 /* 中间主视窗 Hub */
@@ -586,9 +586,8 @@
 	border: 1px solid rgba(255, 255, 255, 0.08);
 	background:
 		linear-gradient(180deg, rgba(13, 20, 36, 0.65) 0%, rgba(10, 15, 26, 0.95) 100%),
-		radial-gradient(circle at 80% 25%, rgba(245, 158, 11, 0.22) 0%, transparent 60%),
-		radial-gradient(circle at 20% 10%, rgba(59, 130, 246, 0.16) 0%, transparent 50%),
-		url("/assets/sunset-mountains.jpg") center/cover no-repeat;
+		radial-gradient(circle at 80% 25%, var(--accent-soft) 0%, transparent 60%),
+		radial-gradient(circle at 20% 10%, rgba(59, 130, 246, 0.16) 0%, transparent 50%);
 }
 
 .today-os-hero-header-row {
@@ -601,8 +600,8 @@
 	display: flex;
 	align-items: center;
 	gap: 6px;
-	background: rgba(249, 115, 22, 0.15);
-	border: 1px solid rgba(249, 115, 22, 0.35);
+	background: var(--accent-soft);
+	border: 1px solid var(--accent-soft);
 	color: #fb923c;
 	font-size: 11.5px;
 	font-weight: 600;
@@ -697,8 +696,8 @@
 	font-size: 11px;
 	font-weight: 600;
 	color: #fb923c;
-	background: rgba(249, 115, 22, 0.14);
-	border: 1px solid rgba(249, 115, 22, 0.3);
+	background: var(--accent-soft);
+	border: 1px solid var(--accent-soft);
 	padding: 2px 9px;
 	border-radius: 12px;
 }
@@ -746,16 +745,16 @@
 
 .today-os-progress-bar-fill {
 	height: 100%;
-	background: linear-gradient(90deg, #f97316 0%, #ea580c 50%, #fde047 100%);
+	background: var(--accent);
 	border-radius: 3px;
-	box-shadow: 0 0 10px rgba(249, 115, 22, 0.55);
+	box-shadow: 0 0 10px var(--accent-soft);
 	transition: width 0.4s ease;
 }
 
 .today-os-progress-percent {
 	font-size: 12px;
 	font-weight: 700;
-	color: #f97316;
+	color: var(--accent);
 }
 
 .today-os-mission-meta-row {
@@ -827,9 +826,9 @@
 }
 
 .today-os-next-icon-wrap.orange {
-	background: rgba(249, 115, 22, 0.12);
-	color: #f97316;
-	border: 1px solid rgba(249, 115, 22, 0.25);
+	background: var(--accent-soft);
+	color: var(--accent);
+	border: 1px solid var(--accent-border);
 }
 
 .today-os-next-item-texts {
@@ -856,7 +855,7 @@
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
-	background: linear-gradient(135deg, #f97316 0%, #ea580c 100%);
+	background: var(--accent);
 	color: #fff;
 	border: none;
 	border-radius: 9px;
@@ -864,14 +863,14 @@
 	font-size: 13px;
 	font-weight: 600;
 	cursor: pointer;
-	box-shadow: 0 4px 16px rgba(249, 115, 22, 0.38);
+	box-shadow: 0 4px 16px var(--accent-soft);
 	transition: all 0.2s ease;
 	width: 100%;
 }
 
 .today-os-cta-orange-btn:hover {
 	transform: translateY(-1px);
-	box-shadow: 0 6px 20px rgba(249, 115, 22, 0.5);
+	box-shadow: 0 6px 20px var(--accent-soft);
 }
 
 .today-os-cta-circle-arrow {
@@ -929,7 +928,7 @@
 	justify-content: center;
 }
 
-.today-os-stat-icon-wrap.orange { background: rgba(249, 115, 22, 0.12); color: #f97316; }
+.today-os-stat-icon-wrap.orange { background: var(--accent-soft); color: var(--accent); }
 .today-os-stat-icon-wrap.blue { background: rgba(59, 130, 246, 0.12); color: #3b82f6; }
 .today-os-stat-icon-wrap.green { background: rgba(16, 185, 129, 0.12); color: #10b981; }
 .today-os-stat-icon-wrap.red { background: rgba(239, 68, 68, 0.12); color: #ef4444; }
@@ -990,7 +989,7 @@
 }
 
 .today-os-section-link:hover {
-	color: #f97316;
+	color: var(--accent);
 }
 
 .today-os-pipeline-track {
@@ -1014,9 +1013,9 @@
 }
 
 .today-os-pipeline-step.active {
-	background: rgba(249, 115, 22, 0.08);
-	border-color: rgba(249, 115, 22, 0.45);
-	box-shadow: 0 0 12px rgba(249, 115, 22, 0.15);
+	background: var(--accent-soft);
+	border-color: var(--accent-soft);
+	box-shadow: 0 0 12px var(--accent-soft);
 }
 
 .today-os-pipeline-step-head {
@@ -1029,7 +1028,7 @@
 }
 
 .today-os-pipeline-step.active .today-os-pipeline-step-head {
-	color: #f97316;
+	color: var(--accent);
 }
 
 .today-os-pipeline-step-desc {
@@ -1076,7 +1075,7 @@
 
 .today-os-action-card:hover {
 	background: rgba(255, 255, 255, 0.05);
-	border-color: rgba(249, 115, 22, 0.3);
+	border-color: var(--accent-soft);
 }
 
 .today-os-action-head {
@@ -1110,16 +1109,16 @@
 }
 
 .today-os-action-btn:hover {
-	border-color: #f97316;
-	color: #f97316;
+	border-color: var(--accent);
+	color: var(--accent);
 }
 
 .today-os-action-btn.primary {
-	background: linear-gradient(135deg, #f97316 0%, #ea580c 100%);
+	background: var(--accent);
 	border: none;
 	color: #fff;
 	font-weight: 600;
-	box-shadow: 0 2px 8px rgba(249, 115, 22, 0.35);
+	box-shadow: 0 2px 8px var(--accent-soft);
 }
 
 /* 底部常驻智能输入框 (Bottom Dock) */
@@ -1164,12 +1163,12 @@
 	display: flex;
 	align-items: center;
 	gap: 6px;
-	background: rgba(255, 255, 255, 0.05);
-	border: 1px solid rgba(255, 255, 255, 0.08);
+	background: var(--bg-subtle);
+	border: 1px solid var(--border);
 	border-radius: 12px;
 	padding: 3px 9px;
 	font-size: 11px;
-	color: #cbd5e1;
+	color: var(--text-secondary);
 	cursor: pointer;
 }
 
@@ -1183,12 +1182,12 @@
 	display: flex;
 	align-items: center;
 	gap: 6px;
-	background: rgba(255, 255, 255, 0.05);
-	border: 1px solid rgba(255, 255, 255, 0.08);
+	background: var(--bg-subtle);
+	border: 1px solid var(--border);
 	border-radius: 12px;
 	padding: 4px 10px;
 	font-size: 11px;
-	color: #94a3b8;
+	color: var(--text-secondary);
 	cursor: pointer;
 }
 
@@ -1196,14 +1195,14 @@
 	width: 28px;
 	height: 28px;
 	border-radius: 50%;
-	background: linear-gradient(135deg, #f97316 0%, #ea580c 100%);
+	background: var(--accent);
 	border: none;
-	color: #fff;
+	color: var(--accent-contrast);
 	display: flex;
 	align-items: center;
 	justify-content: center;
 	cursor: pointer;
-	box-shadow: 0 2px 8px rgba(249, 115, 22, 0.4);
+	box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 35%, transparent);
 	transition: all 0.15s ease;
 }
 
@@ -1269,7 +1268,7 @@
 	width: 28px;
 	height: 28px;
 	border-radius: 7px;
-	background: linear-gradient(135deg, #f97316 0%, #ea580c 100%);
+	background: var(--accent);
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -1296,7 +1295,7 @@
 .today-os-hud-working-note {
 	font-size: 11px;
 	color: #fb923c;
-	background: rgba(249, 115, 22, 0.08);
+	background: var(--accent-soft);
 	padding: 4px 8px;
 	border-radius: 6px;
 	display: flex;
@@ -1372,9 +1371,9 @@
 }
 
 .today-os-chip:hover {
-	color: #f97316;
-	border-color: rgba(249, 115, 22, 0.35);
-	background: rgba(249, 115, 22, 0.08);
+	color: var(--accent);
+	border-color: var(--accent-soft);
+	background: var(--accent-soft);
 }
 
 .today-os-hud-dot-live {
@@ -1482,7 +1481,7 @@
 
 .today-os-hud-grid-item:hover {
 	background: rgba(255, 255, 255, 0.05);
-	border-color: rgba(249, 115, 22, 0.3);
+	border-color: var(--accent-soft);
 }
 
 .today-os-hud-grid-title {
@@ -1533,8 +1532,8 @@
 	padding: 1px 5px;
 	border-radius: 4px;
 }
-.today-os-mem-tag.pref { background: rgba(249, 115, 22, 0.15); color: #f97316; }
-.today-os-mem-tag.goal { background: rgba(234, 179, 8, 0.15); color: #eab308; }
+.today-os-mem-tag.pref { background: var(--accent-soft); color: var(--accent); }
+.today-os-mem-tag.goal { background: var(--accent-soft); color: var(--accent); }
 .today-os-mem-tag.decision { background: rgba(148, 163, 184, 0.15); color: #94a3b8; }
 
 .today-os-recent-mem-date {

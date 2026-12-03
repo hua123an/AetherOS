@@ -19,25 +19,17 @@ import {
 	Zap,
 } from "../../icons.tsx";
 import { MarkdownText } from "../../../lib/markdown";
+import { Badge } from "@/components/ui/notchset/badge";
 
 /**
  * 5.1 Context Reconstruction Card
  * 用户无需重新解释昨天发生的事情，智能体自动恢复长程目标与上下文上下文。
  */
 export function ContextReconstructionCard({
-	goalTitle = "OpenPI Personal Agent OS",
-	progress = 72,
-	completedSteps = [
-		"User Model (用户画像)",
-		"Memory (记忆系统)",
-		"Goal (目标管理)",
-		"Decision (决策引擎)",
-	],
-	nextSteps = [
-		"Reliability (可靠性层)",
-		"Resource Budget (资源配额)",
-		"Learning Attribution (学习归因)",
-	],
+	goalTitle = "",
+	progress = 0,
+	completedSteps = [],
+	nextSteps = [],
 	onNextClick,
 }: {
 	goalTitle?: string;
@@ -91,279 +83,6 @@ export function ContextReconstructionCard({
 	);
 }
 
-/**
- * 6. Working 状态 (Agent Activity: Understanding → Decision → Live Activity)
- * 表达 Agent 正在做什么、为什么这么做。
- */
-export function AgentWorkingActivityCard({
-	goal = "OpenPI Personal Agent OS",
-	intent = "在不污染底层 execution core 的前提下，构建个人可靠性与决策层",
-	decision = "严格冻结底层 openpi-engine，通过统一安全网关挂载 Personal Reliability Layer",
-	activities = [
-		{ title: "检查 Execution Gateway 网关约束", status: "completed" },
-		{ title: "建立 Circuit Breaker 熔断状态机", status: "running" },
-		{ title: "配置 30% / 70% 分层资源配额", status: "pending" },
-		{ title: "注册十大系统不变量看门狗", status: "pending" },
-	],
-}: {
-	goal?: string;
-	intent?: string;
-	decision?: string;
-	activities?: Array<{ title: string; status: "completed" | "running" | "pending" }>;
-}) {
-	return (
-		<div className="agent-working-activity-card" style={{
-			margin: "8px 0 12px",
-			padding: "14px 16px",
-			background: "rgba(18, 24, 38, 0.8)",
-			border: "1px solid rgba(255, 255, 255, 0.08)",
-			borderRadius: "14px",
-			backdropFilter: "blur(20px)",
-		}}>
-			<div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px" }}>
-				<Zap size={14} color="#f97316" />
-				<span style={{ fontSize: "11px", fontWeight: 700, color: "#94a3b8", textTransform: "uppercase", letterSpacing: "0.5px" }}>
-					AGENT ACTIVITY · 理解与决策推演
-				</span>
-			</div>
-
-			{/* Understanding & Decision */}
-			<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", fontSize: "12px", marginBottom: "12px" }}>
-				<div style={{ background: "rgba(255, 255, 255, 0.03)", padding: "10px", borderRadius: "8px" }}>
-					<span style={{ fontSize: "10.5px", color: "#64748b", fontWeight: 600, display: "block" }}>UNDERSTANDING</span>
-					<div style={{ color: "#f8fafc", fontWeight: 600, marginTop: "2px" }}>{goal}</div>
-					<div style={{ color: "#94a3b8", fontSize: "11px", marginTop: "2px" }}>{intent}</div>
-				</div>
-				<div style={{ background: "rgba(255, 255, 255, 0.03)", padding: "10px", borderRadius: "8px" }}>
-					<span style={{ fontSize: "10.5px", color: "#64748b", fontWeight: 600, display: "block" }}>DECISION</span>
-					<div style={{ color: "#38bdf8", fontWeight: 600, marginTop: "2px" }}>Protect Core & Compose Layer</div>
-					<div style={{ color: "#94a3b8", fontSize: "11px", marginTop: "2px" }}>{decision}</div>
-				</div>
-			</div>
-
-			{/* Live Activity timeline */}
-			<div>
-				<span style={{ fontSize: "10.5px", color: "#94a3b8", fontWeight: 600, display: "block", marginBottom: "6px" }}>
-					LIVE ACTIVITY 流水线
-				</span>
-				<div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-					{activities.map((act, i) => (
-						<div key={i} style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px" }}>
-							{act.status === "completed" ? (
-								<CheckCircle2 size={13} color="#10b981" />
-							) : act.status === "running" ? (
-								<RefreshCw size={13} color="#38bdf8" className="spin" />
-							) : (
-								<Circle size={13} color="#64748b" />
-							)}
-							<span style={{
-								color: act.status === "running" ? "#38bdf8" : act.status === "completed" ? "#cbd5e1" : "#64748b",
-								fontWeight: act.status === "running" ? 600 : 400,
-							}}>
-								{act.title}
-							</span>
-						</div>
-					))}
-				</div>
-			</div>
-		</div>
-	);
-}
-
-/**
- * 7. Decision 状态 (Interactive Decision Engine UI)
- * 当智能体需要用户做关键架构或权限决策时呈现。
- */
-export function AgentDecisionPromptCard({
-	title = "AGENT NEEDS YOUR DECISION",
-	description = "在后台任务失败时检测到两种可行的恢复策略，请选择你的首选方式：",
-	optionA = {
-		label: "A: 自动重试 (Automatic retry)",
-		desc: "最高可靠性，后台自动执行 Canary Probing 恢复，但会消耗稍多资源",
-		buttonText: "选择方案 A (自动重试)",
-		prompt: "请采用方案 A：自动重试以确保任务最高可靠性，并设置最大重试上限为 2 次。",
-	},
-	optionB = {
-		label: "B: 重试前请示 (Ask before retrying)",
-		desc: "极低资源消耗与零自作主张，但在异常发生时需要人工确认",
-		buttonText: "选择方案 B (请示确认)",
-		prompt: "请采用方案 B：在重试前向我请示确认，节约资源并保持白盒受控。",
-	},
-	onSelectOption,
-}: {
-	title?: string;
-	description?: string;
-	optionA?: { label: string; desc: string; buttonText: string; prompt: string };
-	optionB?: { label: string; desc: string; buttonText: string; prompt: string };
-	onSelectOption: (prompt: string) => void;
-}) {
-	return (
-		<div className="agent-decision-prompt-card" style={{
-			margin: "12px 0 16px",
-			padding: "16px",
-			background: "rgba(18, 24, 38, 0.9)",
-			border: "1px solid rgba(249, 115, 22, 0.35)",
-			borderRadius: "14px",
-			boxShadow: "0 6px 24px rgba(249, 115, 22, 0.12)",
-		}}>
-			<div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
-				<Shield size={14} color="#f97316" />
-				<span style={{ fontSize: "11px", fontWeight: 700, color: "#f97316", letterSpacing: "0.5px" }}>
-					{title}
-				</span>
-			</div>
-			<p style={{ margin: "0 0 12px", fontSize: "12.5px", color: "#cbd5e1" }}>
-				{description}
-			</p>
-
-			<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
-				{/* Option A */}
-				<div style={{
-					background: "rgba(255, 255, 255, 0.03)",
-					border: "1px solid rgba(255, 255, 255, 0.08)",
-					borderRadius: "10px",
-					padding: "12px",
-					display: "flex",
-					flexDirection: "column",
-					justifyContent: "space-between",
-					gap: "10px",
-				}}>
-					<div>
-						<div style={{ fontSize: "13px", fontWeight: 600, color: "#f8fafc" }}>{optionA.label}</div>
-						<div style={{ fontSize: "11.5px", color: "#94a3b8", marginTop: "4px", lineHeight: 1.4 }}>{optionA.desc}</div>
-					</div>
-					<button
-						type="button"
-						onClick={() => onSelectOption(optionA.prompt)}
-						style={{
-							padding: "7px 12px",
-							borderRadius: "7px",
-							background: "#f97316",
-							border: "none",
-							color: "#fff",
-							fontSize: "12px",
-							fontWeight: 600,
-							cursor: "pointer",
-							transition: "all 0.15s ease",
-						}}
-					>
-						{optionA.buttonText}
-					</button>
-				</div>
-
-				{/* Option B */}
-				<div style={{
-					background: "rgba(255, 255, 255, 0.03)",
-					border: "1px solid rgba(255, 255, 255, 0.08)",
-					borderRadius: "10px",
-					padding: "12px",
-					display: "flex",
-					flexDirection: "column",
-					justifyContent: "space-between",
-					gap: "10px",
-				}}>
-					<div>
-						<div style={{ fontSize: "13px", fontWeight: 600, color: "#f8fafc" }}>{optionB.label}</div>
-						<div style={{ fontSize: "11.5px", color: "#94a3b8", marginTop: "4px", lineHeight: 1.4 }}>{optionB.desc}</div>
-					</div>
-					<button
-						type="button"
-						onClick={() => onSelectOption(optionB.prompt)}
-						style={{
-							padding: "7px 12px",
-							borderRadius: "7px",
-							background: "rgba(255, 255, 255, 0.08)",
-							border: "1px solid rgba(255, 255, 255, 0.12)",
-							color: "#cbd5e1",
-							fontSize: "12px",
-							fontWeight: 600,
-							cursor: "pointer",
-							transition: "all 0.15s ease",
-						}}
-					>
-						{optionB.buttonText}
-					</button>
-				</div>
-			</div>
-		</div>
-	);
-}
-
-/**
- * 8. Execution 状态
- * 直接在中间 Workspace 展开，默认抽象，按需展开。
- */
-export function AgentExecutionOverviewCard({
-	goalTitle = "OpenPI Personal Agent OS",
-	workflow = ["Analyze", "Design", "Implement", "Review"],
-	currentAction = "Implementing reliability/circuit-breaker.ts",
-	tools = ["filesystem", "terminal", "git"],
-	backgroundTasks = 2,
-}: {
-	goalTitle?: string;
-	workflow?: string[];
-	currentAction?: string;
-	tools?: string[];
-	backgroundTasks?: number;
-}) {
-	return (
-		<div className="agent-execution-overview-card" style={{
-			margin: "8px 0 12px",
-			padding: "12px 14px",
-			background: "rgba(15, 23, 42, 0.65)",
-			border: "1px solid rgba(255, 255, 255, 0.08)",
-			borderRadius: "12px",
-			fontSize: "12px",
-		}}>
-			<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "8px" }}>
-				<div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-					<Terminal size={13} color="#38bdf8" />
-					<span style={{ fontSize: "11px", fontWeight: 700, color: "#94a3b8" }}>EXECUTION · 核心执行工作流</span>
-				</div>
-				<span style={{ fontSize: "11px", color: "#64748b" }}>后台任务: {backgroundTasks} 个活跃</span>
-			</div>
-
-			<div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "8px", flexWrap: "wrap" }}>
-				<span style={{ fontSize: "11px", color: "#64748b" }}>Workflow:</span>
-				{workflow.map((w, idx) => (
-					<React.Fragment key={w}>
-						<span style={{
-							padding: "1px 6px",
-							borderRadius: "4px",
-							fontSize: "11px",
-							background: idx === 2 ? "rgba(56, 189, 248, 0.15)" : "rgba(255, 255, 255, 0.04)",
-							color: idx === 2 ? "#38bdf8" : "#94a3b8",
-							fontWeight: idx === 2 ? 600 : 400,
-						}}>
-							{w}
-						</span>
-						{idx < workflow.length - 1 && <span style={{ color: "#475569", fontSize: "10px" }}>→</span>}
-					</React.Fragment>
-				))}
-			</div>
-
-			<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "11.5px" }}>
-				<div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-					<span style={{ color: "#38bdf8" }}>● 正在执行:</span>
-					<span style={{ color: "#f8fafc", fontFamily: "monospace" }}>{currentAction}</span>
-				</div>
-				<div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-					{tools.map((t) => (
-						<span key={t} style={{
-							fontSize: "10px",
-							padding: "1px 5px",
-							borderRadius: "3px",
-							background: "rgba(255, 255, 255, 0.05)",
-							color: "#94a3b8",
-						}}>
-							✓ {t}
-						</span>
-					))}
-				</div>
-			</div>
-		</div>
-	);
-}
 
 /**
  * 结构化交付成果物模型
@@ -560,7 +279,7 @@ export function AgentOutcomeCard({
 							width: "22px",
 							height: "22px",
 							borderRadius: "6px",
-							background: "linear-gradient(135deg, #f97316 0%, #ea580c 100%)",
+							background: "var(--accent)",
 							display: "flex",
 							alignItems: "center",
 							justifyContent: "center",
@@ -740,8 +459,8 @@ export function AgentOutcomeCard({
 					}}
 				>
 					<div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-						<Sparkles size={13} color="#f97316" />
-						<span style={{ fontSize: "11px", fontWeight: 700, color: "#f97316", textTransform: "uppercase" }}>
+						<Sparkles size={13} color="var(--accent)" />
+						<span style={{ fontSize: "11px", fontWeight: 700, color: "var(--accent)", textTransform: "uppercase" }}>
 							PROPOSAL & DECISION · 智能体提议待裁决
 						</span>
 					</div>
@@ -761,12 +480,12 @@ export function AgentOutcomeCard({
 										fontSize: "12px",
 										fontWeight: opt.primary ? 600 : 400,
 										background: opt.primary
-											? "linear-gradient(135deg, #f97316 0%, #ea580c 100%)"
+											? "var(--accent)"
 											: "rgba(255, 255, 255, 0.05)",
 										color: opt.primary ? "#fff" : "#cbd5e1",
 										border: opt.primary ? "none" : "1px solid rgba(255, 255, 255, 0.1)",
 										cursor: "pointer",
-										boxShadow: opt.primary ? "0 2px 8px rgba(249, 115, 22, 0.35)" : "none",
+										boxShadow: opt.primary ? "0 2px 8px var(--accent-soft)" : "none",
 										transition: "all 0.15s ease",
 									}}
 									onMouseEnter={(e) => {
@@ -884,11 +603,11 @@ export function parseAnswerBrief(rawText: string): AnswerBrief | null {
 }
 
 
-const BRIEF_STATUS_META: Record<AnswerBrief["status"], { label: string; color: string }> = {
-	done: { label: "已完成", color: "var(--ok, #10b981)" },
-	working: { label: "进行中", color: "var(--accent, #2563eb)" },
-	confirm: { label: "待确认", color: "var(--warn, #f59e0b)" },
-	blocked: { label: "受阻", color: "var(--danger, #ef4444)" },
+const BRIEF_STATUS_META: Record<AnswerBrief["status"], { label: string; tone: "ready" | "running" | "attention" | "review" }> = {
+	done: { label: "已完成", tone: "ready" },
+	working: { label: "进行中", tone: "running" },
+	confirm: { label: "待确认", tone: "attention" },
+	blocked: { label: "受阻", tone: "attention" },
 };
 
 /**
@@ -907,67 +626,26 @@ export function AnswerBriefCard({
 
 	return (
 		<div
-			className="pa-answer-brief"
-			style={{
-				display: "flex",
-				flexDirection: "column",
-				gap: 12,
-				margin: "4px 0 12px",
-				padding: "14px 16px",
-				background: "var(--bg-elevated)",
-				border: "1px solid var(--border)",
-				borderRadius: 12,
-				boxShadow: "var(--shadow-soft)",
-			}}
+			data-notchset
+			className="mb-3 flex flex-col gap-3 border border-solid border-[var(--notchset-rule)] bg-[var(--notchset-tool)] p-4 text-foreground"
 		>
-			<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-				<Sparkles size={13} style={{ color: "var(--accent)" }} />
-				<span
-					style={{
-						fontSize: 11.5,
-						fontWeight: 700,
-						color: "var(--text-secondary)",
-						letterSpacing: "0.04em",
-					}}
-				>
-					结论
-				</span>
-				<span
-					style={{
-						marginLeft: "auto",
-						fontSize: 11,
-						fontWeight: 600,
-						padding: "1px 8px",
-						borderRadius: 999,
-						color: meta.color,
-						border: `1px solid ${meta.color}`,
-						background: "var(--bg-muted)",
-					}}
-				>
-					● {meta.label}
+			<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+				<Badge variant="outline">ANSWER</Badge>
+				<span className="font-mono text-[10px] tracking-[0.14em] text-muted-foreground">结论简报</span>
+				<span className="ms-auto">
+					<Badge tone={meta.tone}>{meta.label}</Badge>
 				</span>
 			</div>
 
-			{brief.tldr && (
-				<div style={{ fontSize: 14, fontWeight: 600, color: "var(--text)", lineHeight: 1.55 }}>
-					{brief.tldr}
-				</div>
-			)}
+			{brief.tldr && <div className="text-[14px] leading-relaxed font-semibold">{brief.tldr}</div>}
 
 			{brief.points.length > 0 && (
-				<div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+				<div className="flex flex-col gap-1.5">
 					{brief.points.map((p, i) => (
-						<div
-							key={i}
-							style={{
-								display: "flex",
-								gap: 8,
-								fontSize: 12.5,
-								color: "var(--text-secondary)",
-								lineHeight: 1.5,
-							}}
-						>
-							<span style={{ color: "var(--accent)", flexShrink: 0 }}>•</span>
+						<div key={i} className="flex gap-2 text-[12.5px] leading-relaxed text-muted-foreground">
+							<span className="flex-none font-mono text-[10px] text-[var(--nb-signal-text)]">
+								{String(i + 1).padStart(2, "0")}
+							</span>
 							<span>{p}</span>
 						</div>
 					))}
@@ -975,22 +653,14 @@ export function AnswerBriefCard({
 			)}
 
 			{brief.suggestions.length > 0 && (
-				<div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-					<span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>建议：</span>
+				<div className="flex flex-wrap items-center gap-2">
+					<span className="font-mono text-[10px] tracking-[0.1em] text-muted-foreground">NEXT</span>
 					{brief.suggestions.map((s, i) => (
 						<button
 							key={i}
 							type="button"
 							onClick={() => onSuggestion?.(s)}
-							style={{
-								fontSize: 11.5,
-								padding: "3px 10px",
-								borderRadius: 999,
-								border: "1px solid var(--border)",
-								background: "var(--accent-soft)",
-								color: "var(--accent)",
-								cursor: "pointer",
-							}}
+							className="cursor-pointer border border-solid border-border px-2.5 py-1 font-mono text-[10px] tracking-[0.08em] text-foreground uppercase transition-colors hover:border-foreground hover:bg-accent"
 						>
 							{s}
 						</button>
@@ -999,38 +669,32 @@ export function AnswerBriefCard({
 			)}
 
 			{brief.body && (
-				<div>
+				<div className="border-t border-solid border-border pt-2.5">
 					<button
 						type="button"
 						onClick={() => setExpanded((v) => !v)}
-						style={{
-							display: "inline-flex",
-							alignItems: "center",
-							gap: 6,
-							fontSize: 11.5,
-							color: "var(--text-muted)",
-							background: "transparent",
-							border: "none",
-							cursor: "pointer",
-							padding: 0,
-						}}
+						className="flex cursor-pointer items-center gap-1.5 bg-transparent p-0 font-mono text-[10px] tracking-[0.1em] text-muted-foreground uppercase transition-colors hover:text-foreground"
 					>
 						<ChevronDown
 							size={12}
-							style={{
-								transform: expanded ? "rotate(180deg)" : "none",
-								transition: "transform 0.15s ease",
-							}}
+							className="transition-transform duration-200"
+							style={{ transform: expanded ? "rotate(180deg)" : "none" }}
 						/>
 						{expanded ? "收起完整回答" : "展开完整回答"}
 					</button>
 					{expanded && (
+						// The card is a [data-notchset] scope, which remaps --accent to
+						// the Notchset palette. The legacy Markdown pipeline colours
+						// inline code with var(--accent), so restore the app's own value
+						// for the body only.
 						<div
-							style={{
-								marginTop: 10,
-								paddingTop: 10,
-								borderTop: "1px solid var(--border-subtle)",
-							}}
+							className="mt-2.5"
+							style={
+								{
+									"--accent": "var(--app-accent)",
+									"--accent-soft": "var(--app-accent-soft)",
+								} as React.CSSProperties
+							}
 						>
 							<MarkdownText text={brief.body} />
 						</div>
@@ -1077,14 +741,14 @@ export function AgentPresenceCard({
 	weather?: string;
 	dateText?: string;
 	activity: AgentActivityItem[];
-	bubble?: { text: string; detail?: string; tone?: "info" | "warn" };
+	bubble?: { text: string; detail?: string; tone: "info" | "warn" };
 }) {
 	const [open, setOpen] = useState(true);
 	const meta = PRESENCE_META[status];
 
 	return (
 		<div className={`pa-presence${open ? " open" : ""}`}>
-			<div className="pa-presence-head" data-tauri-drag-region>
+			<div className="pa-presence-head">
 				<div className={`pa-orb pa-orb-${status}`}>
 					<span className="pa-orb-core" />
 					<span className="pa-orb-ring" />
@@ -1128,7 +792,7 @@ export function AgentPresenceCard({
 			</div>
 
 			{bubble && (
-				<div className={`pa-bubble pa-bubble-${bubble.tone ?? "info"}`}>
+				<div className={`pa-bubble pa-bubble-${bubble.tone}`}>
 					<span className="pa-bubble-icon">
 						<Zap size={13} />
 					</span>

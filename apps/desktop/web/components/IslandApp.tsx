@@ -18,6 +18,8 @@ import {
 } from "../lib/helpers";
 import {
 	initialTurnProgress,
+	isDuplicateTurnSettlement,
+	isTerminalTurnEvent,
 	reduceTurnProgress,
 	toolLabel,
 	turnVerb,
@@ -49,8 +51,8 @@ function deriveVerb(toolName?: string, pathOrCommand?: string): string {
 	if (t.includes("write")) return "Wrote";
 	if (t.includes("grep") || t.includes("search") || t.includes("find") || t.includes("glob")) return "Searched";
 	if (t.includes("bash") || t.includes("terminal") || t.includes("exec")) {
-		if (p.includes("cargo test") || p.includes("pytest") || p.includes("test")) return "Tested";
-		if (p.includes("cargo build") || p.includes("cargo check") || p.includes("build")) return "Built";
+		if (p.includes("pytest") || p.includes("test")) return "Tested";
+		if (p.includes("build")) return "Built";
 		if (p.includes("git ")) return "Git";
 		if (p.includes("npm") || p.includes("pnpm") || p.includes("yarn") || p.includes("pip")) return "Installed";
 		return "Ran";
@@ -105,6 +107,7 @@ export function IslandApp() {
 
 	const [justCompleted, setJustCompleted] = useState(false);
 	const completionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const settledTurnKeysRef = useRef<Record<string, string>>({});
 
 	const [activeInstance, setActiveInstance] = useState<AgentInstance | null>(null);
 	const [conversation, setConversation] = useState<ConversationSnapshot | null>(null);
@@ -152,7 +155,7 @@ export function IslandApp() {
 
 			let storedId: string | undefined;
 			try {
-				const stored = window.localStorage.getItem("openpi-selected-instance");
+				const stored = window.localStorage.getItem("aether-selected-instance");
 				if (stored && candidates.some((c) => c.id === stored)) {
 					storedId = stored;
 				}
@@ -314,6 +317,10 @@ export function IslandApp() {
 			const { instanceId } = payload;
 			const event = payload.event as Record<string, any>;
 			const eventType = typeof event.type === "string" ? event.type : undefined;
+			if (instanceId === "*") {
+				if (eventType === "stream_closed") void refreshSnapshot();
+				return;
+			}
 
 			const amEvent = isRecord(event.assistantMessageEvent)
 				? (event.assistantMessageEvent as Record<string, any>)
@@ -326,7 +333,7 @@ export function IslandApp() {
 				if (evType === "task_run_started") {
 					void desktopApi.showIslandWindow();
 				} else if (evType === "task_run_completed") {
-					setJustCompleted(true);
+					setJustCompleted(event.status === "succeeded");
 					setTimeout(() => {
 						void desktopApi.hideIslandWindow();
 					}, 3500);
@@ -393,7 +400,6 @@ export function IslandApp() {
 						return current.filter((t) => t.toolCallId !== toolCallId);
 					});
 				}
-				if (!isSubagent) void loadConversation(instanceId);
 			}
 
 			if (eventType === "agent_start" || eventType === "turn_start") {
@@ -407,7 +413,10 @@ export function IslandApp() {
 				setConversation((curr) =>
 					curr ? { ...curr, state: { ...curr.state, isStreaming: true } } : curr,
 				);
-			} else if (eventType === "agent_settled" || eventType === "turn_end") {
+			} else if (isTerminalTurnEvent(eventType, event.status)) {
+				const turnKey = typeof event.turnKey === "string" ? event.turnKey : undefined;
+				if (isDuplicateTurnSettlement(turnKey, settledTurnKeysRef.current[instanceId])) return;
+				if (turnKey) settledTurnKeysRef.current[instanceId] = turnKey;
 				setIsStreaming(false);
 				setRunningTools([]);
 				if (turnProgress?.startedAt) {
@@ -416,7 +425,7 @@ export function IslandApp() {
 				setTurnProgress(undefined);
 				if (!isSubagent) void loadConversation(instanceId);
 
-				setJustCompleted(true);
+				setJustCompleted(event.status === "succeeded");
 				if (completionTimerRef.current) {
 					clearTimeout(completionTimerRef.current);
 				}
@@ -438,7 +447,7 @@ export function IslandApp() {
 		});
 
 		const onStorage = (e: StorageEvent) => {
-			if (e.key === "openpi-selected-instance" && e.newValue) {
+			if (e.key === "aether-selected-instance" && e.newValue) {
 				void loadConversation(e.newValue);
 			}
 		};
@@ -449,7 +458,7 @@ export function IslandApp() {
 			unlistenSelect();
 			window.removeEventListener("storage", onStorage);
 		};
-	}, [loadConversation, turnProgress?.startedAt]);
+	}, [loadConversation, refreshSnapshot, turnProgress?.startedAt]);
 
 	const handleOpenMain = useCallback(async () => {
 		try {
@@ -792,7 +801,7 @@ export function IslandApp() {
 						onClick={() => setIsExpanded(true)}
 					>
 						<span className={`island-dot ${isBusy ? "busy" : ""}`} />
-						<span className="island-capsule-brand">OpenPI</span>
+						<span className="island-capsule-brand">AetherOS</span>
 
 						{isBusy ? (
 							<>
@@ -846,7 +855,7 @@ export function IslandApp() {
 								<svg className="hud-brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none">
 									<circle cx="12" cy="12" r="9" stroke="var(--hud-accent)" strokeWidth="2.8" strokeLinecap="round" strokeDasharray="42 16" />
 								</svg>
-								<span className="hud-brand-title">OpenPI</span>
+								<span className="hud-brand-title">AetherOS</span>
 								<span className="hud-agent-badge">Agent</span>
 							</div>
 
@@ -1013,7 +1022,7 @@ export function IslandApp() {
 									onClick={() => void handleOpenMain()}
 								>
 									<ExternalLink size={12} />
-									<span>Open OpenPI</span>
+									<span>Open AetherOS</span>
 								</button>
 							</div>
 						</div>

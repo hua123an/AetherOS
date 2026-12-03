@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { BrainCircuit, X } from "../../icons.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
+import { useDialogEscape } from "./use-dialog-escape";
 
 export interface QuickSaveMemoryDialogProps {
 	initialText: string;
@@ -50,6 +51,7 @@ export function QuickSaveMemoryDialog({
 	const [value, setValue] = useState<string>(() => generateInitialSummary(initialText));
 	const [body, setBody] = useState<string>(initialText);
 	const [error, setError] = useState<string | null>(null);
+	useDialogEscape(true, onClose, busy);
 
 	const handleTypeChange = (newType: string) => {
 		setType(newType);
@@ -91,7 +93,13 @@ export function QuickSaveMemoryDialog({
 				if (event.target === event.currentTarget && !busy) onClose();
 			}}
 		>
-			<form className="dialog conversation-dialog quick-memory-dialog" onSubmit={handleSubmit}>
+			<form
+				className="dialog conversation-dialog quick-memory-dialog"
+				role="dialog"
+				aria-modal="true"
+				aria-label="存为记忆"
+				onSubmit={handleSubmit}
+			>
 				<div className="dialog-header">
 					<div className="dialog-header-title">
 						<span className="eyebrow">长期记忆</span>
@@ -140,8 +148,9 @@ export function QuickSaveMemoryDialog({
 								style={{
 									display: "flex",
 									marginTop: "4px",
-									background: "var(--bg-subtle)",
-									borderRadius: "6px",
+									background: "var(--bg-muted)",
+									border: "1px solid var(--border-subtle, var(--border))",
+									borderRadius: "var(--radius-sm, 8px)",
 									padding: "2px",
 								}}
 							>
@@ -150,14 +159,15 @@ export function QuickSaveMemoryDialog({
 									className={scope === "project" ? "active" : ""}
 									style={{
 										flex: 1,
-										padding: "4px 8px",
-										fontSize: "11px",
+										padding: "5px 8px",
+										fontSize: "11.5px",
 										border: 0,
-										borderRadius: "4px",
+										borderRadius: "var(--radius-xs, 6px)",
 										cursor: "pointer",
-										background: scope === "project" ? "var(--bg-surface)" : "transparent",
+										background: scope === "project" ? "var(--bg-elevated)" : "transparent",
 										color: scope === "project" ? "var(--text)" : "var(--text-muted)",
-										fontWeight: scope === "project" ? 600 : 400,
+										fontWeight: scope === "project" ? 600 : 500,
+										transition: "background-color 140ms ease, color 140ms ease",
 									}}
 									disabled={busy || !workspace}
 									onClick={() => setScope("project")}
@@ -170,14 +180,15 @@ export function QuickSaveMemoryDialog({
 									className={scope === "global" ? "active" : ""}
 									style={{
 										flex: 1,
-										padding: "4px 8px",
-										fontSize: "11px",
+										padding: "5px 8px",
+										fontSize: "11.5px",
 										border: 0,
-										borderRadius: "4px",
+										borderRadius: "var(--radius-xs, 6px)",
 										cursor: "pointer",
-										background: scope === "global" ? "var(--bg-surface)" : "transparent",
+										background: scope === "global" ? "var(--bg-elevated)" : "transparent",
 										color: scope === "global" ? "var(--text)" : "var(--text-muted)",
-										fontWeight: scope === "global" ? 600 : 400,
+										fontWeight: scope === "global" ? 600 : 500,
+										transition: "background-color 140ms ease, color 140ms ease",
 									}}
 									disabled={busy}
 									onClick={() => setScope("global")}

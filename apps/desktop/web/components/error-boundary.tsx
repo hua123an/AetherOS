@@ -25,15 +25,6 @@ export class ErrorBoundary extends Component<Props, State> {
 	override componentDidCatch(error: Error, errorInfo: ErrorInfo): void {
 		console.error("ErrorBoundary caught an unhandled React error:", error, errorInfo);
 		this.setState({ errorInfo });
-		if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__) {
-			try {
-				(window as any).openpi?.invoke?.("log_error", {
-					msg: String(error?.message || error),
-					stack: error?.stack,
-					componentStack: errorInfo?.componentStack,
-				});
-			} catch {}
-		}
 	}
 
 	handleReset = () => {

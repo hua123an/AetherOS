@@ -15,7 +15,7 @@ const VIEW_VALUES = new Set<string>([
 	"projects",
 ]);
 
-export const VIEW_STORAGE_KEY = "openpi-active-view";
+export const VIEW_STORAGE_KEY = "aether-active-view";
 
 export function isView(value: string | null | undefined): value is View {
 	return typeof value === "string" && VIEW_VALUES.has(value);
@@ -30,7 +30,7 @@ export function normalizeView(view: string | null | undefined): View {
 export function viewFromHash(hash: string): View | undefined {
 	const match = /^#\/([^/?#]+)\/?$/.exec(hash);
 	const view = match?.[1];
-	return isView(view) ? view : undefined;
+	return isView(view) ? normalizeView(view) : undefined;
 }
 
 export function initialView(hash: string, persistedView: string | null): View {
@@ -43,11 +43,11 @@ export function initialView(hash: string, persistedView: string | null): View {
 		return "today";
 	}
 	if (persistedView && persistedView !== "chat" && isView(persistedView)) {
-		return persistedView;
+		return normalizeView(persistedView);
 	}
 	return "today";
 }
 
 export function hashForView(view: View): string {
-	return `#/${view}`;
+	return `#/${normalizeView(view)}`;
 }

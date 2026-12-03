@@ -11,8 +11,12 @@ export interface TurnProgress {
 	toolName?: string;
 	toolCount?: number;
 	lastToolName?: string;
-	/** 最近一次收到任何事件的时间：用来显示「最近活动 Xs 前」，区分「在推进」和「卡住」。 */
+	/** 当前工具开始执行的时间；用于把工具等待与整轮耗时区分开。 */
+	toolStartedAt?: number;
+	/** 最近一次实际模型/工具进展；执行器心跳不会刷新它。 */
 	lastEventAt?: number;
+	/** 最近一次执行器心跳，仅表示进程仍在线。 */
+	lastHeartbeatAt?: number;
 	/** 引擎侧护栏（工具预算 / 重复操作）给出的一句话。 */
 	guardMessage?: string;
 }
@@ -62,6 +66,12 @@ const TOOL_LABELS: Record<string, string> = {
 
 export function toolLabel(toolName: string): string {
 	const normalized = toolName.toLowerCase().replace(/[-\s]/g, "_");
+	const mcpParts = normalized.split("__");
+	if (mcpParts.length >= 3 && mcpParts[0] === "mcp") {
+		const server = mcpParts[1];
+		const tool = mcpParts.slice(2).join("__");
+		return `调用 MCP · ${server} / ${tool}`;
+	}
 	return TOOL_LABELS[normalized] ?? `使用 ${toolName}`;
 }
 
@@ -73,16 +83,94 @@ export function submittedTurnProgress(instanceId: string, now = Date.now()): Tur
 	return initialTurnProgress(instanceId, now);
 }
 
+/** Keep non-successful terminal reasons visible after the live progress row clears. */
+export function terminalTurnNotice(status: unknown, reason: unknown): string | undefined {
+	if (typeof reason !== "string" || !reason.trim() || status === "succeeded") return undefined;
+	const label = status === "interrupted" ? "本轮已中断" : status === "failed" ? "本轮执行失败" : "本轮未完成";
+	return `${label}：${reason.trim()}`;
+}
+
+/** An interrupted turn already has a persistent recovery notice under the composer. */
+export function shouldDismissInterruptedStreamError(
+	status: unknown,
+	turnError: string | undefined,
+	bannerError: string | undefined,
+): boolean {
+	return status === "interrupted" && !!turnError && turnError === bannerError;
+}
+
+/** Pi turn_end closes one model/tool round. Only the daemon settlement closes the request. */
+export function isTerminalTurnEvent(type: string | undefined, status: unknown): boolean {
+	return type === "agent_settled" || (type === "turn_end" &&
+		["succeeded", "failed", "cancelled", "interrupted"].includes(String(status)));
+}
+
+/** Explicit terminal signals can share a settlement key. */
+export function isDuplicateTurnSettlement(turnKey: unknown, lastSettledTurnKey?: string): boolean {
+	return typeof turnKey === "string" && turnKey.length > 0 && turnKey === lastSettledTurnKey;
+}
+
+/**
+ * A settlement event can be lost, so a marked instance is reconciled against the
+ * daemon's own run state. Two consecutive "not streaming" snapshots settle it: a
+ * single one can be read before the daemon registers the turn.
+ */
+export function reconcileStaleTurnStreak(previousMisses: number | undefined, isStreaming: boolean): { misses: number; settle: boolean } {
+	if (isStreaming) return { misses: 0, settle: false };
+	const misses = (previousMisses ?? 0) + 1;
+	return { misses, settle: misses >= 2 };
+}
+
 export function reduceTurnProgress(
 	current: TurnProgress | undefined,
 	event: TurnProgressEvent,
 	now = Date.now(),
 ): TurnProgress | undefined {
+	if (event.type === "heartbeat") {
+		if (!current || current.instanceId !== event.instanceId) return current;
+		return { ...current, lastHeartbeatAt: now };
+	}
+	if (!isProgressEvent(event)) return current;
 	const next = reduceTurnProgressInner(current, event, now);
-	// 任何一条事件都算「有动静」。UI 用它显示「最近活动 Xs 前」，
-	// 这样用户能一眼分辨「在稳步推进」和「真的卡住了」。
+	// 只让可见的模型、工具和状态事件更新时间；heartbeat 在上面单独处理。
 	if (!next || next === current) return next;
 	return { ...next, lastEventAt: now };
+}
+
+function isProgressEvent(event: TurnProgressEvent): boolean {
+	switch (event.type) {
+		case "turn_guard":
+		case "watchdog_intervention":
+		case "agent_start":
+		case "turn_start":
+		case "message_start":
+		case "tool_execution_start":
+		case "tool_execution_update":
+		case "tool_execution_end":
+		case "review_start":
+		case "review_result":
+		case "turn_end":
+		case "agent_end":
+		case "pi_turn_complete":
+		case "agent_settled":
+		case "pi_error":
+		case "stream_error":
+		case "stream_closed":
+		case "abort":
+		case "send_error":
+			return true;
+		case "message_update":
+			return [
+				"thinking_delta",
+				"thinking_start",
+				"reasoning_delta",
+				"reasoning_start",
+				"text_delta",
+				"toolcall_delta",
+			].includes(event.assistantMessageEvent?.type ?? "");
+		default:
+			return false;
+	}
 }
 
 function reduceTurnProgressInner(
@@ -102,18 +190,32 @@ function reduceTurnProgressInner(
 			guardMessage: message ?? current.guardMessage,
 		};
 	}
+	if (type === "watchdog_intervention") {
+		const message = typeof event.message === "string" ? event.message : undefined;
+		const aborted = event.level === "abort";
+		return {
+			...current,
+			stage: aborted ? "error" : current.stage,
+			label: aborted ? "Watchdog 正在终止无响应操作并结算状态…" : current.label,
+			guardMessage: message ?? current.guardMessage,
+		};
+	}
 	if (type === "agent_start") return { ...current, stage: "starting", label: "代理已启动，准备处理中…" };
 	if (type === "turn_start") {
-		const step = typeof event.step === "number" ? event.step : current.step;
-		const maxSteps = typeof event.maxSteps === "number" ? event.maxSteps : current.maxSteps;
+		const explicitStep = typeof event.step === "number" ? event.step : undefined;
+		const inFollowUpRound =
+			current.stage !== "submitted" &&
+			current.stage !== "starting" &&
+			(current.step !== undefined || (current.toolCount ?? 0) > 0);
+		const step = explicitStep ?? (inFollowUpRound ? (current.step ?? 1) + 1 : 1);
 		const model = typeof event.model === "string" ? event.model : current.model;
-		const isInitial = !step || step <= 1;
+		const isInitial = step <= 1 && !inFollowUpRound;
 		return {
 			...current,
 			stage: "thinking",
 			label: isInitial ? "正在思考…" : `第 ${step} 步思考与规划中…`,
 			step,
-			maxSteps,
+			maxSteps: typeof event.maxSteps === "number" ? event.maxSteps : current.maxSteps,
 			model,
 			toolCount: isInitial ? 0 : current.toolCount,
 		};
@@ -134,6 +236,7 @@ function reduceTurnProgressInner(
 			stage: "tool",
 			label: isSubagent ? "🤖 正在执行独立子任务…" : name ? toolLabel(name) : "正在执行工具…",
 			toolName: name,
+			toolStartedAt: type === "tool_execution_start" ? now : current.toolStartedAt ?? now,
 			lastToolName: name ?? current.lastToolName,
 		};
 	}
@@ -145,6 +248,7 @@ function reduceTurnProgressInner(
 			stage: "thinking",
 			label: lastLabel ? `已完成${lastLabel}，分析结果中…` : "继续处理中…",
 			toolName: undefined,
+			toolStartedAt: undefined,
 			toolCount: count,
 		};
 	}
@@ -157,14 +261,22 @@ function reduceTurnProgressInner(
 			messageType === "reasoning_start"
 		) {
 			const hasExecutedTools = (current.toolCount ?? 0) > 0;
+			const label = hasExecutedTools ? "结合执行结果深入思考中…" : "正在思考…";
+			if (current.stage === "thinking" && current.label === label) return current;
 			return {
 				...current,
 				stage: "thinking",
-				label: hasExecutedTools ? "结合执行结果深入思考中…" : "正在思考…",
+				label,
 			};
 		}
-		if (messageType === "text_delta") return { ...current, stage: "responding", label: "正在组织回复…" };
-		if (messageType === "toolcall_delta") return { ...current, stage: "tool", label: "正在准备下一步操作…" };
+		if (messageType === "text_delta") {
+			if (current.stage === "responding" && current.label === "正在组织回复…") return current;
+			return { ...current, stage: "responding", label: "正在组织回复…" };
+		}
+		if (messageType === "toolcall_delta") {
+			if (current.stage === "tool" && current.label === "正在准备下一步操作…") return current;
+			return { ...current, stage: "tool", label: "正在准备下一步操作…" };
+		}
 	}
 	if (type === "review_start") {
 		const reviewer = typeof event.reviewer === "string" ? event.reviewer : "第三方独立模型";
@@ -201,9 +313,32 @@ function reduceTurnProgressInner(
 			};
 		}
 	}
-	if (type === "agent_settled") return undefined;
-	if (type === "stream_error" || type === "stream_closed" || type === "abort" || type === "send_error")
-		return undefined;
+	if (type === "agent_end") {
+		return {
+			...current,
+			stage: "responding",
+			label: "正在整理结果并收尾…",
+			toolName: undefined,
+			toolStartedAt: undefined,
+		};
+	}
+	if (type === "pi_turn_complete") {
+		return {
+			...current,
+			stage: "responding",
+			label: "回复已完成，正在同步状态…",
+			toolName: undefined,
+			toolStartedAt: undefined,
+		};
+	}
+	if (isTerminalTurnEvent(type, event.status)) return undefined;
+	if (type === "stream_error" || type === "pi_error") {
+		return { ...current, stage: "error", label: "执行遇到问题，正在收尾…" };
+	}
+	if (type === "stream_closed") {
+		return { ...current, stage: "error", label: "连接中断，正在恢复执行状态…" };
+	}
+	if (type === "abort" || type === "send_error") return undefined;
 	return { ...current, startedAt: current.startedAt || now };
 }
 

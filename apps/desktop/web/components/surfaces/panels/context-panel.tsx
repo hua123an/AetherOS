@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { platformLabel } from "../../../lib/platform";
 import {
 	ChevronRight,
 	FileText,
@@ -292,7 +293,7 @@ export function ContextPanel({
 						<div className="context-fact-list">
 							<div>
 								<span>运行环境</span>
-								<strong>macOS 桌面端</strong>
+								<strong>{platformLabel}</strong>
 							</div>
 							<div>
 								<span>智能体模式</span>

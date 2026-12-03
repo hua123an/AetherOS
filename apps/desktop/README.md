@@ -1,21 +1,17 @@
-# @openpi/desktop
+# AetherOS desktop
 
-OpenPI 桌面客户端，基于 **Tauri (Rust)** 与 **React 19** 构建。
+Electron owns the desktop lifecycle and starts the TypeScript Node daemon. The
+renderer receives the constrained `window.aether` API through preload.
 
-## 架构
+## Development
 
-- **src-tauri/**: Tauri 2.x 原生 Rust 入口，负责 macOS 原生窗口、托盘管理、IPC 路由与守护进程桥接。
-- **web/**: React 19 + TypeScript + Vite 构建的现代化响应式前端，在原生 Webview 中流畅运行。
+From the repository root, run `yarn install`, then from this directory run
+`yarn dev`. This builds the daemon, bundles Electron main/preload, starts Vite,
+and launches Electron.
 
-## 开发与构建
+## Build and package
 
-```bash
-# 本地前端开发服务 (Vite)
-yarn dev
-
-# 编译前端静态资源
-yarn build
-
-# 运行单元测试
-yarn test
-```
+`yarn build` builds the Node daemon, renderer, Electron main/preload, and stages
+the daemon for packaging. Use `yarn package:electron` to produce a distributable
+Electron app. The root `scripts/package-electron-app.sh` and
+`scripts/install-local.sh` provide the local macOS packaging and install flows.

@@ -1,5 +1,6 @@
 import { X } from "../../icons.tsx";
 import type { AgentInstance } from "../../../types";
+import { useDialogEscape } from "./use-dialog-escape";
 
 export interface DeleteProjectTarget {
 	cwd: string;
@@ -19,6 +20,7 @@ export function DeleteProjectDialog({
 	onClose(): void;
 	onDelete(): Promise<void>;
 }) {
+	useDialogEscape(true, onClose, busy);
 	return (
 		<div
 			className="dialog-backdrop"
@@ -26,7 +28,7 @@ export function DeleteProjectDialog({
 				if (event.target === event.currentTarget && !busy) onClose();
 			}}
 		>
-			<div className="dialog conversation-dialog">
+			<div className="dialog conversation-dialog" role="dialog" aria-modal="true" aria-label="移除项目">
 				<div className="dialog-header">
 					<div>
 						<span className="eyebrow danger-text">移除项目</span>

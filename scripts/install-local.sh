@@ -1,76 +1,66 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$DIR"
 
-echo "🛑 1. Stopping running OpenPI processes..."
-pkill -f "OpenPI" || true
-pkill -f "openpi-desktop" || true
-pkill -f "openpi-daemon" || true
-pkill -f "rpc-entry.js" || true
-sleep 1
-
-# Clean stale socket
-rm -f "$HOME/.openpi/daemon.sock" "$HOME/.openpi/openpi.sock"
-
-APP_BUNDLE="$DIR/target/release/bundle/macos/OpenPI.app"
-
-if [ ! -d "$APP_BUNDLE" ]; then
-    echo "⚠️ Target app bundle not found, compiling and packaging now..."
-    "$DIR/scripts/package-tauri-app.sh"
+if [[ "$(uname -s)" != Darwin ]]; then
+	echo "error: local Electron installation is supported only on macOS" >&2
+	exit 1
 fi
 
-# Ensure openpi-daemon binary is updated in bundle resources
-if [ -f "$DIR/target/release/openpi-daemon" ]; then
-    echo "🔗 Updating openpi-daemon in bundle..."
-    mkdir -p "$APP_BUNDLE/Contents/Resources/openpi/bin"
-    cp "$DIR/target/release/openpi-daemon" "$APP_BUNDLE/Contents/Resources/openpi/bin/openpi-daemon"
-    chmod +x "$APP_BUNDLE/Contents/Resources/openpi/bin/openpi-daemon"
-    if [ ! -f "$APP_BUNDLE/Contents/MacOS/openpi-daemon" ]; then
-        cp "$DIR/target/release/openpi-daemon" "$APP_BUNDLE/Contents/MacOS/openpi-daemon"
-    fi
+# The main process only: the daemon and the pet companion are its children and exit with it.
+APP_MAIN_PATTERN='/Applications/AetherOS.app/Contents/MacOS/AetherOS$'
+DAEMON_PATTERN='(/Applications/AetherOS\.app/Contents/Resources/node-daemon/dist/index\.js|/\.aether/runtime/releases/[^/]+/dist/index\.js)'
+
+# Returns 0 once nothing matches, 1 if the pattern is still alive after the timeout.
+wait_for_exit() {
+	local pattern="$1" attempts="$2"
+	for ((attempt = 0; attempt < attempts; attempt++)); do
+		pgrep -f "$pattern" >/dev/null || return 0
+		sleep 1
+	done
+	pgrep -f "$pattern" >/dev/null && return 1
+	return 0
+}
+
+echo "Closing the installed Electron desktop..."
+# AetherOS registers no AppleScript suite, so `quit` can be silently ignored; a
+# bundle replaced underneath a live process keeps running the old code while the
+# installer reports success. Escalate instead of pretending it closed.
+osascript -e 'tell application "AetherOS" to quit' >/dev/null 2>&1 || true
+if ! wait_for_exit "$APP_MAIN_PATTERN" 15; then
+	echo "AetherOS ignored the quit request; sending SIGTERM to pid $(pgrep -f "$APP_MAIN_PATTERN" | tr '\n' ' ')..."
+	pkill -TERM -f "$APP_MAIN_PATTERN" 2>/dev/null || true
+	if ! wait_for_exit "$APP_MAIN_PATTERN" 10; then
+		echo "AetherOS still running after SIGTERM; sending SIGKILL..."
+		pkill -KILL -f "$APP_MAIN_PATTERN" 2>/dev/null || true
+		wait_for_exit "$APP_MAIN_PATTERN" 5 || true
+	fi
+fi
+if pgrep -f "$APP_MAIN_PATTERN" >/dev/null || pgrep -f "$DAEMON_PATTERN" >/dev/null; then
+	echo "error: AetherOS is still running; refusing to replace a live app bundle. Quit it and retry." >&2
+	pgrep -fl "$APP_MAIN_PATTERN" >&2 || true
+	pgrep -fl "$DAEMON_PATTERN" >&2 || true
+	exit 1
 fi
 
-echo "📦 2. Installing native OpenPI.app to /Applications..."
-rm -rf /Applications/OpenPI.app
-cp -R "$APP_BUNDLE" /Applications/OpenPI.app
+"$DIR/scripts/package-electron-app.sh"
 
-# The daemon was copied into the bundle above, after the packager had signed it, so
-# the bundle seal no longer matches. Re-sign in place (nested code first, bundle
-# last) — otherwise the installed app ships unsigned, and an unsigned binary cannot
-# hold a Full Disk Access grant.
-IDENTITY="${OPENPI_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | grep -m1 -oE '"Apple Development: [^"]+"' | tr -d '"')}"
-if [ -n "$IDENTITY" ]; then
-    SIGN=(--force --timestamp=none --sign "$IDENTITY")
-else
-    echo "   ⚠️  no signing identity found — falling back to ad-hoc"
-    SIGN=(--force --sign -)
-fi
-codesign "${SIGN[@]}" /Applications/OpenPI.app/Contents/Resources/openpi/bin/openpi-daemon
-codesign "${SIGN[@]}" /Applications/OpenPI.app/Contents/MacOS/openpi-daemon
-codesign "${SIGN[@]}" /Applications/OpenPI.app
-codesign --verify --deep --strict /Applications/OpenPI.app
-echo "   signed by: $(codesign -dv /Applications/OpenPI.app 2>&1 | grep -E 'TeamIdentifier' | tr '\n' ' ')"
+case "$(uname -m)" in
+	arm64) APP_BUNDLE="$DIR/apps/desktop/release/mac-arm64/AetherOS.app" ;;
+	x86_64) APP_BUNDLE="$DIR/apps/desktop/release/mac/AetherOS.app" ;;
+	*) echo "error: unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+[[ -d "$APP_BUNDLE" ]] || { echo "error: Electron app bundle not found: $APP_BUNDLE" >&2; exit 1; }
 
-# Also install daemon to ~/.local/bin and /usr/local/bin if writable
-if [ -f "$DIR/target/release/openpi-daemon" ]; then
-    mkdir -p "$HOME/.local/bin"
-    cp "$DIR/target/release/openpi-daemon" "$HOME/.local/bin/openpi-daemon"
-    chmod +x "$HOME/.local/bin/openpi-daemon"
-    if [ -w /usr/local/bin ]; then
-        cp "$DIR/target/release/openpi-daemon" /usr/local/bin/openpi-daemon 2>/dev/null || true
-    fi
-fi
+echo "Installing Electron AetherOS.app to /Applications..."
+rm -rf /Applications/AetherOS.app
+ditto "$APP_BUNDLE" /Applications/AetherOS.app
 
-# Refresh macOS LaunchServices registry for OpenPI.app
-if [ -x /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister ]; then
-    echo "🔄 3. Refreshing macOS LaunchServices registry..."
-    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/OpenPI.app
-fi
+echo "Refreshing LaunchServices..."
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+[[ ! -x "$LSREGISTER" ]] || "$LSREGISTER" -f /Applications/AetherOS.app
 
-echo "✅ 4. Successfully installed to /Applications/OpenPI.app!"
-echo "   - Version: $(defaults read /Applications/OpenPI.app/Contents/Info CFBundleShortVersionString)"
-echo "   - Identifier: $(defaults read /Applications/OpenPI.app/Contents/Info CFBundleIdentifier)"
-echo "   - App Size: $(du -sh /Applications/OpenPI.app | awk '{print $1}')"
-echo "   - Contents:"
-ls -la /Applications/OpenPI.app/Contents/MacOS/
+open /Applications/AetherOS.app
+echo "Installed and launched /Applications/AetherOS.app"

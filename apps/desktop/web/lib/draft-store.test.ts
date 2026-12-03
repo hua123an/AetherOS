@@ -2,6 +2,15 @@ import { describe, expect, it, beforeEach } from "vitest";
 import { DraftStore, draftStore } from "./draft-store";
 import type { DocumentAttachment, ImageAttachment } from "./app-types";
 
+function memoryStorage() {
+	const values = new Map<string, string>();
+	return {
+		getItem: (key: string) => values.get(key) ?? null,
+		setItem: (key: string, value: string) => { values.set(key, value); },
+		removeItem: (key: string) => { values.delete(key); },
+	};
+}
+
 describe("draftStore", () => {
 	let store: DraftStore;
 
@@ -114,5 +123,39 @@ describe("draftStore", () => {
 		expect(draftStore.getDraft("global-inst")?.text).toBe("Singleton draft");
 		draftStore.clearDraft("global-inst");
 		expect(draftStore.getDraft("global-inst")).toBeUndefined();
+	});
+
+	it("restores drafts after a store is recreated", () => {
+		const storage = memoryStorage();
+		const firstRun = new DraftStore(storage);
+		firstRun.setDraft("session-1", { text: "resume after restart", documents: [{ id: "doc", name: "plan.md", text: "draft" }] });
+
+		const restarted = new DraftStore(storage);
+		expect(restarted.getDraft("session-1")?.text).toBe("resume after restart");
+		expect(restarted.getDraft("session-1")?.documents?.[0].name).toBe("plan.md");
+	});
+
+	it("falls back to text when attachments exceed the persistence limit", () => {
+		const storage = memoryStorage();
+		const firstRun = new DraftStore(storage);
+		firstRun.setDraft("session-2", {
+			text: "keep my prompt",
+			attachments: [{ id: "large", name: "large.png", type: "image", mimeType: "image/png", data: "x".repeat(1_100_000) }],
+		});
+
+		const restarted = new DraftStore(storage);
+		expect(restarted.getDraft("session-2")?.text).toBe("keep my prompt");
+		expect(restarted.getDraft("session-2")?.attachments).toEqual([]);
+	});
+
+	it("keeps working when storage reads or writes fail", () => {
+		const unavailable = {
+			getItem: () => { throw new Error("storage disabled"); },
+			setItem: () => { throw new Error("quota exceeded"); },
+			removeItem: () => { throw new Error("storage disabled"); },
+		};
+		const isolated = new DraftStore(unavailable);
+		expect(() => isolated.setDraft("session-3", { text: "memory fallback" })).not.toThrow();
+		expect(isolated.getDraft("session-3")?.text).toBe("memory fallback");
 	});
 });

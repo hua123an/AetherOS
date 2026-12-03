@@ -1,0 +1,156 @@
+/*
+ * Unified macOS Design Token Bridge.
+ *
+ * Replaces the legacy 0px warm-paper Notchset override with the canonical
+ * minimalist native macOS (Linear / Raycast) palette, hairline borders,
+ * cohesive radii, and native typography defined in base.css.
+ */
+
+:root,
+:root[data-theme="light"] {
+	color-scheme: light;
+	--bg: #ffffff;
+	--bg-sidebar: #f1f3f6;
+	--bg-elevated: #ffffff;
+	--bg-muted: #f3f5f8;
+	--bg-subtle: #f7f9fb;
+	--bg-hover: rgba(15, 23, 42, 0.045);
+	--bg-active: rgba(15, 118, 110, 0.09);
+	--sidebar-bg: var(--bg-sidebar);
+	--rail-bg: var(--bg-sidebar);
+	--border: rgba(15, 23, 42, 0.08);
+	--border-subtle: rgba(15, 23, 42, 0.05);
+	--border-strong: rgba(15, 23, 42, 0.15);
+	--text: #111827;
+	--text-secondary: #4b5563;
+	--text-muted: #6b7280;
+	--text-tertiary: #6b7280;
+	--text-faint: #9ca3af;
+	--accent: #0f766e;
+	--accent-hover: #0d635d;
+	--accent-soft: rgba(15, 118, 110, 0.09);
+	--accent-border: rgba(15, 118, 110, 0.22);
+	--accent-contrast: #ffffff;
+	--accent-2: #0369a1;
+	--accent-2-soft: #eef6fc;
+	--accent-2-border: rgba(3, 105, 161, 0.16);
+	--app-accent: var(--accent);
+	--app-accent-soft: var(--accent-soft);
+	--focus: rgba(15, 118, 110, 0.24);
+	--danger: #dc2626;
+	--danger-soft: rgba(220, 38, 38, 0.09);
+	--ok: #0f766e;
+	--ok-soft: rgba(15, 118, 110, 0.09);
+	--warn: #d97706;
+	--warn-soft: rgba(217, 119, 6, 0.09);
+	--shadow: 0 8px 28px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.035);
+	--shadow-soft: 0 1px 2px rgba(15, 23, 42, 0.045);
+	--sheet-shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.06);
+	--radius-xs: 6px;
+	--radius-sm: 9px;
+	--radius: 12px;
+	--radius-lg: 16px;
+	--radius-pill: 9999px;
+	--font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+	--font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+	--mono: var(--font-mono);
+	--glass-bg: rgba(255, 255, 255, 0.90);
+	--glass-bg-subtle: rgba(241, 243, 246, 0.86);
+	--glass-bg-elevated: rgba(255, 255, 255, 0.96);
+	--glass-bg-hover: rgba(15, 23, 42, 0.045);
+	--glass-border: var(--border);
+	--glass-border-subtle: var(--border-subtle);
+	--glass-blur: blur(16px) saturate(140%);
+	--glass-blur-heavy: blur(20px) saturate(150%);
+	--glass-blur-card: none;
+	--glass-specular: none;
+	--glass-shadow: var(--shadow);
+}
+
+:root[data-theme="dark"],
+[data-theme="dark"] {
+	color-scheme: dark;
+	--bg: #14171b;
+	--bg-sidebar: #0d0f12;
+	--bg-elevated: #1b1f25;
+	--bg-muted: #21262e;
+	--bg-subtle: #171b21;
+	--bg-hover: rgba(255, 255, 255, 0.055);
+	--bg-active: rgba(45, 212, 191, 0.12);
+	--sidebar-bg: var(--bg-sidebar);
+	--rail-bg: var(--bg-sidebar);
+	--border: rgba(255, 255, 255, 0.085);
+	--border-subtle: rgba(255, 255, 255, 0.05);
+	--border-strong: rgba(255, 255, 255, 0.16);
+	--text: #f3f5f8;
+	--text-secondary: #a1aab6;
+	--text-muted: #788290;
+	--text-tertiary: #788290;
+	--text-faint: #525b68;
+	--accent: #2dd4bf;
+	--accent-hover: #5eead4;
+	--accent-soft: rgba(45, 212, 191, 0.12);
+	--accent-border: rgba(45, 212, 191, 0.24);
+	--accent-contrast: #0a1414;
+	--accent-2: #60a5fa;
+	--accent-2-soft: #192634;
+	--accent-2-border: rgba(96, 165, 250, 0.22);
+	--app-accent: var(--accent);
+	--app-accent-soft: var(--accent-soft);
+	--focus: rgba(45, 212, 191, 0.30);
+	--danger: #f87171;
+	--danger-soft: rgba(248, 113, 113, 0.14);
+	--ok: #2dd4bf;
+	--ok-soft: rgba(45, 212, 191, 0.14);
+	--warn: #fbbf24;
+	--warn-soft: rgba(251, 191, 36, 0.14);
+	--shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.28);
+	--shadow-soft: 0 1px 3px rgba(0, 0, 0, 0.30);
+	--sheet-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 4px 20px rgba(0, 0, 0, 0.35);
+	--radius-xs: 6px;
+	--radius-sm: 9px;
+	--radius: 12px;
+	--radius-lg: 16px;
+	--radius-pill: 9999px;
+	--font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+	--font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+	--mono: var(--font-mono);
+	--glass-bg: rgba(27, 31, 37, 0.90);
+	--glass-bg-subtle: rgba(13, 15, 18, 0.86);
+	--glass-bg-elevated: rgba(33, 38, 46, 0.94);
+	--glass-bg-hover: rgba(255, 255, 255, 0.055);
+	--glass-border: var(--border);
+	--glass-border-subtle: var(--border-subtle);
+	--glass-blur: blur(16px) saturate(140%);
+	--glass-blur-heavy: blur(20px) saturate(150%);
+	--glass-blur-card: none;
+	--glass-specular: none;
+	--glass-shadow: var(--shadow);
+}
+
+/*
+ * The island is a floating HUD over the desktop wallpaper. Keep it transparent.
+ */
+:root.island-mode {
+	--bg: transparent;
+	--bg-sidebar: transparent;
+	--bg-elevated: transparent;
+	--bg-muted: transparent;
+	--sidebar-bg: transparent;
+	--rail-bg: transparent;
+	--glass-bg: transparent;
+	--glass-bg-subtle: transparent;
+	--glass-bg-elevated: transparent;
+	--glass-bg-hover: rgba(127, 127, 127, 0.12);
+}
+
+/* Crisp accent-tinted text selection */
+::selection {
+	background-color: color-mix(in srgb, var(--accent) 24%, transparent);
+	color: inherit;
+}
+
+::-moz-selection {
+	background-color: color-mix(in srgb, var(--accent) 24%, transparent);
+	color: inherit;
+}

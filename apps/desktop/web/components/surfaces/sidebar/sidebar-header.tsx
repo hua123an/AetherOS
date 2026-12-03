@@ -16,10 +16,12 @@ export function SidebarHeader({
 }) {
 	return (
 		<div className="sidebar-header">
-			<button type="button" className="sidebar-brand" title="OpenPI Personal Agent OS" onClick={() => onNavigate("today")}>
-				<span className="sidebar-brand-mark">π</span>
+			<button type="button" className="sidebar-brand" title="AetherOS Personal Agent OS" onClick={() => onNavigate("today")}>
+				<span className="sidebar-brand-mark">
+					<img src="./aetheros-icon.png" alt="" className="aether-brand-mark" width={22} height={22} />
+				</span>
 				<span className="sidebar-brand-text">
-					<strong>OpenPI</strong>
+					<strong>AetherOS</strong>
 					<span>Personal Agent OS</span>
 				</span>
 			</button>

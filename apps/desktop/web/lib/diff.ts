@@ -195,77 +195,43 @@ export function parseDiffHunks(rawText: string): ParsedDiff {
  * Applying bottom-up prevents line index drift across multiple hunks.
  */
 export function applyHunksToSource(
-	sourceText: string,
-	hunks: DiffHunk[],
+  sourceText: string,
+  hunks: DiffHunk[],
 ): { result: string; appliedCount: number; rejectedCount: number } {
-	const lines = sourceText.split("\n");
-	let appliedCount = 0;
-	let rejectedCount = 0;
+  const lines = sourceText.split("\n");
+  let appliedCount = 0;
+  let rejectedCount = 0;
+  const sortedHunks = [...hunks].sort((a, b) => b.oldStart - a.oldStart);
 
-	// Sort hunks bottom-to-top by oldStart so replacements don't shift earlier line indices
-	const sortedHunks = [...hunks].sort((a, b) => b.oldStart - a.oldStart);
-
-	for (const hunk of sortedHunks) {
-		if (hunk.status === "rejected") {
-			rejectedCount++;
-			continue;
-		}
-
-		appliedCount++;
-		// Extract expected original lines (del + ctx) from hunk
-		const originalExpected: string[] = [];
-		const replacementLines: string[] = [];
-
-		if (hunk.editedLines && hunk.editedLines.length > 0) {
-			replacementLines.push(...hunk.editedLines);
-		} else {
-			for (const line of hunk.lines) {
-				if (line.type === "ctx") {
-					originalExpected.push(line.content);
-					replacementLines.push(line.content);
-				} else if (line.type === "del") {
-					originalExpected.push(line.content);
-				} else if (line.type === "add") {
-					replacementLines.push(line.content);
-				}
-			}
-		}
-
-		// Find best target index around hunk.oldStart (1-based)
-		let targetIdx = Math.max(0, hunk.oldStart - 1);
-
-		// Fuzzy match if line numbers drifted slightly (+/- 15 lines)
-		if (originalExpected.length > 0 && targetIdx < lines.length) {
-			const expectedFirst = originalExpected[0];
-			if (lines[targetIdx] !== expectedFirst) {
-				const searchRadius = 15;
-				let bestDist = Infinity;
-				let foundIdx = -1;
-
-				for (let offset = -searchRadius; offset <= searchRadius; offset++) {
-					const testIdx = targetIdx + offset;
-					if (testIdx >= 0 && testIdx < lines.length && lines[testIdx] === expectedFirst) {
-						if (Math.abs(offset) < bestDist) {
-							bestDist = Math.abs(offset);
-							foundIdx = testIdx;
-						}
-					}
-				}
-				if (foundIdx !== -1) {
-					targetIdx = foundIdx;
-				}
-			}
-		}
-
-		const deleteCount = originalExpected.length;
-		lines.splice(targetIdx, deleteCount, ...replacementLines);
-	}
-
-	return {
-		result: lines.join("\n"),
-		appliedCount,
-		rejectedCount,
-	};
+  for (const hunk of sortedHunks) {
+    if (hunk.status === "rejected") { rejectedCount++; continue; }
+    const expected: string[] = [];
+    const replacement: string[] = [];
+    for (const line of hunk.lines) {
+      if (line.type === "ctx") { expected.push(line.content); replacement.push(line.content); }
+      else if (line.type === "del") expected.push(line.content);
+      else if (line.type === "add") replacement.push(line.content);
+    }
+    const originalNewCount = replacement.length;
+    if (hunk.editedLines) replacement.splice(0, replacement.length, ...hunk.editedLines);
+    const oldCount = hunk.oldCount;
+    const newCount = hunk.newCount;
+    if (oldCount !== expected.length || newCount !== originalNewCount) { rejectedCount++; continue; }
+    const start = Math.max(0, hunk.oldStart - 1);
+    const candidates: number[] = [];
+    if (expected.length === 0) {
+      if (start <= lines.length) candidates.push(start);
+    } else {
+      for (let i = 0; i + expected.length <= lines.length; i++) {
+        if (expected.every((v, j) => lines[i + j] === v)) candidates.push(i);
+      }
+    }
+    const target = candidates.length === 1 ? candidates[0] : (candidates.length === 0 ? -1 : -2);
+    if (target < 0 || (expected.length > 0 && Math.abs(target - start) > 15)) { rejectedCount++; continue; }
+    lines.splice(target, oldCount, ...replacement);
+    appliedCount++;
+  }
+  return { result: lines.join("\n"), appliedCount, rejectedCount };
 }
 
 export interface SideBySideCell {

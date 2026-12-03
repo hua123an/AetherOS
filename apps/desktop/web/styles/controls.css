@@ -1,0 +1,170 @@
+/* Native controls share the application theme even without a component class.
+   Low specificity lets existing specialised controls keep their own design. */
+:where(select) {
+ appearance: none;
+ max-width: 100%;
+ min-width: 0;
+ min-height: 32px;
+ padding: 6px 30px 6px 10px;
+ border: 1px solid var(--border);
+ border-radius: var(--radius-sm);
+ background-color: var(--bg-elevated, var(--bg-panel));
+ background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='m3 4.5 3 3 3-3' fill='none' stroke='%23888888' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E");
+ background-repeat: no-repeat;
+ background-position: right 10px center;
+ color: var(--text);
+ font-size: 13px;
+ line-height: 1.4;
+ cursor: pointer;
+ transition: border-color var(--anim-fast) var(--ease-out), box-shadow var(--anim-fast) var(--ease-out), background-color var(--anim-fast) var(--ease-out);
+}
+:where(select):focus-visible {
+ outline: none;
+ border-color: var(--accent);
+ box-shadow: 0 0 0 3px var(--focus);
+}
+:where(select[multiple], select[size]:not([size="1"])) {
+ background-image: none;
+ padding: 8px;
+ min-height: 96px;
+}
+:where(select option) { background: var(--bg-elevated, var(--bg-panel)); color: var(--text); }
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]), textarea) {
+ min-width: 0;
+ max-width: 100%;
+ border: 1px solid var(--border);
+ border-radius: var(--radius-sm);
+ padding: 7px 10px;
+ background: var(--bg-elevated, var(--bg-panel));
+ color: var(--text);
+ transition: border-color var(--anim-fast) var(--ease-out), box-shadow var(--anim-fast) var(--ease-out), background-color var(--anim-fast) var(--ease-out);
+}
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]), textarea):focus-visible {
+ outline: none;
+ border-color: var(--accent);
+ box-shadow: 0 0 0 3px var(--focus);
+}
+:where(button:disabled, select:disabled) { cursor: default; }
+.settings-row {
+ display: flex;
+ align-items: center;
+ justify-content: space-between;
+ flex-wrap: wrap;
+ gap: 12px;
+ padding: 12px 0;
+ font-size: 13px;
+}
+.settings-row > label, .settings-row > span { min-width: 0; }
+.settings-preset-card {
+ color: var(--text);
+ background: transparent;
+ cursor: pointer;
+ transition: background 120ms ease, border-color 120ms ease;
+}
+.settings-preset-card:hover { background: var(--bg-muted); }
+.settings-preset-card.active { background: var(--accent-soft); border-color: var(--accent) !important; }
+.settings-preset-card strong { font-size: 13px; }
+.settings-preset-card p { margin: 6px 0 0; font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+.superagent-profile-picker {
+ display: inline-flex; align-items: center; gap: 8px;
+ margin: 4px 0; font-size: 11px; color: var(--text-secondary);
+}
+.superagent-profile-picker select { min-height: 28px; font-size: 11px; padding-top: 4px; padding-bottom: 4px; }
+.superagent-profile-config { flex-basis: 100%; max-width: min(560px, 100%); color: var(--text-secondary); font-size: 12px; }
+.superagent-profile-config summary { cursor: pointer; width: fit-content; padding: 4px 0; }
+.superagent-profile-config fieldset { display: grid; gap: 8px; margin: 8px 0; padding: 10px; border: 1px solid var(--border); border-radius: 10px; }
+.superagent-profile-config fieldset label { display: grid; gap: 4px; }
+.superagent-profile-config input, .superagent-profile-config textarea { width: 100%; box-sizing: border-box; }
+.superagent-profile-config textarea { resize: vertical; }
+.superagent-profile-config > button { margin: 4px 8px 4px 0; }
+.today-os-dock-custom-slot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.today-os-dock-custom-slot > .superagent-workspace-mode-note { flex-basis: 100%; max-width: 100%; }
+.today-os-dock-custom-slot > .superagent-result-card { flex-basis: 100%; }
+@media (max-width: 640px) {
+ .settings-row > select { width: 100%; }
+ .settings-row > button { max-width: 100%; }
+}
+
+:where(label:has(> select)) { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+:where(input[type="checkbox"], input[type="radio"]) { accent-color: var(--accent); }
+.project-session-link { min-width: 0; width: 100%; background: transparent; border: 0; text-align: left; }
+.project-session-link:hover, .project-session-link:focus-visible { background: var(--bg-muted); }
+.settings-policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 760px) { .settings-policy-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* SuperAgent lives behind one pill: delegation is a deliberate act, not permanent toolbar real
+   estate. Collapsed it is ~22px; the panel only exists while open. */
+.superagent-strip { display: contents; }
+.superagent-strip-summary {
+ display: inline-flex; align-items: center; gap: 6px;
+ padding: 3px 9px; border: 1px solid var(--border); border-radius: 999px;
+ background: transparent; color: var(--text-secondary);
+ font-size: 11px; line-height: 1.5; cursor: pointer; list-style: none;
+ transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+.superagent-strip-summary::-webkit-details-marker { display: none; }
+.superagent-strip-summary:hover { border-color: var(--accent); color: var(--accent); }
+.superagent-strip[open] > .superagent-strip-summary {
+ border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
+}
+.superagent-strip-icon { font-size: 10px; line-height: 1; }
+.superagent-strip-badge {
+ padding: 0 6px; border-radius: 999px;
+ background: var(--accent-soft); color: var(--accent);
+ font-size: 10px; font-weight: 600;
+}
+.superagent-strip-meta { color: var(--text-tertiary, #94a3b8); font-size: 10px; }
+.superagent-strip-live { color: #10b981; font-size: 10px; }
+.superagent-strip-chevron { font-size: 9px; opacity: 0.7; transition: transform 120ms ease; }
+.superagent-strip[open] .superagent-strip-chevron { transform: rotate(180deg); }
+.superagent-strip-body {
+ flex-basis: 100%; min-width: 0;
+ display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+ padding: 8px 0 2px;
+}
+.superagent-strip-body > .superagent-workspace-mode-note { flex-basis: 100%; max-width: 100%; }
+.superagent-strip + .superagent-result-card { flex-basis: 100%; }
+
+/* The agents page owns the durable SuperAgent backlog, so its panel is laid out in flow instead
+   of floating above a composer. */
+.agent-superagent-panel { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.agent-superagent-panel .superagent-inbox { display: contents; }
+.agent-superagent-panel .superagent-inbox .superagent-result-card {
+ position: static;
+ left: auto; right: auto; bottom: auto;
+ width: 100%; max-width: none; max-height: none;
+ box-shadow: none;
+ z-index: auto;
+}
+
+/* Admission form for background tickets: three controls, one line, no toolbar. */
+.superagent-new-ticket { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.superagent-new-ticket textarea {
+ width: 100%; box-sizing: border-box; resize: vertical; min-height: 56px;
+ padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px;
+ background: var(--bg); color: var(--text); font-size: 12px; line-height: 1.5;
+ font-family: inherit;
+}
+.superagent-new-ticket textarea:focus { outline: none; border-color: var(--accent); }
+.superagent-new-ticket-row { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.superagent-new-ticket-row input {
+ flex: 1 1 220px; min-width: 0;
+ padding: 5px 9px; border: 1px solid var(--border); border-radius: 8px;
+ background: var(--bg); color: var(--text); font-size: 11px;
+}
+.superagent-new-ticket-row select,
+.superagent-new-ticket-row button {
+ flex: 0 0 auto;
+ padding: 5px 11px; border: 1px solid var(--border); border-radius: 8px;
+ background: var(--bg-elevated, var(--bg)); color: var(--text);
+ font-size: 11px; cursor: pointer;
+}
+.superagent-new-ticket-row input:focus,
+.superagent-new-ticket-row select:focus { outline: none; border-color: var(--accent); }
+.superagent-new-ticket-row button {
+ border-color: var(--accent); color: var(--accent); font-weight: 600;
+}
+.superagent-new-ticket-row button:hover:not(:disabled) { background: rgba(59, 130, 246, 0.1); }
+.superagent-new-ticket-row button:disabled { cursor: default; opacity: 0.5; }
+.superagent-new-ticket-notice { margin: 0; font-size: 11px; color: var(--text-secondary); line-height: 1.5; }
+.superagent-new-ticket-notice.is-error { color: #ef4444; }

@@ -42,7 +42,6 @@ export { ReferenceWorkspacePreview } from "./workspace/workspace-preview";
 export { ComposerStatusDock, type TokenStatsData } from "./workspace/composer-status-dock";
 export { AgentActionChain } from "./workspace/action-chain";
 export { ReasoningBlock } from "./workspace/reasoning-block";
-export { ChatLiveTools } from "./workspace/live-tools";
 export { ModeTabBar, type AppMode } from "./workspace/mode-tab-bar";
 export { TurnProgressRow } from "./workspace/turn-progress-row";
 
@@ -52,6 +51,4 @@ export { AppRail, type MoreView, MORE_ITEMS } from "./sidebar/app-rail";
 export { SidebarHeader } from "./sidebar/sidebar-header";
 
 // Chat
-export { ChatSurface } from "./chat/chat-surface";
-export { MessageItem } from "./chat/message-item";
 export { MessageImages } from "./chat/message-images";
