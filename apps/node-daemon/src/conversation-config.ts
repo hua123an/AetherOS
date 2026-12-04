@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { appendFile, copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { assertNodeWritesEnabled, dataDir } from "./paths.js";
+import { appendJournalMetadata } from "./journal.js";
 import { loadAetherPiModelConfig } from "./agent/model-config.js";
 
 type JsonObject = Record<string, unknown>;
@@ -36,21 +36,9 @@ async function writeSettings(settings: JsonObject): Promise<void> {
 
 async function appendJournalEvent(sessionId: string, entry: JsonObject): Promise<void> {
 	if (!/^[A-Za-z0-9._-]{1,128}$/.test(sessionId)) throw new Error("invalid session id");
-	assertNodeWritesEnabled();
-	const sessionsDir = join(dataDir, "sessions");
-	let path = join(sessionsDir, `${sessionId}.jsonl`);
-	try { await readFile(path); }
-	catch {
-		const legacyRoot = join(dataDir, "agent", "sessions");
-		for (const provider of await readdir(legacyRoot).catch(() => [])) {
-			const directory = join(legacyRoot, provider);
-			const files = await readdir(directory).catch(() => []);
-			const existing = files.find((name) => name.endsWith(".jsonl") && name.includes(sessionId));
-			if (existing) { path = join(directory, existing); break; }
-		}
-	}
-	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-	await appendFile(path, `${JSON.stringify({ ...entry, id: randomUUID(), timestamp: new Date().toISOString() })}\n`, { encoding: "utf8", mode: 0o600 });
+	// Model and thinking changes describe the session, not the conversation: they must stay on the
+	// active branch so the messages after them keep their history instead of starting a new root.
+	await appendJournalMetadata(sessionId, entry);
 }
 
 export type ConversationModelState = {

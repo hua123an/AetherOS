@@ -458,10 +458,12 @@ export async function forkJournalAtEntry(
 export async function readAgentHistory(sessionId: string): Promise<AgentMessage[]> {
 	const path = await findJournal(sessionId);
 	if (!path) return [];
-	const { activeEntries } = resolveActiveBranchFromEntries(await readJournalEntries(path));
+	const allEntries = await readJournalEntries(path);
+	const { activeEntries } = resolveActiveBranchFromEntries(allEntries);
+	const timeline = repairTimelineCutByMetadata(allEntries, activeEntries);
 	const messages: AgentMessage[] = [];
 	let compaction: { summary: string; droppedUserTurns: number } | undefined;
-	for (const entry of activeEntries) {
+	for (const entry of timeline) {
 		if (entry.type === "compaction" && typeof entry.summary === "string" && typeof entry.droppedUserTurns === "number") {
 			compaction = { summary: entry.summary, droppedUserTurns: Math.max(0, Math.trunc(entry.droppedUserTurns)) };
 			continue;
@@ -470,12 +472,60 @@ export async function readAgentHistory(sessionId: string): Promise<AgentMessage[
 		const message = entry.message as Record<string, unknown>;
 		if (["user", "assistant", "toolResult"].includes(String(message.role))) messages.push(message as AgentMessage);
 	}
+	return applyCompactionSummary(messages, compaction);
+}
+
+/** Entry types that describe the session rather than advance the conversation. */
+const METADATA_ENTRY_TYPES = new Set(["model_change", "thinking_level_change", "session_info"]);
+
+/**
+ * Re-attach a branch that a metadata entry cut in two.
+ *
+ * Model and thinking changes used to be appended with no parent, which made them a new root: the next
+ * message attached to them and every earlier message fell off the active branch, so the agent kept
+ * answering with an empty history after each model switch. Journals written before that fix still
+ * start a branch with such a root. When the message right before it belongs to another root of the
+ * same journal, the two are one conversation — joining them restores what the switch was meant to
+ * observe, and de-duplicates the journal's own log of those earlier messages.
+ *
+ * The join only happens when the preceding message was never part of the active chain, so a genuine
+ * fork is left alone.
+ */
+function repairTimelineCutByMetadata(
+	allEntries: Record<string, unknown>[],
+	activeEntries: Record<string, unknown>[],
+): Record<string, unknown>[] {
+	const root = activeEntries[0];
+	if (!root || root.parentId !== null || !METADATA_ENTRY_TYPES.has(String(root.type))) return activeEntries;
+	const rootIndex = allEntries.indexOf(root);
+	if (rootIndex <= 0) return activeEntries;
+	const onActiveChain = new Set(activeEntries);
+	const orphanMessage = allEntries.slice(0, rootIndex).reverse()
+		.find((entry) => entry.type === "message" && !onActiveChain.has(entry));
+	if (!orphanMessage) return activeEntries;
+	const seen = new Set<string>();
+	return allEntries.slice(0, rootIndex + 1).filter((entry) => {
+		if (entry === root) return true;
+		if (entry.type !== "message") return false;
+		const id = typeof entry.id === "string" ? entry.id : undefined;
+		if (id) {
+			if (seen.has(id)) return false;
+			seen.add(id);
+		}
+		return true;
+	});
+}
+
+function applyCompactionSummary(
+	messages: AgentMessage[],
+	compaction: { summary: string; droppedUserTurns: number } | undefined,
+): AgentMessage[] {
 	if (!compaction || compaction.droppedUserTurns === 0) return dropUnidentifiableToolExchanges(messages);
 	let userTurns = 0;
 	const split = messages.findIndex((message) => {
 		if (message.role !== "user") return false;
 		userTurns += 1;
-		return userTurns > compaction!.droppedUserTurns;
+		return userTurns > compaction.droppedUserTurns;
 	});
 	const kept = split < 0 ? [] : messages.slice(split);
 	const summary: AgentMessage = {
@@ -558,23 +608,53 @@ async function appendAgentMessageEntry(sessionId: string, message: AgentMessage)
 	const existingPath = await findJournal(sessionId);
 	const path = existingPath ?? journalPath(sessionId);
 	if (!existingPath) await mkdir(join(dataDir, "sessions"), { recursive: true, mode: 0o700 });
-	let parentId: string | null = null;
-	try {
-		parentId = getActiveLeafIdFromText(await readTail(path));
-	} catch (error) {
-		if (!isMissingFile(error)) throw error;
-	}
 	const id = randomBytes(4).toString("hex");
 	const now = Date.now();
 	const entry = {
 		type: "message",
 		id,
-		parentId,
+		parentId: await readActiveLeafId(path),
 		timestamp: new Date(now).toISOString(),
 		message: { ...message, timestamp: typeof message.timestamp === "number" ? message.timestamp : now },
 	};
 	await appendFile(path, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
 	return id;
+}
+
+/**
+ * Current leaf of the session's message chain, or null for an empty or missing journal.
+ *
+ * Metadata entries (model or thinking changes) do not carry a parent of their own, so without
+ * this they would open a new root and every later message would attach to that orphan instead of
+ * the real conversation — which silently dropped the whole transcript from the branch the model reads.
+ */
+export async function readActiveLeafId(path: string): Promise<string | null> {
+	try {
+		return getActiveLeafIdFromText(await readTail(path));
+	} catch (error) {
+		if (!isMissingFile(error)) throw error;
+		return null;
+	}
+}
+
+/**
+ * Append an entry that does not itself advance the conversation (model or thinking changes).
+ * It is recorded with the current leaf as its parent so that it stays an observation on the active
+ * branch rather than becoming a competing root.
+ */
+export async function appendJournalMetadata(sessionId: string, entry: Record<string, unknown>): Promise<void> {
+	if (!/^[A-Za-z0-9._-]{1,128}$/.test(sessionId)) throw new Error("invalid session id");
+	assertNodeWritesEnabled();
+	const existingPath = await findJournal(sessionId);
+	const path = existingPath ?? journalPath(sessionId);
+	await mkdir(join(dataDir, "sessions"), { recursive: true, mode: 0o700 });
+	const record = {
+		...entry,
+		id: randomBytes(8).toString("hex"),
+		parentId: await readActiveLeafId(path),
+		timestamp: new Date().toISOString(),
+	};
+	await appendFile(path, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 function isMissingFile(error: unknown): boolean {
