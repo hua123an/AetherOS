@@ -78,6 +78,26 @@ test("a model change stays on the active branch instead of starting a new one", 
 	});
 });
 
+test("an older journal whose model change omits parentId is still repaired", async () => {
+	await sandbox("aether-model-switch-omitted-", async () => {
+		const journal = await import("../dist/journal.js");
+		const sessionId = "omitted-parent-session";
+		const line = (entry) => `${JSON.stringify(entry)}\n`;
+		// Journals written by the original bug omit `parentId` entirely rather than writing null.
+		const content = [
+			{ type: "message", id: "b1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: userMessage("kept question") },
+			{ type: "message", id: "b2", parentId: "b1", timestamp: "2026-01-01T00:00:01.000Z", message: assistantMessage("kept answer") },
+			{ type: "model_change", id: "n1", timestamp: "2026-01-01T00:00:02.000Z", modelId: "team/other", name: "Other", provider: "relay" },
+			{ type: "message", id: "b3", parentId: "n1", timestamp: "2026-01-01T00:00:03.000Z", message: userMessage("after switch") },
+		].map(line).join("");
+		await writeFile(join(process.env.AETHER_DIR, "sessions", `${sessionId}.jsonl`), content, "utf8");
+
+		const history = await journal.readAgentHistory(sessionId);
+		assert.deepEqual(history.map((message) => message.role), ["user", "assistant", "user"]);
+		assert.match(JSON.stringify(history[0]), /kept question/, "a missing parentId must not hide the earlier transcript");
+	});
+});
+
 test("a journal already cut by an old model change is read back as one conversation", async () => {
 	await sandbox("aether-model-switch-legacy-", async () => {
 		const journal = await import("../dist/journal.js");

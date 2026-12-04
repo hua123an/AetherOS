@@ -496,7 +496,9 @@ function repairTimelineCutByMetadata(
 	activeEntries: Record<string, unknown>[],
 ): Record<string, unknown>[] {
 	const root = activeEntries[0];
-	if (!root || root.parentId !== null || !METADATA_ENTRY_TYPES.has(String(root.type))) return activeEntries;
+	// Older entries omit `parentId` entirely instead of writing null, so both count as a root.
+	const isRoot = root.parentId === null || root.parentId === undefined;
+	if (!root || !isRoot || !METADATA_ENTRY_TYPES.has(String(root.type))) return activeEntries;
 	const rootIndex = allEntries.indexOf(root);
 	if (rootIndex <= 0) return activeEntries;
 	const onActiveChain = new Set(activeEntries);
