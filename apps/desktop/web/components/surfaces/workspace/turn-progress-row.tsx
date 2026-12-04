@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { turnVerb, type TurnProgress } from "../../../lib/turn-progress";
+import { awaitingFirstTokenLabel, awaitingFirstTokenMs, turnVerb, type TurnProgress } from "../../../lib/turn-progress";
 
 export interface TurnProgressRowProps {
 	progress?: TurnProgress;
@@ -56,6 +56,8 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 		: Math.max(0, Math.floor((now - progress.toolStartedAt) / 1_000));
 	const showToolLabel = Boolean(progress?.stage === "tool" && progress.toolName && activeToolSeconds !== undefined);
 	const showStageLabel = Boolean(progress?.label && !showToolLabel && progress.stage !== "reviewing");
+	// Bound to `now` so the counter ticks with the same 1s timer as the elapsed clock.
+	const awaitingLabel = awaitingFirstTokenLabel(awaitingFirstTokenMs(progress, now));
 
 	return (
 		<div className="agent-runtime-hud" role="status" aria-live="polite">
@@ -72,6 +74,15 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 						<>
 							<span className="agent-runtime-bullet">•</span>
 							<span className="agent-runtime-stage-label">{progress?.label}</span>
+						</>
+					)}
+
+					{awaitingLabel && (
+						<>
+							<span className="agent-runtime-bullet">•</span>
+							<span className="agent-runtime-waiting" title="从请求发出到模型首个输出字节的等待时间">
+								{awaitingLabel}
+							</span>
 						</>
 					)}
 

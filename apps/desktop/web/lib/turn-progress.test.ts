@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { initialTurnProgress, isDuplicateTurnSettlement, reconcileStaleTurnStreak, reduceTurnProgress, shouldDismissInterruptedStreamError, terminalTurnNotice, toolLabel, type TurnProgress } from "./turn-progress";
+import { awaitingFirstTokenLabel, awaitingFirstTokenMs, initialTurnProgress, isDuplicateTurnSettlement, reconcileStaleTurnStreak, reduceTurnProgress, shouldDismissInterruptedStreamError, terminalTurnNotice, toolLabel, type TurnProgress } from "./turn-progress";
 
 describe("turn progress", () => {
 	it("keeps interrupted and failed turn reasons available after progress settles", () => {
@@ -231,5 +231,29 @@ describe("turn progress", () => {
 		expect(reconcileStaleTurnStreak(undefined, false)).toEqual({ misses: 1, settle: false });
 		expect(reconcileStaleTurnStreak(1, false)).toEqual({ misses: 2, settle: true });
 		expect(reconcileStaleTurnStreak(2, false)).toEqual({ misses: 3, settle: true });
+	});
+});
+
+describe("waiting for the provider first token", () => {
+	it("counts from the last turn boundary, not from the submit", () => {
+		const submitted = initialTurnProgress("one", 1_000);
+		expect(awaitingFirstTokenMs(submitted, 4_500)).toBe(3_500);
+		let progress = reduceTurnProgress(submitted, { instanceId: "one", type: "turn_start" }, 4_000);
+		expect(awaitingFirstTokenMs(progress, 5_000)).toBe(1_000);
+		progress = reduceTurnProgress(progress, { instanceId: "one", type: "message_update", assistantMessageEvent: { type: "text_delta" } }, 5_200);
+		expect(awaitingFirstTokenMs(progress, 5_400)).toBeUndefined();
+	});
+
+	it("says nothing while a tool owns the wall clock", () => {
+		const progress = reduceTurnProgress(initialTurnProgress("one", 0), { instanceId: "one", type: "tool_execution_start", toolName: "bash" }, 10);
+		expect(awaitingFirstTokenMs(progress, 20_000)).toBeUndefined();
+	});
+
+	it("stays quiet for normal latency and names the wait once it is long", () => {
+		expect(awaitingFirstTokenLabel(undefined)).toBe("");
+		expect(awaitingFirstTokenLabel(1_999)).toBe("");
+		expect(awaitingFirstTokenLabel(2_000)).toBe("已等待 2s，等待模型响应");
+		expect(awaitingFirstTokenLabel(12_400)).toBe("已等待 12s，等待模型响应");
+		expect(awaitingFirstTokenLabel(16_000)).toBe("已等待 16s，模型仍未开始输出（请求已发出，可能是模型服务排队）");
 	});
 });

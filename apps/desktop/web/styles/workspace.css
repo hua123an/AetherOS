@@ -478,6 +478,12 @@
 	color: var(--text-tertiary, #94a3b8);
 }
 
+/* A wait for the provider is not a failure, but it deserves to be visible. */
+.agent-runtime-waiting {
+	color: var(--accent, #6366f1);
+	font-variant-numeric: tabular-nums;
+}
+
 /* ── Clean Minimalist Turn Progress Status Pill ── */
 .agent-avatar {
 	width: 30px;
