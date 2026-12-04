@@ -1569,6 +1569,24 @@ registerWarmSessionEvictionListener((sessionId) => evictWarmInProcessSession(ses
 
 const CONVERSATIONAL_HISTORY_ROLES = new Set(["user", "assistant", "toolResult"]);
 
+/**
+ * Decide whether a turn can resume from its checkpoint instead of sending a new prompt.
+ *
+ * Pi's `continue()` extends whatever came last, which only makes sense when the last message is a
+ * prompt (`user`) or a finished tool exchange (`toolResult`). A retry rolls the journal back to the
+ * user message, but the branch may still end on an assistant attempt left over from a failed turn;
+ * continuing from there throws "Cannot continue from message role: assistant" and the retry dies
+ * without ever asking the model anything.
+ */
+export function canResumeFromCheckpoint(
+	requested: boolean | undefined,
+	messages: readonly unknown[] | undefined,
+): boolean {
+	if (requested !== true) return false;
+	const last = messages?.at(-1) as { role?: unknown } | undefined;
+	return last?.role === "user" || last?.role === "toolResult";
+}
+
 function countConversationalMessages(messages: readonly unknown[] | undefined): number {
 	if (!messages || messages.length === 0) return 0;
 	let count = 0;
@@ -1818,7 +1836,9 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 	let outcome: MandateOutcome = "failed";
 	let turnFailure: unknown;
 	let checkpointWrites = Promise.resolve();
-	let skipInitialUserCheckpoint = !sessionOptions.continueFromCheckpoint;
+	// The journal must only swallow the prompt's own user message when we really resume; a
+	// checkpoint we cannot resume from sends the prompt again, and that entry has to be recorded.
+	let skipInitialUserCheckpoint = true;
 	const setupController = new AbortController();
 	const setupSignal = signal ? AbortSignal.any([signal, setupController.signal]) : setupController.signal;
 	const abort = () => { setupController.abort(signal?.reason ?? new Error("Pi turn cancelled")); void session?.abort(); };
@@ -1854,6 +1874,7 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 			onUiRequest,
 		});
 		session = created.session;
+		skipInitialUserCheckpoint = canResumeFromCheckpoint(sessionOptions.continueFromCheckpoint, session.agent.state.messages);
 		disposeExtensions = created.disposeExtensions;
 		dispatchExtensionEvent = created.dispatchExtensionEvent;
 		if (created.diagnostics.length > 0) {
@@ -1895,8 +1916,9 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 			onEvent?.(event);
 		});
 		if (signal?.aborted) abort();
-		if (sessionOptions.continueFromCheckpoint) await session.agent.continue();
-		else {
+		if (canResumeFromCheckpoint(sessionOptions.continueFromCheckpoint, session.agent.state.messages)) {
+			await session.agent.continue();
+		} else {
 			const prepared = await prepareImagePrompt(session, prompt, images, setupSignal);
 			await session.prompt(prepared.prompt, prepared.images?.length ? { images: prepared.images } : undefined);
 		}
@@ -2174,7 +2196,7 @@ export async function createWarmInteractivePiSession(
 				onEvent: turnOptions.onEvent,
 				onCheckpointMessage: turnOptions.onCheckpointMessage,
 				auditTimer,
-				skipInitialUserCheckpoint: !turnOptions.continueFromCheckpoint,
+				skipInitialUserCheckpoint: !canResumeFromCheckpoint(turnOptions.continueFromCheckpoint, session.agent.state.messages),
 				checkpointWrites: Promise.resolve(),
 			};
 			activeTurn = hooks;
@@ -2231,8 +2253,9 @@ export async function createWarmInteractivePiSession(
 				});
 
 				if (turnOptions.signal?.aborted) abort();
-				if (turnOptions.continueFromCheckpoint) await session.agent.continue();
-				else {
+				if (canResumeFromCheckpoint(turnOptions.continueFromCheckpoint, session.agent.state.messages)) {
+					await session.agent.continue();
+				} else {
 					const prepared = await prepareImagePrompt(session, turnOptions.prompt, turnOptions.images, turnSignal);
 					await session.prompt(prepared.prompt, prepared.images?.length ? { images: prepared.images } : undefined);
 				}
