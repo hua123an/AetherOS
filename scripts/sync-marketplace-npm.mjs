@@ -33,6 +33,10 @@ const USER_AGENT = "AetherOS-Marketplace-Sync/1.0";
 const KNOWN_UNRESOLVABLE = new Map([
 	["jlcmcp", "upstream package was unpublished; only a third-party republish exists"],
 	["@glama/mcp-inspector", "never published to npm; Glama's inspector is a web service"],
+	[
+		"mcp-server-chroma",
+		"source installs an unpublished npm placeholder; the real server is the PyPI package run via uvx (needs daemon pypi: support)",
+	],
 ]);
 
 /** `npm:@scope/name@1.2.3` -> the bare package name the registry knows. */
@@ -103,6 +107,7 @@ function readEntries(text) {
 		const name = (npm ? registryName(npm[1]) : git[1]).trim();
 		const pinned = npm ? /@(\d[^/]*)$/.exec(npm[1])?.[1] ?? null : null;
 		const declared = /version: "([^"]*)"/.exec(lines[versionLine])[1];
+		const declaredName = npm ? /^\t+packageName: "([^"]*)"/.exec(lines[index - 2])?.[1] ?? null : null;
 		entries.push({
 			name,
 			line: versionLine,
@@ -111,6 +116,7 @@ function readEntries(text) {
 			kind: npm ? "npm" : "git",
 			sha: git?.[2],
 			pinned,
+			declaredName,
 		});
 	}
 	return { lines, entries };
@@ -130,6 +136,15 @@ async function resolveNpm(entry) {
 	// rewriting the handle behind the user's back.
 	if (entry.pinned && entry.pinned !== actual) {
 		return { ...entry, actual, problem: `source pins @${entry.pinned} but the registry serves ${actual}` };
+	}
+	// `packageName` is what the card tells the user it installs; if it names a
+	// different package than `source`, the card and the installer disagree.
+	if (entry.declaredName && entry.declaredName !== entry.name) {
+		return {
+			...entry,
+			actual,
+			problem: `packageName declares ${entry.declaredName} but source installs ${entry.name}`,
+		};
 	}
 	return { ...entry, actual, problem: null };
 }
