@@ -17,6 +17,14 @@ function escapeUntrustedText(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/** One-shot degradation notice: repeated per-turn failures must not spam the daemon log. */
+let vectorDegradedWarned = false;
+function logVectorDegraded(scope: string, error: unknown): void {
+	if (vectorDegradedWarned) return;
+	vectorDegradedWarned = true;
+	console.warn(`[context-builder] ${scope} degraded, continuing without it: ${error instanceof Error ? error.message : String(error)}`);
+}
+
 function evidenceReferences(attributes: ScopedWorldAttribute[]): string {
 	const evidence = new Map(attributes.map((attribute) => [attribute.observationId, {
 		observationId: attribute.observationId, source: attribute.source, authorizationScope: attribute.authorizationScope, observedAt: attribute.observedAt,
@@ -178,7 +186,7 @@ export async function buildRuntimeContextAsync(cwd: string, query = "", mandateI
 	const candidateHandbook = readMemoryHandbook();
 	const explicitSessionRefs = extractReferencedSessionIds(query);
 	const searchQuery = cleanCrossSessionText(query) || explicitSessionRefs.map((r) => r.title ?? "").filter(Boolean).join(" ");
-	const candidateSessionsIndex = await formatRecentSessionsIndex(agentId, workspace, 6).catch(() => "");
+	const candidateSessionsIndex = await formatRecentSessionsIndex(agentId, workspace, 6).catch((error) => (logVectorDegraded("recent sessions index", error), ""));
 	if (mandateId && (searchQuery.trim() || candidateHandbook || candidateSessionsIndex || explicitSessionRefs.length > 0)) {
 		const authorization = authorizeAction({ mandateId, capability: "memory.read", action: "context_lookup", resource: realpathSync.native(workspace), argumentsDigest: digestActionArguments(JSON.stringify({ query: searchQuery, referencedSessions: explicitSessionRefs.map((r) => r.sessionId), limit: 8 })) });
 		if (authorization.allowed) {
@@ -192,7 +200,7 @@ export async function buildRuntimeContextAsync(cwd: string, query = "", mandateI
 			const lexicalAndGraph = selectContextMemories(workspace, searchQuery, 8, agentId, { crossWorkspace: true });
 			const [semantic, preloadedSessions] = await Promise.all([
 				searchQuery.trim()
-					? searchCachedVectors(workspace, searchQuery, { limit: 8, agentId, minSimilarity: 0.44, allowDownload: false, timeoutMs: 1_200, crossWorkspace: true }).catch(() => [])
+					? searchCachedVectors(workspace, searchQuery, { limit: 8, agentId, minSimilarity: 0.44, allowDownload: false, timeoutMs: 1_200, crossWorkspace: true }).catch((error) => (logVectorDegraded("vector recall", error), []))
 					: Promise.resolve([] as ContextMemoryRecord[]),
 				explicitSessionRefs.length > 0
 					? formatReferencedSessionsContext(query, { currentSessionId: agentId }).catch(() => ({ content: "", count: 0, sessionIds: [] as string[] }))
@@ -213,10 +221,10 @@ export async function buildRuntimeContextAsync(cwd: string, query = "", mandateI
 					.sort((a, b) => b.score - a.score)
 					.slice(0, 8)
 					.map((item) => item.record);
-				const newlyRecalledPersonal = memories
-					.filter((m) => m.source === "personal_memory" && !lexicalAndGraph.some((l) => l.id === m.id))
+				const newlyRecalled = memories
+					.filter((m) => !lexicalAndGraph.some((l) => l.id === m.id))
 					.map((m) => m.id);
-				if (newlyRecalledPersonal.length > 0) touchRecalledMemories(newlyRecalledPersonal);
+				if (newlyRecalled.length > 0) touchRecalledMemories(newlyRecalled);
 			} else {
 				memories = lexicalAndGraph;
 			}

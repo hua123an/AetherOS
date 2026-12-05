@@ -68,6 +68,7 @@ import { listOfficialHarnessTasks, runOfficialHarnessBenchmark } from "./officia
 import { predictNextMessage } from "./composer-predictions.js";
 import { evaluateProactiveTrigger } from "./proactive-brain.js";
 import {
+	containsSensitiveSecret,
 	getMemoryGraphSnapshot,
 	getPendingTurnsSinceSleep,
 	recordProactiveHabitMemory,
@@ -75,6 +76,7 @@ import {
 	retractMemoryEdge,
 	runMemorySleepConsolidationAsync,
 	scheduleAutoMemoryExtraction,
+	type TurnMemoryEvent,
 } from "./mem-engine.js";
 import { cloudClearAuth, cloudClearPassphrase, cloudRegisterProject, cloudSetAuth, cloudSetPassphrase, cloudStatus, cloudSyncNow, startCloudSyncLoop } from "./cloud-ops.js";
 import { continueAutoPilot, discardAutoPilot, dispatchTicketTaskRun, getAutoPilotStatus, mergeAutoPilot, prepareTicketTaskRecovery, queueTicketTaskRun, recoverAutoPilotTasks, recoverQueuedAutoPilotTasks, setAutoPilotTaskPublisher, startAutoPilot, stopAutoPilotTask } from "./autopilot-ops.js";
@@ -196,6 +198,37 @@ let taskSchedulerBusy = false;
 let taskSchedulerTimer: NodeJS.Timeout | undefined;
 
 type TaskStepDefinition = { id: string; title: string; prompt: string; dependsOn: string[] };
+
+const MAX_TURN_MEMORY_EVENTS = 20;
+const MAX_TURN_MEMORY_EVENT_SUMMARY_CHARS = 500;
+
+function recordTurnMemoryEvent(events: TurnMemoryEvent[], kind: TurnMemoryEvent["kind"], summary: string): void {
+	if (events.length >= MAX_TURN_MEMORY_EVENTS) return;
+	const trimmed = summary.replace(/\s+/g, " ").trim().slice(0, MAX_TURN_MEMORY_EVENT_SUMMARY_CHARS);
+	if (!trimmed || containsSensitiveSecret(trimmed)) return;
+	events.push({ kind, summary: trimmed });
+}
+
+function summarizeTurnPayload(value: unknown): string {
+	if (value === undefined || value === null) return "";
+	if (typeof value === "string") return value;
+	try {
+		return JSON.stringify(value) ?? "";
+	} catch {
+		return String(value);
+	}
+}
+
+function collectTurnMemoryEvent(events: TurnMemoryEvent[], event: { type?: string; toolName?: unknown; args?: unknown; isError?: unknown; result?: unknown; reason?: unknown }): void {
+	if (event.type === "tool_execution_start" && typeof event.toolName === "string") {
+		recordTurnMemoryEvent(events, "tool_call", `${event.toolName} ${summarizeTurnPayload(event.args)}`);
+	} else if (event.type === "tool_execution_end" && typeof event.toolName === "string") {
+		const isError = event.isError === true;
+		recordTurnMemoryEvent(events, isError ? "tool_effect" : "tool_result", `${event.toolName} ${isError ? "error" : "ok"} ${summarizeTurnPayload(event.result)}`);
+	} else if (event.type === "compaction_end" && typeof event.reason === "string") {
+		recordTurnMemoryEvent(events, "context_snapshot", `context compacted (${event.reason})`);
+	}
+}
 
 async function requestJevApproval(sessionId: string, request: JevApprovalRequest, controller: AbortController): Promise<boolean> {
 	const { signal } = controller;
@@ -954,6 +987,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 						const contextPrompt = routed.kind === "requirement" ? routed.brief : prompt;
 						void (async () => {
 							try {
+								const turnMemoryEvents: TurnMemoryEvent[] = [];
 								const retryHistory = swarmDispatch
 									? trimLaneHistory(rollback.history, { maxChars: 24_000 }).history
 									: await autoCompactIfNeeded(request.sessionId, { ...session, model: typeof modelChoice === "string" ? modelChoice : modelChoice ? `${modelChoice.providerId}/${modelChoice.modelId}` : session.model }, rollback.history, {
@@ -975,14 +1009,23 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 									...(swarmDispatch ? { providedToolsOnly: true, budget: { maxTotalTokens: 128_000 } } : {}),
 									model: (swarmDispatch ? await swarmCoordinatorModel("dispatch") : undefined) ?? modelChoice,
 									...(!swarmDispatch && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
-									requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller),
+									requestToolApproval: (approval) => {
+										recordTurnMemoryEvent(turnMemoryEvents, "approval", `approval requested: ${approval.toolName}`);
+										return requestJevApproval(request.sessionId, approval, controller).then((approved) => {
+											recordTurnMemoryEvent(turnMemoryEvents, "approval", `approval ${approval.toolName}: ${approved ? "approved" : "denied"}`);
+											return approved;
+										});
+									},
 									signal: controller.signal,
 									onCheckpointMessage: async (message) => {
 										if (message.role === "system") return;
 										await appendAgentMessage(request.sessionId, message);
 									},
 									onSessionControl: (control) => { turn.control = control; },
-									onEvent: (event) => emitSessionEvent(request.sessionId, event),
+									onEvent: (event) => {
+										collectTurnMemoryEvent(turnMemoryEvents, event);
+										emitSessionEvent(request.sessionId, event);
+									},
 									uiSessionId: request.sessionId,
 									onUiRequest: (event) => emitSessionEvent(request.sessionId, event),
 								});
@@ -998,7 +1041,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 								emitSessionEvent(request.sessionId, { type: "agent_settled", status: "succeeded" });
 								void recordConversationMemory({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt || "[image attachment]", assistantAnswer: finalText }).catch((error) => console.warn(`[memory] could not save continuity digest for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`));
 								if (!isEphemeralSwarmSession(session) && prompt) {
-									scheduleAutoMemoryExtraction({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText });
+									scheduleAutoMemoryExtraction({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText, events: turnMemoryEvents });
 								}
 							} catch (error) {
 								await parkCoordinatorIfSwarmExists(request.sessionId).catch(() => undefined);
@@ -1151,6 +1194,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					const turnAcceptedAt = Date.now();
 					void (async () => {
 						try {
+							const turnMemoryEvents: TurnMemoryEvent[] = [];
 							// A conversation that outgrew the budget is compacted before the turn, so the
 							// request carries a summarized history instead of megabytes of transcript.
 							history = swarmDispatch ? trimLaneHistory(history, { maxChars: 24_000 }).history : await autoCompactIfNeeded(request.sessionId, { ...session, model: typeof modelChoice === "string" ? modelChoice : modelChoice ? `${modelChoice.providerId}/${modelChoice.modelId}` : session.model }, history, {
@@ -1179,7 +1223,13 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 								...(swarmDispatch ? { providedToolsOnly: true, budget: { maxTotalTokens: 128_000 } } : {}),
 								model: (swarmDispatch ? await swarmCoordinatorModel("dispatch") : undefined) ?? modelChoice,
 								...(!swarmDispatch && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
-								requestToolApproval: (approval) => requestJevApproval(request.sessionId, approval, controller),
+								requestToolApproval: (approval) => {
+									recordTurnMemoryEvent(turnMemoryEvents, "approval", `approval requested: ${approval.toolName}`);
+									return requestJevApproval(request.sessionId, approval, controller).then((approved) => {
+										recordTurnMemoryEvent(turnMemoryEvents, "approval", `approval ${approval.toolName}: ${approved ? "approved" : "denied"}`);
+										return approved;
+									});
+								},
 								signal: controller.signal,
 								onCheckpointMessage: async (message) => {
 									if (message.role === "system") return;
@@ -1187,6 +1237,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 								},
 								onSessionControl: (control) => { turn.control = control; },
 								onEvent: (event) => {
+									collectTurnMemoryEvent(turnMemoryEvents, event);
 									if (initialUserEventPending && (event.type === "message_start" || event.type === "message_end") && event.message.role === "user") {
 										// Pi creates its own input timestamp after tool setup. Keep the desktop event
 										// tied to the prompt already committed to the journal before that setup.
@@ -1219,7 +1270,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 							// Persist memory digest & Mem0 extraction non-blocking so UI unlocks immediately.
 							void recordConversationMemory({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText }).catch((error) => console.warn(`[memory] could not save continuity digest for ${request.sessionId}: ${error instanceof Error ? error.message : String(error)}`));
 							if (!isEphemeralSwarmSession(session)) {
-								scheduleAutoMemoryExtraction({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText });
+								scheduleAutoMemoryExtraction({ sessionId: request.sessionId, cwd: session.cwd, userPrompt: prompt, assistantAnswer: finalText, events: turnMemoryEvents });
 							}
 						} catch (error) {
 							await parkCoordinatorIfSwarmExists(request.sessionId).catch(() => undefined);

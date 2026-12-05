@@ -26,6 +26,13 @@ export type MemCategory =
 	| "feedback"
 	| "temporary";
 
+export type TurnMemoryEventKind = "tool_call" | "tool_result" | "tool_effect" | "approval" | "context_snapshot";
+
+export type TurnMemoryEvent = {
+	kind: TurnMemoryEventKind;
+	summary: string;
+};
+
 export type MemEntityType =
 	| "person"
 	| "project"
@@ -192,7 +199,9 @@ export function containsSensitiveSecret(text: string): boolean {
 	return SECRET_RE.test(text);
 }
 
-export function shouldExtractFromTurn(userPrompt: string, assistantAnswer: string): boolean {
+export function shouldExtractFromTurn(userPrompt: string, assistantAnswer: string, events?: TurnMemoryEvent[]): boolean {
+	const hasEvents = (events ?? []).some((e) => typeof e?.summary === "string" && e.summary.trim());
+	if (hasEvents) return true;
 	const cleanedUser = stripTurnBoilerplate(userPrompt);
 	if (!cleanedUser || cleanedUser.length < 6) return false;
 	if (TRIVIAL_PROMPT_RE.test(cleanedUser)) return false;
@@ -888,16 +897,24 @@ export function touchRecalledMemories(memoryIds: string[], cooldownMs = 15 * 60 
 	let db: DatabaseSync | undefined;
 	try {
 		db = openDb(false);
-		const stmt = db.prepare(`
+		// Recall reinforcement mirrors sleep decay: a bounded small confidence step on each cooled-down touch.
+		const personalStmt = db.prepare(`
 			UPDATE personal_memories
+			SET access_count = access_count + 1, confidence = MIN(1, confidence + 0.02), last_accessed_at = ?
+			WHERE id = ? AND (last_accessed_at IS NULL OR last_accessed_at < ?)
+		`);
+		const entryStmt = db.prepare(`
+			UPDATE memory_entries
 			SET access_count = access_count + 1, last_accessed_at = ?
 			WHERE id = ? AND (last_accessed_at IS NULL OR last_accessed_at < ?)
 		`);
 		for (const id of unique) {
-			stmt.run(now, id, cutoff);
+			personalStmt.run(now, id, cutoff);
+			entryStmt.run(now, id, cutoff);
 		}
-	} catch {
-		// Never fail a read path if DB is momentarily locked or read-only
+	} catch (error) {
+		// Never fail a read path if DB is momentarily locked or read-only; keep a diagnostic trace
+		console.warn(`[mem-engine] touchRecalledMemories failed: ${error instanceof Error ? error.message : String(error)}`);
 	} finally {
 		db?.close();
 	}
@@ -1161,7 +1178,7 @@ export function runMemorySleepConsolidation(options: { nowMs?: number } = {}): S
 				.prepare(`SELECT id, category, content, source, confidence, importance, access_count AS accessCount,
 					created_at AS createdAt, updated_at AS updatedAt, last_accessed_at AS lastAccessedAt,
 					tags, related_entities AS relatedEntities, revision_number AS revisionNumber
-					FROM personal_memories WHERE expires_at IS NULL OR expires_at > ?`)
+					FROM personal_memories WHERE superseded_by IS NULL AND (expires_at IS NULL OR expires_at > ?)`)
 				.all(nowIso) as Array<{
 					id: string;
 					category: string;
@@ -1208,6 +1225,40 @@ export function runMemorySleepConsolidation(options: { nowMs?: number } = {}): S
 					db.prepare("UPDATE personal_memories SET importance = ?, updated_at = ? WHERE id = ?")
 						.run(nextImportance, nowIso, row.id);
 					row.importance = nextImportance;
+					decayed += 1;
+				}
+			}
+
+			// 1b. Same Ebbinghaus decay applied to structured memory_entries (schema v2 columns)
+			const entryRows = db
+				.prepare(`SELECT id, value, importance, access_count AS accessCount,
+					updated_at AS updatedAt, last_accessed_at AS lastAccessedAt
+					FROM memory_entries
+					WHERE superseded_by IS NULL AND (expires_at IS NULL OR expires_at > ?)`)
+				.all(nowIso) as Array<{
+					id: string;
+					value: string;
+					importance: number;
+					accessCount: number;
+					updatedAt: string;
+					lastAccessedAt: string | null;
+				}>;
+			for (const row of entryRows) {
+				const lastTouchMs = Date.parse(row.lastAccessedAt ?? row.updatedAt);
+				if (!Number.isFinite(lastTouchMs)) continue;
+				const idleMs = Math.max(0, nowMs - lastTouchMs);
+				if (idleMs >= FOURTEEN_DAYS_MS && row.accessCount === 0 && row.importance < 0.75) {
+					db.prepare("UPDATE memory_entries SET expires_at = ?, updated_at = ? WHERE id = ?").run(nowIso, nowIso, row.id);
+					decayed += 1;
+					recordEvolution(db, {
+						action: "decay",
+						memoryId: row.id,
+						summary: `结构化记忆超 14 天未召回已自然衰减过期: ${clampText(row.value, 60)}`,
+						now: nowIso,
+					});
+				} else if (idleMs >= FORTY_FIVE_DAYS_MS && row.accessCount === 0 && row.importance > 0.3) {
+					const nextImportance = Math.max(0.25, Number((row.importance - 0.08).toFixed(2)));
+					db.prepare("UPDATE memory_entries SET importance = ?, updated_at = ? WHERE id = ?").run(nextImportance, nowIso, row.id);
 					decayed += 1;
 				}
 			}
@@ -1296,8 +1347,9 @@ export function runMemorySleepConsolidation(options: { nowMs?: number } = {}): S
 								.run(keeper.id, nowIso, dup.id);
 						}
 
-						// Soft-expire duplicate
-						db.prepare("UPDATE personal_memories SET expires_at = ?, updated_at = ? WHERE id = ?").run(nowIso, nowIso, dup.id);
+						// Soft-expire duplicate but keep the row as a superseded tombstone for rollback/audit
+						db.prepare("UPDATE personal_memories SET expires_at = ?, superseded_by = ?, updated_at = ? WHERE id = ?")
+							.run(nowIso, keeper.id, nowIso, dup.id);
 						absorbedIds.add(dup.id);
 						merged += 1;
 						recordEvolution(db, {
@@ -1314,8 +1366,8 @@ export function runMemorySleepConsolidation(options: { nowMs?: number } = {}): S
 			// 3. Prune expired personal memories that are already past expiry > 7 days (or just expired during cleanup? Keep 7-day grace for user rollback; immediately prune legacy pre-expired rows older than 1 day)
 			const pruneCutoff = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
 			const oldExpired = db
-				.prepare("SELECT id FROM personal_memories WHERE expires_at IS NOT NULL AND expires_at <= ?")
-				.all(pruneCutoff) as Array<{ id: string }>;
+				.prepare("SELECT id FROM personal_memories WHERE expires_at IS NOT NULL AND expires_at <= ? AND superseded_by IS NULL")
+				.all(pruneCutoff) as Array<{ id: string }>; // superseded tombstones are kept, never hard-deleted
 			for (const row of oldExpired) {
 				db.prepare("DELETE FROM memory_vectors WHERE memory_id = ?").run(row.id);
 				db.prepare("DELETE FROM memory_access WHERE memory_id = ?").run(row.id);
@@ -1517,15 +1569,23 @@ export async function extractAndReconcileTurnMemory(input: {
 	cwd: string;
 	userPrompt: string;
 	assistantAnswer: string;
+	events?: TurnMemoryEvent[];
 }): Promise<MemApplyReport> {
 	const empty: MemApplyReport = { added: 0, updated: 0, deleted: 0, edgesUpserted: 0, edgesSuperseded: 0, memoryIds: [] };
 	const appSettings = await getAppSettings().catch(() => ({} as Record<string, unknown>));
 	if (appSettings.autoMemory === false) return empty;
-	if (!shouldExtractFromTurn(input.userPrompt, input.assistantAnswer)) return empty;
+	if (!shouldExtractFromTurn(input.userPrompt, input.assistantAnswer, input.events)) return empty;
 
 	const cleanUser = stripTurnBoilerplate(input.userPrompt).slice(0, 1400);
 	const cleanAssistant = stripTurnBoilerplate(input.assistantAnswer).slice(0, 1200);
 	const evidence = [`user: ${clampText(cleanUser, 140)}`];
+	const eventLines = (input.events ?? [])
+		.filter((e) => typeof e?.summary === "string" && e.summary.trim())
+		.slice(0, 12)
+		.map((e) => ({ kind: e.kind, text: clampText(e.summary, 200) }));
+	for (const e of eventLines) {
+		evidence.push(`${e.kind}: ${e.text}`);
+	}
 
 	const config = await loadAetherPiModelConfig().catch(() => null);
 	const chosen = config ? selectMemModel(config) : null;
@@ -1561,6 +1621,13 @@ export async function extractAndReconcileTurnMemory(input: {
 		`用户发言：${cleanUser}`,
 		`助手回复摘要：${cleanAssistant}`,
 	];
+	if (eventLines.length > 0) {
+		userLines.push(
+			"",
+			"本轮工具/审批事件（与对话文本并列的可追溯事实来源，每条标注 kind）：",
+			...eventLines.map((e) => `- [${e.kind}] ${e.text}`),
+		);
+	}
 	if (existingCandidates.length > 0) {
 		userLines.push(
 			"",
@@ -1630,8 +1697,9 @@ export function scheduleAutoMemoryExtraction(input: {
 	cwd: string;
 	userPrompt: string;
 	assistantAnswer: string;
+	events?: TurnMemoryEvent[];
 }): void {
-	if (!shouldExtractFromTurn(input.userPrompt, input.assistantAnswer)) return;
+	if (!shouldExtractFromTurn(input.userPrompt, input.assistantAnswer, input.events)) return;
 	pendingTurnsSinceSleep += 1;
 	const prev = sessionExtractionChains.get(input.sessionId) ?? Promise.resolve();
 	const next = prev

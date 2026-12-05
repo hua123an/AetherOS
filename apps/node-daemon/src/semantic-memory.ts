@@ -587,7 +587,7 @@ export async function searchSemanticMemory(
 				version: createHash("sha256").update(record.content).digest("hex"),
 				totalChars: record.content.length,
 				offset: 0,
-				similarity: 0.45,
+				similarity: 0,
 			}));
 		const combined = new Map<string, { record: (typeof semantic)[number]; score: number }>();
 		for (const results of [semantic, lexical, graphRows]) {
