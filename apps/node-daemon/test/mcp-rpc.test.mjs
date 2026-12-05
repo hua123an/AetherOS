@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "vitest";
+import { trackSpawnedDaemon } from "./helpers/isolated-daemon.mjs";
 
 function request(socketPath, payload) {
 	return new Promise((resolve, reject) => {
@@ -79,10 +80,10 @@ test("desktop MCP configuration and prompt RPC use persisted approvals and execu
 			mock: { name: "Mock", baseUrl: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: "test-key", models: [{ id: "mcp-fixture-model" }] },
 		} }));
 		await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mcp-fixture-model", autoMemory: false, jev: { defenseMode: "confirm_all" } }));
-		daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
+		daemon = trackSpawnedDaemon(spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 			cwd: process.cwd(), env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
 			stdio: ["ignore", "ignore", "pipe"],
-		});
+		}))
 		daemon.stderr.on("data", (chunk) => { stderr = `${stderr}${chunk.toString("utf8")}`.slice(-4000); });
 		await waitFor(async () => {
 			if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error(`Isolated daemon exited: ${stderr}`);

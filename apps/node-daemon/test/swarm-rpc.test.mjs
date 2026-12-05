@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "vitest";
+import { trackSpawnedDaemon } from "./helpers/isolated-daemon.mjs";
 
 /**
  * End-to-end swarm wiring over the daemon RPC socket.
@@ -63,11 +64,11 @@ test("swarm RPC creates a member, keeps its brief public, and does not wake it b
 	let stderr = "";
 	let daemon;
 	try {
-		daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
+		daemon = trackSpawnedDaemon(spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 			cwd: process.cwd(),
 			env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
 			stdio: ["ignore", "ignore", "pipe"],
-		});
+		}))
 		daemon.stderr.on("data", (chunk) => { stderr = `${stderr}${chunk.toString("utf8")}`.slice(-4000); });
 
 		await waitFor(async () => {
