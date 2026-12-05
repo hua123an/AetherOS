@@ -72,21 +72,40 @@ export function formatRuntimeContext(
 			worldBudget -= text.length + 1;
 		}
 	}
-	for (let index = 0; index < selected.length; index += 1) {
-		const memory = selected[index];
-		const available = maxChars - envelope([...priorityParts, ...worldParts, ...memoryParts()]).length;
-		const allowance = blocks[index].length + Math.floor(available / (selected.length - index));
-		let low = 0;
-		let high = Math.min(800, memory.content.length);
-		if (memoryBlock(memory, high).length <= allowance) low = high;
-		else {
-			while (low < high) {
-				const middle = Math.ceil((low + high) / 2);
-				if (memoryBlock(memory, middle).length <= allowance) low = middle;
-				else high = middle - 1;
+	// Assign previews to the top-ranked references; if any would be starved below a
+	// meaningful preview, drop the lowest-ranked ones and retry so every kept
+	// reference stays usable inline instead of emitting metadata-only plumbing.
+	const MIN_PREVIEW_CHARS = 80;
+	const assignPreviews = (count: number): { blocks: string[]; fits: boolean } => {
+		const trialBlocks = selected.slice(0, count).map((memory) => memoryBlock(memory, 0));
+		const partsWith = (trial: string[]) => [...priorityParts, ...worldParts, ...(count ? [MEMORY_INTRO] : []), ...trial, ...(count < memories.length ? [omittedNotice] : [])];
+		for (let index = 0; index < count; index += 1) {
+			const memory = selected[index];
+			const available = maxChars - envelope(partsWith(trialBlocks)).length;
+			const allowance = trialBlocks[index].length + Math.floor(available / (count - index));
+			let low = 0;
+			let high = Math.min(800, memory.content.length);
+			if (memoryBlock(memory, high).length <= allowance) low = high;
+			else {
+				while (low < high) {
+					const middle = Math.ceil((low + high) / 2);
+					if (memoryBlock(memory, middle).length <= allowance) low = middle;
+					else high = middle - 1;
+				}
 			}
+			if (low < MIN_PREVIEW_CHARS && memory.content.length > MIN_PREVIEW_CHARS) return { blocks: trialBlocks, fits: false };
+			trialBlocks[index] = memoryBlock(memory, low);
 		}
-		blocks[index] = memoryBlock(memory, low);
+		return { blocks: trialBlocks, fits: true };
+	};
+	let keptCount = selected.length;
+	let assignment = assignPreviews(keptCount);
+	while (!assignment.fits && keptCount > 0) {
+		keptCount -= 1;
+		assignment = assignPreviews(keptCount);
 	}
+	selected.length = keptCount;
+	blocks.length = 0;
+	blocks.push(...assignment.blocks);
 	return envelope([...priorityParts, ...worldParts, ...memoryParts()]);
 }
