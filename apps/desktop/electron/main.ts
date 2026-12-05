@@ -933,6 +933,8 @@ async function captureAmbientScreen(): Promise<{ mimeType: string; data: string;
 	}
 }
 let daemon: ChildProcess | undefined;
+/** Children this process terminated on purpose; their exit is not a crash. */
+const retiringChildren = new WeakSet<ChildProcess>();
 let daemonStatus: "connected" | "reconnecting" | "disconnected" = "disconnected";
 let daemonReady: Promise<void> = Promise.resolve();
 let daemonSupervisor: ReturnType<typeof createDaemonSupervisor>;
@@ -1254,7 +1256,14 @@ async function startDaemon(allowHotRollback = true): Promise<void> {
 		if (daemon === child) daemon = undefined;
 		for (const socket of conversationSockets.values()) socket.destroy();
 		conversationSockets.clear();
+		// While an attempt is still starting, the start path owns the retry: it is already about to
+		// retry or roll back. Notifying here as well would double every backoff step.
 		if (startupPhase) return;
+		// A retry that intentionally terminated its own previous child must not look like a crash.
+		if (retiringChildren.has(child)) {
+			if (daemon === child) daemon = undefined;
+			return;
+		}
 		setDaemonStatus(daemonSupervisor?.isDesiredRunning() ? "reconnecting" : "disconnected");
 		daemonSupervisor?.notifyUnexpectedExit();
 	});
@@ -1293,10 +1302,29 @@ async function startDaemon(allowHotRollback = true): Promise<void> {
 			await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
 		}
 	}
-	startupPhase = false;
 	if (child.exitCode === null) {
-		try { child.kill("SIGTERM"); } catch { /* ignore */ }
+		// The next attempt must not inherit a still-listening socket: bind fails while the old
+		// process holds it, so the supervisor would retry forever against a process nobody stopped.
+		// Escalate and wait, but never block the caller longer than the startup budget allows.
+			retiringChildren.add(child);
+		const exited = new Promise<void>((resolvePromise) => {
+			if (child.exitCode !== null) return resolvePromise();
+			child.once("exit", () => resolvePromise());
+		});
+		try { child.kill("SIGTERM"); } catch { /* already gone */ }
+		const terminated = await Promise.race([
+			exited.then(() => true),
+			new Promise<boolean>((resolvePromise) => setTimeout(() => resolvePromise(false), 3_000)),
+		]);
+		if (!terminated) {
+			console.error("[node-daemon] did not exit after SIGTERM; sending SIGKILL before retrying");
+			try { child.kill("SIGKILL"); } catch { /* already gone */ }
+			await Promise.race([exited, new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 2_000))]);
+		}
 	}
+	// Mark the startup finished only after the child is gone, so its exit handler does not also
+	// schedule a restart and double every retry.
+	startupPhase = false;
 	if (daemon === child) daemon = undefined;
 
 	if (allowHotRollback && kernel.source === "hot-update") {
