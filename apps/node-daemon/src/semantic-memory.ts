@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { access, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fetch, ProxyAgent } from "undici";
@@ -13,6 +13,16 @@ import { assertNodeWritesEnabled, dataDir, databasePath } from "./paths.js";
 const MODEL = "Xenova/bge-small-zh-v1.5";
 export const EMBEDDING_MODEL_NAME = "bge-small-zh-v1.5";
 export const INDEX_VERSION = `${MODEL}:chunks-v1`;
+
+/** Single source of truth for retrieval thresholds & limits (audit fix: was scattered magic numbers). */
+export const MEMORY_RETRIEVAL_CONFIG = {
+	vectorMinSimilarity: 0.42,
+	rrfK: 60,
+	rrfVectorWeight: 1.15,
+	vectorTopK: 16,
+	contextMemoryLimit: 8,
+	vectorBackfillBatch: 8,
+} as const;
 const REQUIRED_MODEL_FILES = [
 	"config.json",
 	"tokenizer.json",
@@ -403,7 +413,7 @@ export async function searchCachedVectors(
 	if (!allowDownload && !isLocalEmbeddingModelCached()) return [];
 
 	const limit = Math.max(1, Math.min(16, options.limit ?? 8));
-	const minSimilarity = options.minSimilarity ?? 0.42;
+	const minSimilarity = options.minSimilarity ?? MEMORY_RETRIEVAL_CONFIG.vectorMinSimilarity;
 	const timeoutMs = options.timeoutMs ?? 1_500;
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -489,7 +499,7 @@ export async function searchCachedVectors(
 		// Background backfill any missing vectors without slowing down the active turn!
 		if (missing.length > 0) {
 			void Promise.all(
-				missing.slice(0, 8).map((item) => indexMemoryVector(item.id, item.content, { allowDownload: false }).catch(() => false)),
+				missing.slice(0, MEMORY_RETRIEVAL_CONFIG.vectorBackfillBatch).map((item) => indexMemoryVector(item.id, item.content, { allowDownload: false }).catch(() => false)),
 			);
 		}
 
@@ -565,8 +575,8 @@ export async function searchSemanticMemory(
 		}
 		const semantic = matches
 			.sort((left, right) => right.similarity - left.similarity)
-			.filter((item) => item.similarity >= 0.35 && canReadMemory(db, item.id, agentId))
-			.slice(0, 16);
+			.filter((item) => item.similarity >= MEMORY_RETRIEVAL_CONFIG.vectorMinSimilarity && canReadMemory(db, item.id, agentId))
+			.slice(0, MEMORY_RETRIEVAL_CONFIG.vectorTopK);
 		const lexical = selectContextMemories(cwd, query, 16, agentId, { crossWorkspace }).map((record) => ({
 			id: record.id,
 			content: record.content,
@@ -590,19 +600,96 @@ export async function searchSemanticMemory(
 				similarity: 0,
 			}));
 		const combined = new Map<string, { record: (typeof semantic)[number]; score: number }>();
-		for (const results of [semantic, lexical, graphRows]) {
+		const rolloutRows = await searchRolloutSummaries(queryVector);
+		for (const results of [semantic, lexical, graphRows, rolloutRows]) {
 			for (const [index, record] of results.entries()) {
 				const previous = combined.get(record.id);
-				combined.set(record.id, { record: previous?.record ?? record, score: (previous?.score ?? 0) + 1 / (60 + index + 1) });
+				combined.set(record.id, { record: previous?.record ?? record, score: (previous?.score ?? 0) + 1 / (MEMORY_RETRIEVAL_CONFIG.rrfK + index + 1) });
 			}
 		}
 		const finalResults = [...combined.values()]
 			.sort((left, right) => right.score - left.score)
-			.slice(0, 8)
+			.slice(0, MEMORY_RETRIEVAL_CONFIG.contextMemoryLimit)
 			.map((item) => ({ ...item.record, retrievalScore: item.score }));
 		const recalledUserIds = finalResults.filter((item) => item.scope === "user").map((item) => item.id);
 		if (recalledUserIds.length > 0) touchRecalledMemories(recalledUserIds);
 		return finalResults;
+	} finally {
+		db.close();
+	}
+}
+
+/**
+ * Semantic recall over consolidated rollout summaries (audit fix: rollout_summaries were a recall
+ * blind spot — consumed only by the consolidation pass, unreachable from any retrieval path).
+ * Chunk vectors are cached in memory_vectors under synthetic `rollout:<fileName>` ids, versioned by
+ * content hash; at most `vectorBackfillBatch` uncached files are embedded per call so a cold first
+ * query stays bounded and warms up gradually.
+ */
+export async function searchRolloutSummaries(
+	queryVector: number[],
+	options: { topK?: number; minSimilarity?: number } = {},
+): Promise<Array<{ id: string; content: string; scope: string; version: string; totalChars: number; offset: number; similarity: number }>> {
+	const dir = join(dataDir, "memories", "rollout_summaries");
+	if (!isLocalEmbeddingModelCached() || !existsSync(dir)) return [];
+	let files: string[];
+	try {
+		files = (await readdir(dir)).filter((name) => name.endsWith(".md"));
+	} catch {
+		return [];
+	}
+	const topK = options.topK ?? MEMORY_RETRIEVAL_CONFIG.vectorTopK;
+	const minSimilarity = options.minSimilarity ?? MEMORY_RETRIEVAL_CONFIG.vectorMinSimilarity;
+	const db = new DatabaseSync(databasePath);
+	db.exec("PRAGMA busy_timeout=5000");
+	try {
+		let embedded = 0;
+		const scored: Array<{ id: string; content: string; scope: string; version: string; totalChars: number; offset: number; similarity: number }> = [];
+		for (const name of files) {
+			const raw = await readFile(join(dir, name), "utf8").catch(() => "");
+			if (!raw.trim()) continue;
+			const version = createHash("sha256").update(raw).digest("hex");
+			const memoryId = `rollout:${name}`;
+			const cached = db
+				.prepare("SELECT vector FROM memory_vectors WHERE memory_id=? AND version=? AND model=?")
+				.get(memoryId, version, INDEX_VERSION) as { vector: string } | undefined;
+			let chunks = cached ? parseStoredChunkVectors(cached.vector) : [];
+			if (!cached || chunks.length === 0) {
+				if (embedded >= MEMORY_RETRIEVAL_CONFIG.vectorBackfillBatch) continue;
+				chunks = [];
+				for (const chunk of raw.matchAll(/[\s\S]{1,384}/gu)) {
+					const vector = await embedText(chunk[0]);
+					if (!vector) {
+						chunks = [];
+						break;
+					}
+					chunks.push({ offset: chunk.index ?? 0, vector });
+				}
+				if (chunks.length === 0) continue;
+				try {
+					assertNodeWritesEnabled();
+					db.prepare("INSERT OR REPLACE INTO memory_vectors(memory_id,version,model,vector) VALUES(?,?,?,?)")
+						.run(memoryId, version, INDEX_VERSION, JSON.stringify(chunks));
+				} catch {
+					// Read-only daemon mode: keep in-process chunks for this query without persisting
+				}
+				embedded += 1;
+			}
+			const best = chunks
+				.map((chunk) => ({ offset: chunk.offset, similarity: cosineSimilarity(queryVector, chunk.vector) }))
+				.sort((left, right) => right.similarity - left.similarity)[0];
+			if (!best || best.similarity < minSimilarity) continue;
+			scored.push({
+				id: memoryId,
+				content: Array.from(raw.slice(best.offset)).slice(0, 4000).join(""),
+				scope: "project",
+				version,
+				totalChars: raw.length,
+				offset: best.offset,
+				similarity: best.similarity,
+			});
+		}
+		return scored.sort((left, right) => right.similarity - left.similarity).slice(0, topK);
 	} finally {
 		db.close();
 	}
