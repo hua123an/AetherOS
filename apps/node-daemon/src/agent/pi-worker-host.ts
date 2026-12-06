@@ -792,15 +792,20 @@ export async function runPiTurnInWorker(options: PiTurnOptions): Promise<{ newMe
 	const executionSource = options.executionSource ?? (options.uiSessionId ? "interactive_session" : "managed_execution");
 	const autonomous = ["task_runtime", "superagent_worker", "swarm_worker"].includes(executionSource) || (executionSource === "managed_execution" && options.codingMode === true);
 	const deadline = Date.now() + 60_000;
+	const interactive = executionSource === "interactive_session";
+	// A user is waiting on this one. Interactive turns may use the reserved slots, and when even
+	// those are gone they wait briefly for a lane to finish instead of failing the message outright.
+	const interactiveDeadline = Date.now() + 20_000;
 	options.signal?.throwIfAborted();
 	// Acquire both the worker-tree RSS slot and the autonomous in-flight slot together in one
 	// deadlock-free loop: never hold a tree slot while sleeping on concurrency saturation, and
 	// surface saturation from either gate as a capacity error rather than a lane failure.
 	let treeReservation: { ok: true; release(): void } | undefined;
 	for (;;) {
-		const tree = reservePiWorkerTree();
+		const tree = reservePiWorkerTree(interactive ? "interactive" : "background");
 		if (!tree.ok) {
-			if (tree.saturated && executionSource === "swarm_worker" && Date.now() < deadline) {
+			const waitUntil = interactive ? interactiveDeadline : deadline;
+			if (tree.saturated && (interactive || executionSource === "swarm_worker") && Date.now() < waitUntil) {
 				await delay(200, undefined, { signal: options.signal });
 				continue;
 			}
