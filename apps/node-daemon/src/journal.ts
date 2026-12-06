@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { assertNodeWritesEnabled, dataDir, instancesPath } from "./paths.js";
 import type { SessionInfo } from "./protocol.js";
+import { trimLaneHistory } from "./agent/history-trim.js";
 
 const MAX_TAIL_BYTES = 8 * 1024 * 1024;
 
@@ -463,20 +464,28 @@ export async function readAgentHistory(sessionId: string): Promise<AgentMessage[
 	const timeline = repairTimelineCutByMetadata(allEntries, activeEntries);
 	const messages: AgentMessage[] = [];
 	let compaction: { summary: string; droppedUserTurns: number } | undefined;
+	let trimBudget: number | undefined;
 	for (const entry of timeline) {
 		if (entry.type === "compaction" && typeof entry.summary === "string" && typeof entry.droppedUserTurns === "number") {
 			compaction = { summary: entry.summary, droppedUserTurns: Math.max(0, Math.trunc(entry.droppedUserTurns)) };
+			trimBudget = undefined;
+			continue;
+		}
+		// A trim always belongs to the compaction before it; a newer compaction invalidates it.
+		if (entry.type === "compaction_trim" && typeof entry.budgetChars === "number" && entry.budgetChars > 0) {
+			trimBudget = entry.budgetChars;
 			continue;
 		}
 		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
 		const message = entry.message as Record<string, unknown>;
 		if (["user", "assistant", "toolResult"].includes(String(message.role))) messages.push(message as AgentMessage);
 	}
-	return applyCompactionSummary(messages, compaction);
+	const compacted = applyCompactionSummary(messages, compaction);
+	return trimBudget ? trimLaneHistory(compacted, { maxChars: trimBudget }).history : compacted;
 }
 
 /** Entry types that describe the session rather than advance the conversation. */
-const METADATA_ENTRY_TYPES = new Set(["model_change", "thinking_level_change", "session_info"]);
+const METADATA_ENTRY_TYPES = new Set(["model_change", "thinking_level_change", "session_info", "compaction_trim"]);
 
 /**
  * Re-attach a branch that a metadata entry cut in two.
@@ -552,6 +561,26 @@ export async function appendCompaction(sessionId: string, summary: string, dropp
 	await appendFile(path, `${JSON.stringify({ type: "compaction", id: randomBytes(4).toString("hex"), parentId, timestamp: new Date().toISOString(), summary, droppedUserTurns })}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
+/**
+ * Persist the mechanical trim that closes the gap a summary could not.
+ *
+ * The summary drops whole user turns, which leaves a tool-heavy session far above budget: one
+ * compaction wrote 617k chars over a 167k threshold and the next turn compacted again, forever.
+ * The diet that fixes it only lived in the turn's memory, so the journal handed the same megabytes
+ * back on the next read. Recording the budget makes `readAgentHistory` reproduce the same view.
+ */
+export async function appendCompactionTrim(sessionId: string, budgetChars: number): Promise<void> {
+	assertNodeWritesEnabled();
+	if (!Number.isFinite(budgetChars) || budgetChars <= 0) return;
+	const path = (await findJournal(sessionId)) ?? journalPath(sessionId);
+	if (!(await findJournal(sessionId))) await mkdir(join(dataDir, "sessions"), { recursive: true, mode: 0o700 });
+	let parentId: string | null = null;
+	try {
+		parentId = getActiveLeafIdFromText(await readTail(path));
+	} catch (error) { if (!isMissingFile(error)) throw error; }
+	await appendFile(path, `${JSON.stringify({ type: "compaction_trim", id: randomBytes(4).toString("hex"), parentId, timestamp: new Date().toISOString(), budgetChars: Math.round(budgetChars) })}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
 export async function getSessionEvents(sessionId: string, limit = 20): Promise<Record<string, unknown>[]> {
 	if (!sessionId.trim()) return [];
 	const path = await findJournal(sessionId);
@@ -561,6 +590,8 @@ export async function getSessionEvents(sessionId: string, limit = 20): Promise<R
 	for (const [seq, line] of (await readTail(path)).split(/\r?\n/).entries()) {
 		const entry = parseLine(line);
 		if (!entry) continue;
+		// Trim bookkeeping carries no conversational content; it would render as an empty row.
+		if (entry.type === "compaction_trim") continue;
 		const message = entry.message && typeof entry.message === "object" ? entry.message as Record<string, unknown> : undefined;
 		const parts: string[] = [];
 		if (Array.isArray(message?.content)) for (const part of message.content) {
