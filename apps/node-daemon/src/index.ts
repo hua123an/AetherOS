@@ -8,6 +8,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, parseClientRequest, type ClientRequest, type ServerMessage, type SessionInfo } from "./protocol.js";
 import { dataDir, socketPath } from "./paths.js";
+import { daemonLogPath, logDaemonEvent } from "./daemon-log.js";
 import { initializeNodeDatabase, pruneMaintenanceTables, pruneStaleRunArtifacts } from "./database.js";
 import { deleteMcpServer, listMcpServerConfigs, readMcpConfigurationText, saveMcpConfigurationText, setMcpServerEnabled, upsertMcpServer } from "./mcp-config.js";
 import { appAuthorizationStatus, appMcpMount, appOAuthRedirectUri, appRemoteMount, authorizeRemoteApp, beginAppAuthorization, disconnectApp, listAppCatalog, saveAppCredentials, saveAppToken, saveMailboxAccount, setAppMountHandlers, setLegacyAppReader } from "./app-auth.js";
@@ -2961,11 +2962,57 @@ let shuttingDown = false;
 function beginShutdown(): void {
 	if (shuttingDown) return;
 	shuttingDown = true;
+	logDaemonEvent("info", `shutdown requested pid=${process.pid} turns=${activeTurns.size} dispatches=${activeDispatches.size}`);
 	if (taskSchedulerTimer) clearInterval(taskSchedulerTimer);
 	for (const turn of activeTurns.values()) turn.controller.abort(new Error("Daemon shutting down"));
 	for (const dispatch of activeDispatches.values()) dispatch.abort(new Error("Daemon shutting down"));
 	server.close(() => void stopLanServer().finally(() => removeSocketAndExit(0)));
 	for (const socket of subscriptions.keys()) socket.end();
+}
+/**
+ * A daemon is a long-lived service: one bad callback must not take the kernel down with it.
+ *
+ * Until now only SIGINT/SIGTERM were handled, so a synchronous throw inside a stream callback
+ * aborted the process (2026-12-05 21:52, SIGABRT, every in-flight turn lost and no message
+ * anywhere because the desktop spawns us with inherited stdio). Absorb the first fault, fail the
+ * affected turns with a real reason, and only give up when a second fault lands inside the same
+ * minute — that is the point where the process state stops being trustworthy and the supervisor's
+ * clean restart is the safer option.
+ */
+const FATAL_WINDOW_MS = 60_000;
+let lastFatalAt = 0;
+function handleFatal(kind: string, error: unknown): void {
+	const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
+	const reason = error instanceof Error ? error.message : String(error);
+	logDaemonEvent("error", `${kind}: ${detail}`);
+	console.error(`[fatal] ${kind}: ${detail}`);
+	for (const [sessionId, turn] of activeTurns) {
+		try { turn.controller.abort(new Error(`AetherOS 内核捕获到 ${kind}，这一轮无法继续：${reason}`)); }
+		catch { /* the turn is already gone */ }
+		console.error(`[fatal] aborted in-flight turn ${sessionId}`);
+	}
+	const repeated = Date.now() - lastFatalAt < FATAL_WINDOW_MS;
+	lastFatalAt = Date.now();
+	if (repeated) {
+		logDaemonEvent("error", `${kind} repeated within ${FATAL_WINDOW_MS}ms; exiting for a clean restart`);
+		setTimeout(() => process.exit(1), 50).unref?.();
+	}
+}
+process.on("uncaughtException", (error) => handleFatal("uncaughtException", error));
+process.on("unhandledRejection", (reason) => {
+	// A rejected promise is isolated from the rest of the loop: record it and keep serving.
+	const detail = reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
+	logDaemonEvent("warn", `unhandledRejection: ${detail}`);
+	console.error(`[unhandledRejection] ${reason instanceof Error ? reason.message : String(reason)}`);
+});
+logDaemonEvent("info", `daemon starting pid=${process.pid} version=${kernelRuntimeMeta.version} source=${kernelRuntimeMeta.runtimeSource} socket=${socketPath} log=${daemonLogPath()}`);
+// Test hook: an isolated daemon proves the handlers above keep it serving after a real fault.
+const injectedFault = process.env.AETHER_DAEMON_FAULT_INJECT;
+if (injectedFault === "uncaught" || injectedFault === "rejection") {
+	setTimeout(() => {
+		if (injectedFault === "uncaught") throw new Error("injected uncaught fault");
+		void Promise.reject(new Error("injected rejection fault"));
+	}, 800);
 }
 process.on("SIGINT", beginShutdown);
 process.on("SIGTERM", beginShutdown);
