@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, parseClientRequest, type ClientRequest, type ServerMessage, type SessionInfo } from "./protocol.js";
 import { dataDir, socketPath } from "./paths.js";
 import { daemonLogPath, logDaemonEvent } from "./daemon-log.js";
+import { createWorkspaceWorktree, listWorkspaceWorktrees, mergeWorkspaceWorktree, removeWorkspaceWorktree } from "./workspace-worktree.js";
 import { initializeNodeDatabase, pruneMaintenanceTables, pruneStaleRunArtifacts } from "./database.js";
 import { deleteMcpServer, listMcpServerConfigs, readMcpConfigurationText, saveMcpConfigurationText, setMcpServerEnabled, upsertMcpServer } from "./mcp-config.js";
 import { appAuthorizationStatus, appMcpMount, appOAuthRedirectUri, appRemoteMount, authorizeRemoteApp, beginAppAuthorization, disconnectApp, listAppCatalog, saveAppCredentials, saveAppToken, saveMailboxAccount, setAppMountHandlers, setLegacyAppReader } from "./app-auth.js";
@@ -1346,6 +1347,23 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					case "swarm_add": respond(socket, id, await swarmAdd(String(op.sessionId ?? ""), { name: String(op.member ?? ""), brief: String(op.brief ?? ""), ...(typeof op.model === "string" ? { model: op.model } : {}), ...(Array.isArray(op.channels) ? { channels: op.channels.map(String) } : {}) })); break;
 					case "swarm_kill": respond(socket, id, await swarmKill(String(op.sessionId ?? ""), String(op.member ?? ""))); break;
 					case "swarm_worktrees": respond(socket, id, await swarmWorktrees(String(op.sessionId ?? ""))); break;
+					case "create_workspace_worktree":
+						respond(socket, id, await createWorkspaceWorktree({
+							cwd: String(op.cwd ?? ""),
+							...(typeof op.name === "string" ? { name: op.name } : {}),
+							...(typeof op.sessionId === "string" ? { sessionId: op.sessionId } : {}),
+							...(typeof op.baseBranch === "string" ? { baseBranch: op.baseBranch } : {}),
+						}));
+						break;
+					case "list_workspace_worktrees":
+						respond(socket, id, { worktrees: await listWorkspaceWorktrees(typeof op.repo === "string" ? { repo: op.repo } : {}) });
+						break;
+					case "remove_workspace_worktree":
+						respond(socket, id, await removeWorkspaceWorktree({ id: String(op.id ?? ""), force: op.force === true, deleteBranch: op.deleteBranch !== false }));
+						break;
+					case "merge_workspace_worktree":
+						respond(socket, id, await mergeWorkspaceWorktree({ id: String(op.id ?? "") }));
+						break;
 					case "swarm_adoptions": respond(socket, id, await swarmAdoptions(typeof op.limit === "number" ? op.limit : undefined)); break;
 					case "swarm_adopt": respond(socket, id, await swarmAdopt(String(op.sessionId ?? ""), String(op.member ?? ""))); break;
 					case "swarm_discard": respond(socket, id, await swarmDiscard(String(op.sessionId ?? ""), String(op.member ?? ""))); break;
