@@ -10,6 +10,13 @@ export type SuperagentAdmissionContext = {
 	triggerContext?: {
 		firingId: string; ruleId: string; sourceEventId: string; ruleRevision?: number;
 		action: Record<string, unknown>; sourceTopic: string; sourcePayload: Record<string, unknown>;
+		/**
+		 * Did the event that fired this rule come from an actor the platform can vouch for?
+		 * Rules configured by the local user are verified. A trigger sourced from an external
+		 * channel with an unverifiable actor must NOT create a ticket directly — it becomes an
+		 * inferred candidate and waits for the three-fact verification.
+		 */
+		actorVerified?: boolean;
 	};
 	createdAt: string;
 };
@@ -65,7 +72,7 @@ export interface SuperagentRepositoryPort {
 	/** Record an unconfirmed work candidate; it must pass verification before becoming a ticket. */
 	admitCandidate(candidate: SuperagentInferredCandidate): { duplicate: boolean; evaluationId: string };
 	/** Promote a verified candidate to a real ticket; fails unless all three facts check out. */
-	promoteCandidate(id: string, input: Omit<SuperagentAdmissionContext, "triggerContext" | "route">): { duplicate: boolean; ticket: { id: string; title: string } };
+	promoteCandidate(id: string, input: { ticketId: string; assignmentId: string; profileId: string; createdAt: string }): { duplicate: boolean; ticket: { id: string; title: string } };
 	acknowledgeNotification(sequence: number, threadId: string): boolean;
 	finishTicket(input: { ticketId: string; assignmentId: string; status: "ended" | "failed"; message: string; updatedAt: string; recoverPriorEpoch?: boolean }): void;
 	isTicketStopped(ticketId: string): boolean;

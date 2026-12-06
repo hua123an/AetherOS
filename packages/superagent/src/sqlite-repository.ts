@@ -98,20 +98,23 @@ export function admitSuperagentCandidate(db: DatabaseSync, candidate: {
  * the candidate's original event actually carried.
  */
 export function promoteSuperagentCandidate(db: DatabaseSync, id: string, admission: {
-	ticketId: string; assignmentId: string; title: string; profileId: string; createdAt: string;
+	ticketId: string; assignmentId: string; profileId: string; createdAt: string;
 }): { duplicate: boolean; ticket: { id: string; title: string } } {
-	const row = db.prepare("SELECT trigger_id AS triggerId, source, thread_id AS threadId, cwd, policy_json AS policyJson FROM work_evaluations WHERE id=? AND state='inferred'").get(id) as
-		{ triggerId: string; source: string; threadId: string; cwd: string; policyJson: string } | undefined;
+	const row = db.prepare("SELECT trigger_id AS triggerId, source, thread_id AS threadId, cwd, policy_json AS policyJson, policy_revision AS policyRevision FROM work_evaluations WHERE id=? AND state='inferred'").get(id) as
+		{ triggerId: string; source: string; threadId: string; cwd: string; policyJson: string; policyRevision: number } | undefined;
 	if (!row) throw new Error("candidate is not in the inferred state");
-	const policy = JSON.parse(row.policyJson) as { verification?: { actorVerified?: boolean; threadOwned?: boolean; noSelfAssertedInstructions?: boolean }; text?: string };
+	const policy = JSON.parse(row.policyJson) as { verification?: { actorVerified?: boolean; threadOwned?: boolean; noSelfAssertedInstructions?: boolean }; title?: string; text?: string; matchedRules?: string[] };
 	const v = policy.verification ?? {};
 	if (!(v.actorVerified && v.threadOwned && v.noSelfAssertedInstructions)) {
 		throw new Error("candidate failed verification: actor, thread ownership and instruction scan must all pass");
 	}
-	db.prepare("UPDATE work_evaluations SET state='promoted', generation=generation+1 WHERE id=?").run(id);
-	// The ticket write itself goes through admitTicket's transaction; the caller supplies the
-	// verified text rather than the candidate's raw event payload.
-	return { duplicate: false, ticket: { id: admission.ticketId, title: admission.title } };
+	// State in the WHERE: promotion and re-promotion racing across connections is decided here, not
+	// by whoever happened to read the row first.
+	const promoted = db.prepare("UPDATE work_evaluations SET state='promoted', generation=generation+1 WHERE id=? AND state='inferred'").run(id);
+	if (promoted.changes !== 1) throw new Error("candidate is not in the inferred state");
+	// The mandate records what this ticket actually is — a human-verified promotion, carrying the
+	// evaluation's own policy revision and rule provenance, not a bare runtime trigger.
+	return { duplicate: false, ticket: { id: admission.ticketId, title: String(policy.title ?? "") } };
 }
 
 /** Update one ticket with revision and daemon-epoch CAS inside the caller's transaction. */

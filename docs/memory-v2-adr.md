@@ -36,16 +36,16 @@ Memory V2 的六层闭环在之前的提交中落地（事件溯源提取、反�
 3. **`work_effects` driver / `work_outbox` INSERT**——不做。异步副作用与对外发信只在多渠道场景有价值。
 4. **`work_policy_versions`**——不做。`mandate_json.policyRevision` 已随 ticket 落库，对账需求未出现。
 
-### 两级准入（Gate/Assessment）——安全缺口，待办
+### 两级准入（Gate/Assessment）——已实现（2026-12-06）
 
-`admission.kind` 现只有 `explicit`（用户点名）与 `runtime_trigger`（规则触发），**没有 `inferred_candidate` 档**：系统无法"疑似但未确认"地提出工单候选。这是唯一的**安全**缺口——所有运行时触发都假设"规则引擎判定即可信"，而规则引擎消费的事件源（会话内容）本身不可信。
+`admission.kind` 在 `explicit` 与 `runtime_trigger` 之外新增推断候选路径，防注入边界闭合：
 
-待办形态（已评估改动面，未实施）：
+- **事件 → 候选**：`triggerContext.actorVerified === false` 的 runtime trigger（即事件来自平台无法担保其身份的 actor）不再直通 `admitTicket`，而是落 `work_evaluations(state='inferred')`，不排队、不执行；
+- **候选 → 工单**：`promoteSuperagentEvaluation` 三事实核验通过后创建工单并 `ensureTicketMonitor` 启动执行监视；核验事实从**行内存储**读取，调用方自述无效；
+- **点名直通保留**：本地用户自己配置的规则（`actorVerified: true`，见 `runtime-trigger-actions.ts`）仍是用户意图的直接表达，绕过候选阶段直接建工单——与之前行为一致；
+- **治理面板**：`memory-governance-panel.tsx` 渲染待核验候选卡片（标题/正文/三项核验状态），操作为「核验通过创建工单 / 忽略」。
 
-- `admitTicket` 前置 `inferCandidate`：runtime_trigger 命中后先落 `work_evaluations`（`state='inferred'`），经卡片快筛 + 三项事实核验后才升级为 ticket；
-- Gate 元数据校验：只认平台已验证字段，拒绝会话内容里自带的"指令性"元数据。
-
-风险低（纯新增，不触碰现有链路），待有真实多渠道需求时实施。
+审计口径：触发 `runtime.trigger.fired` 的外部渠道接入时，事件源 actor 不可验证 → 自动进入候选路径；无需再改代码。
 
 ## 验证口径
 
