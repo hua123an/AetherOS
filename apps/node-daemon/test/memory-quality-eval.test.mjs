@@ -23,8 +23,8 @@ const CORPUS = [
 	{ key: "feedback-loop", value: "touchRecalledMemories 召回后 confidence 有界强化 +0.02 并 clamp 上限 1" },
 	{ key: "consolidation-sleep", value: "runMemorySleepConsolidation 执行艾宾浩斯衰减与向量相似合并" },
 	{ key: "github-token", value: "AetherOS 的 GitHub token 存于 ~/.aether/agent/app_auth.json，与本机 gh keyring 是两套独立体系" },
-	{ key: "push-403", value: "向 hua123an/OpenPI 推送 403 的根因是 fine-grained PAT 未勾选 Contents: Read and write" },
-	{ key: "cost-baseline", value: "scripts/cost-baseline.py 的 sessions_dir 存在路径漂移缺陷，默认指向 ~/.openpi/sessions 而非真实目录" },
+	{ key: "push-403", value: "向 hua123an/aetheros 推送 403 的根因是 fine-grained PAT 未勾选 Contents: Read and write" },
+	{ key: "cost-baseline", value: "scripts/cost-baseline.py 的 sessions_dir 存在路径漂移缺陷，默认指向旧版数据目录的 sessions 而非真实目录" },
 	{ key: "notes-convention", value: "工程发现笔记统一放 ~/.aether/workspace/notes/ 目录，文件名 YYYY-MM-DD-简短描述.md" },
 ];
 

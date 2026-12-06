@@ -58,14 +58,14 @@ test("parseGithubNotifications maps REST notifications with unread defaulting to
 		{
 			id: 1,
 			subject: { title: "Review requested", type: "PullRequest" },
-			repository: { full_name: "huaan/openpi-next" },
+			repository: { full_name: "huaan/aetheros" },
 			updated_at: "2026-11-29T12:00:00Z",
 			unread: true,
 		},
 		{
 			id: 2,
 			subject: { title: "CI passed" },
-			repository: { full_name: "huaan/openpi-next" },
+			repository: { full_name: "huaan/aetheros" },
 			updated_at: "2026-11-29T11:00:00Z",
 			unread: false,
 		},
@@ -73,7 +73,7 @@ test("parseGithubNotifications maps REST notifications with unread defaulting to
 	]);
 	assert.equal(items.length, 2);
 	assert.equal(items[0].kind, "github");
-	assert.equal(items[0].from, "huaan/openpi-next");
+	assert.equal(items[0].from, "huaan/aetheros");
 	assert.equal(items[0].url, "https://github.com/notifications");
 	assert.equal(items[0].unread, true);
 	assert.equal(items[1].unread, false);
@@ -84,16 +84,16 @@ test("parseGithubIssues is the fallback shape when the token cannot read notific
 		{
 			id: 9,
 			title: "fix(daemon): grant screen capture",
-			html_url: "https://github.com/huaan/openpi-next/pull/9",
-			repository_url: "https://api.github.com/repos/huaan/openpi-next",
+			html_url: "https://github.com/huaan/aetheros/pull/9",
+			repository_url: "https://api.github.com/repos/huaan/aetheros",
 			updated_at: "2026-11-29T12:00:00Z",
 		},
 		{ id: 10 },
 	]);
 	assert.equal(items.length, 1);
 	assert.equal(items[0].kind, "github");
-	assert.equal(items[0].from, "huaan/openpi-next");
-	assert.equal(items[0].url, "https://github.com/huaan/openpi-next/pull/9");
+	assert.equal(items[0].from, "huaan/aetheros");
+	assert.equal(items[0].url, "https://github.com/huaan/aetheros/pull/9");
 });
 
 test("parseCalendarEvents maps today's events and drops untitled ones", () => {
