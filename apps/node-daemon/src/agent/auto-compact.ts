@@ -43,7 +43,11 @@ export function autoCompactPlan(history: readonly unknown[], options: ContextBud
 	const chars = historyChars(history);
 	const userTurns = history.filter((message) => Boolean(message) && typeof message === "object" && (message as { role?: unknown }).role === "user").length;
 	const toolResults = history.filter((message) => Boolean(message) && typeof message === "object" && (message as { role?: unknown }).role === "toolResult").length;
+	const window = options.contextWindow;
+	const windowTokens = window && Number.isFinite(window) && window > 0 ? window : undefined;
 	let overheadTokens = 0;
+	/** Samples clamped because they came from a call that already overflowed the window. */
+	let overheadRejected = 0;
 	let prefixChars = 0;
 	for (const message of history) {
 		const assistant = message as { role?: string; model?: string; provider?: string; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } } | null;
@@ -52,23 +56,41 @@ export function autoCompactPlan(history: readonly unknown[], options: ContextBud
 			&& (!options.providerId || assistant.provider === options.providerId)) {
 			const usage = assistant.usage;
 			const input = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
-			if (Number.isFinite(input) && input > 0) overheadTokens = Math.max(overheadTokens, input - estimatedTokens(prefixChars));
+			// A call that already overflowed the window reports an `input` far past it, so subtracting
+			// the prefix yields an "overhead" the size of the whole conversation. Left unbounded it
+			// drives the threshold to zero and trims the history down to two messages — the 2026-12-06
+			// incident. It is still a lower hint though: discarding it outright makes a small window
+			// look roomier than a large one, so keep it and cap it at what the window can hold.
+			if (Number.isFinite(input) && input > 0) {
+				const sample = input - estimatedTokens(prefixChars);
+				if (windowTokens && input > windowTokens * 0.95) {
+					overheadRejected += 1;
+					overheadTokens = Math.max(overheadTokens, Math.min(sample, Math.floor(windowTokens * 0.6)));
+				} else {
+					overheadTokens = Math.max(overheadTokens, sample);
+				}
+			}
 		}
 		prefixChars += messageChars(message);
 	}
-	const window = options.contextWindow;
-	const contextThreshold = window && Number.isFinite(window) && window > 0
-		? Math.max(0, Math.floor((window * 0.8 - Math.max(overheadTokens, window * 0.1)
+	// The reported overhead stays honest for diagnostics; only the budget calculation caps it, so a
+	// genuinely large system prompt or tool schema cannot drive the threshold to zero either.
+	const effectiveOverhead = windowTokens ? Math.min(overheadTokens, Math.floor(windowTokens * 0.6)) : overheadTokens;
+	const contextThreshold = windowTokens
+		? Math.max(0, Math.floor((windowTokens * 0.8 - Math.max(effectiveOverhead, windowTokens * 0.1)
 			- (options.reserveTokens ?? 8192) - estimatedTokens(options.prompt?.length ?? 0)) * 2))
 		: DEFAULT_AUTO_COMPACT_CHARS;
-	const threshold = Math.min(options.thresholdChars ?? contextThreshold, contextThreshold);
+	// A zero threshold means "trim down to the minimum", which is how one bad sample once cut a
+	// 671k-char history down to two messages. Keep a small floor so compaction always has room.
+	const floorChars = windowTokens ? Math.floor(windowTokens * 0.05 * 2) : 0;
+	const threshold = Math.max(floorChars, Math.min(options.thresholdChars ?? contextThreshold, contextThreshold));
 	const bytes = Buffer.byteLength(JSON.stringify(history, (_key, value) =>
 		value && typeof value === "object" && value.type === "image" ? { type: "image" } : value), "utf8");
 	const byteLimit = options.maxHistoryBytes;
 	const bytePressure = byteLimit !== undefined && byteLimit > 0 && bytes + Buffer.byteLength(options.prompt ?? "", "utf8") > byteLimit;
 	const overBudget = chars > threshold || bytePressure;
 	return {
-		chars, bytes, byteLimit, userTurns, toolResults, threshold, overheadTokens,
+		chars, bytes, byteLimit, userTurns, toolResults, threshold, overheadTokens, overheadRejected,
 		needed: overBudget && userTurns > MIN_USER_TURNS,
 		trimNeeded: overBudget && userTurns <= MIN_USER_TURNS && toolResults > 0,
 	};

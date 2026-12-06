@@ -57,6 +57,28 @@ describe("auto compaction of long conversations", () => {
 			.toBeLessThan(autoCompactPlan(history, { contextWindow: 64000, reserveTokens: 1000 }).threshold);
 	});
 
+	it("caps a usage sample from a call that already overflowed the window", () => {
+		// 2026-12-06: one 188,838-token call against a 131k window was read as 171,376 tokens of
+		// fixed overhead, which clamped the threshold to 0 and trimmed a 671k-char history down to
+		// two messages. An over-window sample cannot measure overhead, so it is capped — but kept,
+		// because dropping it makes a small window look roomier than a large one.
+		const history = Array.from({ length: 6 }, () => userTurn("x".repeat(3000)));
+		history.push({ role: "assistant", model: "quick", provider: "relay",
+			usage: { input: 1000, cacheRead: 130_000, cacheWrite: 0 }, content: [] });
+		const plan = autoCompactPlan(history, { contextWindow: 131_072, reserveTokens: 8192,
+			modelId: "quick", providerId: "relay" });
+		expect(plan.overheadRejected).toBe(1);
+		expect(plan.overheadTokens).toBeLessThanOrEqual(Math.floor(131_072 * 0.6));
+		expect(plan.threshold).toBeGreaterThan(20_000);
+		expect(plan.threshold).toBeLessThan(60_000);
+
+		// The same sample is a legitimate measurement on a window it actually fits in.
+		const wide = autoCompactPlan(history, { contextWindow: 1_048_576, modelId: "quick", providerId: "relay" });
+		expect(wide.overheadRejected).toBe(0);
+		expect(wide.overheadTokens).toBeGreaterThan(120_000);
+		expect(wide.threshold).toBeGreaterThan(500_000);
+	});
+
 	it("compacts a relay byte budget independently of model tokens, including UTF-8 and the pending prompt", () => {
 		const history = Array.from({ length: 6 }, () => userTurn("汉".repeat(1000)));
 		const modelOnly = autoCompactPlan(history, { contextWindow: 1_000_000 });
