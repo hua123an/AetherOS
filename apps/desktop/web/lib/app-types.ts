@@ -68,11 +68,6 @@ export interface AppSettings {
 	fastPreset?: { provider?: string; model?: string; thinkingLevel?: string };
 	deepPreset?: { provider?: string; model?: string; thinkingLevel?: string };
 	autoCompact?: boolean;
-	/**
-	 * Where a chat turn runs. True (default) gives the turn its own process so a crash inside one
-	 * conversation cannot take the daemon down; false keeps it in the daemon process.
-	 */
-	interactiveWorker?: boolean;
 	reserveTokens?: number;
 	/** Per-turn tool-call budget; 0 means unlimited. */
 	turnToolBudget?: number;

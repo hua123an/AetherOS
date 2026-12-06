@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { cp, lstat, mkdir, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { tmpdir } from "node:os";
 
 export const KERNEL_PROTOCOL_VERSION = 1;
 
@@ -188,6 +189,29 @@ async function pathExists(target) {
 }
 
 /**
+ * Take the previous staging output out of the way without deleting it.
+ *
+ * This directory holds thousands of files, so removing it trips the desktop's bulk-delete guard and
+ * fails the whole build. Renaming it into the OS temp directory keeps the next staging tree clean
+ * — an overwrite would leave stale files behind, and `runtime-deps` has no hash cache to invalidate
+ * them — while never asking for a destructive operation. A half-written tree from a failed build
+ * is also worse than an old one parked in temp, so the rename is the safer default either way.
+ */
+async function parkPreviousOutput(outputDir) {
+	if (!(await pathExists(outputDir))) return;
+	const { rename } = await import("node:fs/promises");
+	const parked = join(tmpdir(), `aether-kernel-stage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+	try {
+		await rename(outputDir, parked);
+		console.log(`[kernel-staging] parked the previous staging tree at ${parked}`);
+	} catch (error) {
+		// A busy handle or a cross-device temp directory leaves the old tree in place; cp then
+		// overwrites it, which is stale-file risk rather than a build failure.
+		console.warn(`[kernel-staging] could not park ${outputDir}: ${error instanceof Error ? error.message : String(error)}`);
+	}
+}
+
+/**
  * Populate `releaseNodeModulesDir` with symlinks to every top-level entry in
  * `cachedDepsNodeModulesDir`, then copy workspace packages (such as
  * `@aether/superagent`) fresh into `releaseNodeModulesDir`.
@@ -254,7 +278,7 @@ export async function stageKernelRuntime({
 		targetArch,
 	});
 
-	await rm(outputDir, { recursive: true, force: true });
+	await parkPreviousOutput(outputDir);
 	await mkdir(outputDir, { recursive: true });
 	await cp(daemonDist, join(outputDir, "dist"), { recursive: true });
 

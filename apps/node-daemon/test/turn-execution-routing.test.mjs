@@ -27,13 +27,3 @@ test("a worker child never spawns another worker, and the escape hatch restores 
 	assert.equal(resolveTurnExecution("interactive_session", { env: { AETHER_PI_INTERACTIVE_WORKER: "1" } }), "worker");
 	assert.equal(resolveTurnExecution("task_runtime", { env: { AETHER_PI_INTERACTIVE_WORKER: "0" } }), "worker", "the opt-out only covers interactive turns");
 });
-
-test("the stored setting picks the interactive path, and an explicit environment value still wins", async () => {
-	const { resolveTurnExecution } = await import("../dist/agent/pi.js");
-	assert.equal(resolveTurnExecution("interactive_session", { interactiveWorker: false }), "in-process");
-	assert.equal(resolveTurnExecution("interactive_session", { interactiveWorker: true }), "worker");
-	// A pinned machine ignores the stored setting in both directions, which is what makes it a pin.
-	assert.equal(resolveTurnExecution("interactive_session", { interactiveWorker: true, env: { AETHER_PI_INTERACTIVE_WORKER: "0" } }), "in-process");
-	assert.equal(resolveTurnExecution("interactive_session", { interactiveWorker: false, env: { AETHER_PI_INTERACTIVE_WORKER: "1" } }), "worker");
-	assert.equal(resolveTurnExecution("task_runtime", { interactiveWorker: false }), "worker", "the switch never demotes autonomous work");
-});

@@ -282,43 +282,10 @@ export function AgentSurface({
 	const [actionBusy, setActionBusy] = useState<string>();
 	const [actionNotice, setActionNotice] = useState<string>();
 	const [actionError, setActionError] = useState<string>();
-	// null until the stored setting loads: showing "隔离进程" before the read lands would claim a
-	// state the daemon may not be in.
-	const [interactiveWorker, setInteractiveWorker] = useState<boolean | null>(null);
 
 	useEffect(() => {
 		setLiveSnapshot(snapshot);
 	}, [snapshot]);
-
-	useEffect(() => {
-		void desktopApi
-			.getAppSettings()
-			.then((settings) => setInteractiveWorker(settings?.interactiveWorker !== false))
-			.catch(() => setInteractiveWorker(null));
-	}, []);
-
-	/**
-	 * Where chat turns run. Applied by the daemon on the next turn, so it needs no restart — but a
-	 * turn already streaming keeps the execution path it started with.
-	 */
-	const toggleInteractiveWorker = async () => {
-		if (interactiveWorker === null || actionBusy) return;
-		const next = !interactiveWorker;
-		setActionBusy("interactive-worker");
-		setActionError(undefined);
-		setActionNotice(undefined);
-		try {
-			await desktopApi.updateAppSettings({ interactiveWorker: next });
-			setInteractiveWorker(next);
-			setActionNotice(next
-				? "对话轮次将在独立进程中执行，下一轮生效。"
-				: "对话轮次将在主进程中执行，下一轮生效。");
-		} catch (error) {
-			setActionError(error instanceof Error ? error.message : String(error));
-		} finally {
-			setActionBusy(undefined);
-		}
-	};
 
 	const refreshSafety = async (background = false) => {
 		if (!background) setLoading(true);
@@ -806,33 +773,6 @@ export function AgentSurface({
 								label="Worker RSS 预留"
 								value={`${Math.ceil(safety.workerMemoryBudget.reservedRssLimitBytes / 1048576).toLocaleString()} / ${Math.ceil(safety.workerMemoryBudget.maxReservedRssBytes / 1048576).toLocaleString()} MiB · ${safety.workerMemoryBudget.activeProcessTrees}/${safety.workerMemoryBudget.maxProcessTrees} 树`}
 							/>}
-							<Row
-								label="对话执行位置"
-								value={
-									<button
-										type="button"
-										onClick={() => void toggleInteractiveWorker()}
-										disabled={interactiveWorker === null || Boolean(actionBusy)}
-										title="独立进程：某一轮崩溃或内存失控不会带走 daemon；主进程内：省掉一次进程往返"
-										style={{
-											border: "1px solid var(--border)",
-											background: "var(--bg-elevated)",
-											color: "var(--text)",
-											borderRadius: 8,
-											padding: "2px 10px",
-											fontSize: 12,
-											fontWeight: 600,
-											cursor: interactiveWorker === null || actionBusy ? "default" : "pointer",
-										}}
-									>
-										{actionBusy === "interactive-worker"
-											? "保存中…"
-											: interactiveWorker === null
-												? "未获取"
-												: interactiveWorker ? "独立进程" : "主进程内"}
-									</button>
-								}
-							/>
 							<Row
 								label="输出上限"
 								value={
