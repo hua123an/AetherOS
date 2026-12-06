@@ -2968,8 +2968,16 @@ async function removeSocketAndExit(code: number): Promise<void> {
 	await disposeSemanticEncoder().catch(() => undefined);
 	await rm(socketPath, { force: true });
 	// Work around upstream onnxruntime-node C++ static destructor mutex crash
-	// (`__cxa_finalize_ranges -> std::terminate -> SIGABRT`) on macOS clean exit.
-	if (code === 0 && process.platform === "darwin" && wasSemanticEncoderLoaded()) {
+	// (`__cxa_finalize_ranges -> std::terminate -> SIGABRT`) on macOS. Leaving through the default
+	// SIGTERM disposition skips that destructor entirely.
+	//
+	// This used to require `code === 0`, which meant every *abnormal* exit — the case that most
+	// needs a diagnosable cause — still produced a crash report and buried the real reason under a
+	// SIGABRT stack. The destructor runs regardless of the exit code, so the workaround has to as
+	// well. The supervisor restarts on the exit event and never inspects the code, so trading the
+	// numeric code for a signal is safe; the original code is kept in the daemon log.
+	if (process.platform === "darwin" && wasSemanticEncoderLoaded()) {
+		logDaemonEvent("info", `exiting via SIGTERM to skip the onnxruntime static destructor (requested code ${code})`);
 		process.removeAllListeners("SIGTERM");
 		process.kill(process.pid, "SIGTERM");
 		return;
@@ -3010,11 +3018,21 @@ function handleFatal(kind: string, error: unknown): void {
 		catch { /* the turn is already gone */ }
 		console.error(`[fatal] aborted in-flight turn ${sessionId}`);
 	}
+	for (const [dispatchId, dispatch] of activeDispatches) {
+		try { dispatch.abort(new Error(`AetherOS 内核捕获到 ${kind}，这一轮无法继续：${reason}`)); }
+		catch { /* already settled */ }
+		console.error(`[fatal] aborted in-flight dispatch ${dispatchId}`);
+	}
 	const repeated = Date.now() - lastFatalAt < FATAL_WINDOW_MS;
 	lastFatalAt = Date.now();
 	if (repeated) {
 		logDaemonEvent("error", `${kind} repeated within ${FATAL_WINDOW_MS}ms; exiting for a clean restart`);
-		setTimeout(() => process.exit(1), 50).unref?.();
+		setTimeout(() => {
+			// Leave through the normal shutdown path: it removes the socket, drains the worker pool and
+			// skips the onnxruntime static destructor. A bare `process.exit` would abort instead, so the
+			// fault handler would produce the very crash report it exists to prevent.
+			void removeSocketAndExit(1).catch(() => process.exit(1));
+		}, 50).unref?.();
 	}
 }
 process.on("uncaughtException", (error) => handleFatal("uncaughtException", error));
