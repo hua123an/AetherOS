@@ -193,6 +193,15 @@ type ActiveTurn = { controller: AbortController; control?: PiSessionControl; sub
 const activeTurns = new Map<string, ActiveTurn>();
 const pendingJevApprovals = new Map<string, PendingApprovalEvent & { resolve: (approved: boolean, remember?: boolean) => void }>();
 const activeDispatches = new Map<string, AbortController>();
+/** Sessions whose history is being compacted right now; their journals are temporarily incoherent. */
+const compactingSessions = new Set<string>();
+
+/** Track that a session's journal is temporarily read-unsafe while its history compacts. */
+async function runTrackedCompaction<T>(sessionId: string, op: () => Promise<T>): Promise<T> {
+	compactingSessions.add(sessionId);
+	try { return await op(); }
+	finally { compactingSessions.delete(sessionId); }
+}
 
 let taskSchedulerBusy = false;
 let taskSchedulerTimer: NodeJS.Timeout | undefined;
@@ -990,10 +999,11 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 								const turnMemoryEvents: TurnMemoryEvent[] = [];
 								const retryHistory = swarmDispatch
 									? trimLaneHistory(rollback.history, { maxChars: 24_000 }).history
-									: await autoCompactIfNeeded(request.sessionId, { ...session, model: typeof modelChoice === "string" ? modelChoice : modelChoice ? `${modelChoice.providerId}/${modelChoice.modelId}` : session.model }, rollback.history, {
-										prompt: contextPrompt,
-										onEvent: (event) => emitSessionEvent(request.sessionId, event),
-									});
+									: await runTrackedCompaction(request.sessionId, () =>
+										autoCompactIfNeeded(request.sessionId, { ...session, model: typeof modelChoice === "string" ? modelChoice : modelChoice ? `${modelChoice.providerId}/${modelChoice.modelId}` : session.model }, rollback.history, {
+											prompt: contextPrompt,
+											onEvent: (event) => emitSessionEvent(request.sessionId, event),
+										}));
 								const tools = swarmDispatch
 									? await memberTools(request.sessionId)
 									: await withSwarmTools(request.sessionId, await createFilesystemCapabilityTools(session.cwd));
@@ -1197,10 +1207,11 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 							const turnMemoryEvents: TurnMemoryEvent[] = [];
 							// A conversation that outgrew the budget is compacted before the turn, so the
 							// request carries a summarized history instead of megabytes of transcript.
-							history = swarmDispatch ? trimLaneHistory(history, { maxChars: 24_000 }).history : await autoCompactIfNeeded(request.sessionId, { ...session, model: typeof modelChoice === "string" ? modelChoice : modelChoice ? `${modelChoice.providerId}/${modelChoice.modelId}` : session.model }, history, {
-								prompt: turnPrompt,
-								onEvent: (event) => emitSessionEvent(request.sessionId, event),
-							});
+							history = swarmDispatch ? trimLaneHistory(history, { maxChars: 24_000 }).history : await runTrackedCompaction(request.sessionId, () =>
+								autoCompactIfNeeded(request.sessionId, { ...session, model: typeof modelChoice === "string" ? modelChoice : modelChoice ? `${modelChoice.providerId}/${modelChoice.modelId}` : session.model }, history, {
+									prompt: turnPrompt,
+									onEvent: (event) => emitSessionEvent(request.sessionId, event),
+								}));
 							const tools = swarmDispatch
 								? await memberTools(request.sessionId)
 								: await withSwarmTools(request.sessionId, await createFilesystemCapabilityTools(session.cwd));
@@ -2725,6 +2736,7 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 								...(conversation.state as Record<string, unknown>),
 								isStreaming: running,
 								isDispatching: dispatching,
+								isCompacting: compactingSessions.has(op.instanceId),
 							},
 						});
 						break;

@@ -258,6 +258,8 @@ export interface ConversationState {
 	thinkingLevel: ThinkingLevel;
 	isStreaming: boolean;
 	isDispatching?: boolean | null;
+	/** The daemon is rewriting history right now; snapshots taken during this window are incomplete. */
+	/** The daemon is rewriting history right now; snapshots taken during this window are incomplete. */
 	isCompacting: boolean;
 	sessionId: string;
 	sessionName?: string;

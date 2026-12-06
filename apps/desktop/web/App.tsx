@@ -917,6 +917,11 @@ export function App() {
 							resyncPendingInstancesRef.current.delete(sessionId);
 						}
 						reconcileDispatchingFromSnapshot(sessionId, next.state?.isDispatching);
+						// A snapshot taken while the daemon compacts history is incomplete: new messages
+						// may be missing and the branch may be mid-rewrite. Accepting it here would
+						// drop the freshly submitted user message, clear the optimistic copy that is
+						// its only visible form, and leave nothing on screen until the next poll — // which is exactly the "message sent but not rendered for a minute" report.
+						if (next.state?.isCompacting) return;
 						if (!next.state?.isStreaming) clearRunningTools(sessionId);
 						setConversation(next);
 						setOptimisticMessage((pending) => pending?.instanceId === sessionId ? undefined : pending);
@@ -1992,6 +1997,13 @@ export function App() {
 					)
 					: false;
 				const streamConnected = streamConnectedInstanceId === instanceId;
+				// Same rule as the resync path: a mid-compaction snapshot is unreliable about what is in
+				// the journal. Keep what is on screen, retry sooner, and do not settle the optimistic
+				// message — it is the only copy of the user's words while the journal is being rewritten.
+				if (next.state?.isCompacting) {
+					if (!disposed) timer = window.setTimeout(poll, 1_000);
+					return;
+				}
 				const settledSinceLastStart = settledTurnInstancesRef.current.has(instanceId);
 				const serverStreaming = Boolean(next.state?.isStreaming) && !settledSinceLastStart;
 				delay = (pending && !messageAccepted) || (serverStreaming && !streamConnected) ? 250 : 15_000;
