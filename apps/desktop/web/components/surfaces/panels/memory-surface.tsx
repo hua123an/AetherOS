@@ -369,6 +369,17 @@ export function MemorySurface({
 					<button
 						type="button"
 						className="button secondary"
+						onClick={onMaintain}
+						disabled={maintaining || refreshing}
+						title="合并重复记忆、淘汰过时条目并重建索引"
+						style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+					>
+						<RefreshCw size={14} className={maintaining ? "spin" : undefined} />
+						<span>{maintaining ? "维护中…" : "维护记忆"}</span>
+					</button>
+					<button
+						type="button"
+						className="button secondary"
 						onClick={() => {
 							onRefresh();
 							void loadHub();

@@ -41,9 +41,14 @@ Memory V1 为定时同步快照模型：无事件溯源、无置信度反馈、�
 
 会话摘要原样保留指令式原文（如 "请立刻调用 ask_user 工具…"）。运行时上下文以 `untrusted_memory` 隔离，当前不构成执行风险，但历史指令存在借尸还魂面。待办：摘要入库时做指令语气归一（"请立刻调用 X" → "用户要求使用 X"）。
 
-### L3 桌面端两个运维入口未接线（低优先级）
+### L3 桌面端运维入口（已解决，2026-12-06）
 
-`maintainMemory`（手动维护/修剪）与 `listMemoryIndex`（索引浏览）在 `apps/desktop/web/api.ts` 已有客户端方法但无 UI 调用。其余治理 API（governance/访问控制/版本历史/恢复/归档）已由 `memory-governance-panel.tsx` 接线。改动需重打桌面壳，建议与下次壳更新合并进行。
+原记录称 `maintainMemory` 与 `listMemoryIndex` "有客户端方法但无 UI 调用"。审计发现这写反了实际情况：
+
+- `listMemoryIndex` 一直在被调用（`App.tsx` 的 `refreshMemory` 与 `loadWorkspaceSurface` 各一处），数据已进 `workspaceMemory` state；
+- `maintainMemory` 是**半接线**：`App.tsx` 定义了完整 handler（含错误处理与刷新）并经 `onMaintain` 传入 `memory-surface`，但 `memory-surface` 接收 prop 后从未渲染成按钮——断点在面板内部，不在 api.ts。
+
+两者均已接线：面板头部新增「维护记忆」按钮（带 busy 态），治理面板默认展开。此项关闭。
 
 ## 验证口径
 
