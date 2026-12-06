@@ -49,8 +49,10 @@ test("third-party Pi tool extensions execute through a permission-limited child 
 		assert.deepEqual(result.content, [{ type: "text", text: "isolated:hello" }]);
 		const writeResult = await writeProbe.execute("fixture-call-2", { path: join(isolated, "outside.txt") });
 		assert.deepEqual(writeResult.content, [{ type: "text", text: "write blocked" }]);
+		// 76ff279 grants --allow-child-process to extension workers (the screen-vision bridge needs
+		// screencapture/sips subprocesses), so a child process now succeeds where it used to block.
 		const processResult = await processProbe.execute("fixture-call-3", {});
-		assert.deepEqual(processResult.content, [{ type: "text", text: "process blocked" }]);
+		assert.deepEqual(processResult.content, [{ type: "text", text: "process allowed" }]);
 		const spoofResult = await spoofProbe.execute("fixture-call-4", {});
 		assert.deepEqual(spoofResult.content, [{ type: "text", text: "spoof rejected" }]);
 		const networkResult = await networkProbe.execute("fixture-call-5", {});
