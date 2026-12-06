@@ -13,13 +13,22 @@ const positiveNum = (value: unknown): number | undefined => {
  * The name heuristic below is a guess; a gateway that reports 1,048,576 for GLM while the guess says
  * 131,072 makes the context budget eight times too small, so every turn compacts. Published values win.
  */
-const declaredLimits = (item: JsonObject): { contextWindow?: number; maxTokens?: number } => {
+const declaredLimits = (item: JsonObject): { contextWindow?: number; maxTokens?: number; input?: Array<"text" | "image">; reasoning?: boolean } => {
 	// Output caps above 64k buy nothing for this agent and a bogus 1M ceiling makes some relays reject
 	// the request, so the published value is honoured only up to that bound.
 	const declaredMaxTokens = positiveNum(item.max_output_tokens) ?? positiveNum(item.maxOutputTokens) ?? positiveNum(item.max_completion_tokens);
+	// The name heuristic cannot see modalities or reasoning support either: it dropped image input
+	// and reasoning from qwen4-max every time the catalogue was refreshed.
+	const modalities = obj(item.modalities);
+	const inputs = Array.isArray(modalities.input) ? modalities.input.filter((entry): entry is string => typeof entry === "string") : [];
+	const input: Array<"text" | "image"> | undefined = inputs.length
+		? ["text", ...(inputs.some((entry) => /image|vision/i.test(entry)) ? ["image" as const] : [])]
+		: undefined;
 	return {
 		contextWindow: positiveNum(item.context_length) ?? positiveNum(item.context_window) ?? positiveNum(item.max_input_tokens) ?? positiveNum(item.maxInputTokens),
 		...(declaredMaxTokens ? { maxTokens: Math.min(declaredMaxTokens, 65_536) } : {}),
+		...(input ? { input } : {}),
+		...(typeof item.reasoning === "boolean" ? { reasoning: item.reasoning } : {}),
 	};
 };
 const modelSpecs = (id: string) => {
@@ -97,7 +106,7 @@ export async function fetchProviderRemoteModels(input: JsonObject): Promise<Json
 			if (!modelId || !chatModel(modelId)) return [];
 			const specs = modelSpecs(modelId);
 			const declared = declaredLimits(itemObj);
-			return [{ id: modelId, name: modelName(modelId), api: "openai-completions", input: specs.vision ? ["text", "image"] : ["text"], reasoning: specs.reasoning,
+			return [{ id: modelId, name: modelName(modelId), api: "openai-completions", input: declared.input ?? (specs.vision ? ["text", "image"] : ["text"]), reasoning: declared.reasoning ?? specs.reasoning,
 				contextWindow: declared.contextWindow ?? specs.contextWindow, maxTokens: declared.maxTokens ?? specs.maxTokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }];
 		});
 		if (id) {
