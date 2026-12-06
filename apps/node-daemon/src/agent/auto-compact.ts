@@ -2,7 +2,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 
 import { getAppSettings } from "../conversation-config.js";
 import { appendCompaction, readAgentHistory } from "../journal.js";
-import { loadAetherPiModelConfig, parseModelReference } from "./model-config.js";
+import { loadAetherPiModelConfig, parseModelReference, type AetherPiModelEntry } from "./model-config.js";
 import { compactPiHistory } from "./pi.js";
 
 /**
@@ -170,9 +170,36 @@ export async function autoCompactIfNeeded(
 		});
 		if (result.status !== "compacted") return history;
 		await appendCompaction(sessionId, result.summary, result.droppedUserTurns);
+		const compacted = await readAgentHistory(sessionId);
 		options.onEvent?.({ type: "compaction_finished", summaryChars: result.summaryChars, droppedUserTurns: result.droppedUserTurns, chars: plan.chars, auto: true });
 		console.warn(`[auto-compact] ${sessionId}: ${plan.chars} chars → ${result.summaryChars} char summary, dropped ${result.droppedUserTurns} turns`);
-		return await readAgentHistory(sessionId);
+
+		// Pi decides how many turns to drop, and its choice does not have to close the gap to the
+		// budget. This session hit that repeatedly: 1.2M chars, Pi dropped 19 turns each time leaving
+		// ~477k, the budget was ~167k — so every turn compacted again, each one an LLM call that froze
+		// the UI for ~30s. Close the remaining gap mechanically: trim older tool payloads until the
+		// result fits, keeping the recent tail intact. Summary (semantics) first, trim (arithmetic)
+		// second, and the loop is guaranteed to converge.
+		// `model` here may be the raw "provider/model" string; the plan needs the catalogue entry.
+		const fullModel: AetherPiModelEntry | undefined =
+			reference ? provider?.models.find((entry) => entry.id === reference.modelId) : undefined;
+		const afterPlan = autoCompactPlan(compacted, {
+			...options,
+			contextWindow: fullModel?.contextWindow,
+			maxHistoryBytes: fullModel?.maxHistoryBytes,
+			reserveTokens: fullModel?.maxTokens,
+			modelId: fullModel?.id,
+			providerId: provider?.providerId,
+			...(configuredThreshold !== undefined ? { thresholdChars: configuredThreshold } : {}),
+		});
+		if (!afterPlan.needed && !afterPlan.trimNeeded) return compacted;
+		const targetChars = Math.max(1_000, Math.round(Math.min(afterPlan.threshold * 0.75, afterPlan.byteLimit ? afterPlan.byteLimit / 4 : Infinity)));
+		const diet = trimLaneHistory(compacted, { maxChars: targetChars });
+		if (diet.elided > 0 && diet.after < diet.before) {
+			console.warn(`[auto-compact] ${sessionId}: summary still over budget (${afterPlan.chars} chars), trimmed to ${diet.after}`);
+			return diet.history;
+		}
+		return compacted;
 	} catch (error) {
 		// A failed compaction must not cost the user their turn: fall through with the old history.
 		const message = error instanceof Error ? error.message : String(error);

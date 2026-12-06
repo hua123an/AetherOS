@@ -178,3 +178,20 @@ describe("prompt diet for swarm lanes", () => {
 		expect(diet.history[1]).toEqual(history[1]);
 	});
 });
+
+describe("compaction convergence", () => {
+	it("closes the remaining gap mechanically when Pi drops too few turns", async () => {
+		// 实际故障：1.2M 字符的会话，Pi 每次只丢 19 个 turn，留 ~477k，预算 ~167k——
+		// 每轮对话都重新压缩一次，每次一次 LLM 调用 + 30 秒 UI 冻结。
+		// 压缩后仍超预算时，机械裁剪必须接手，保证一次收敛。
+		const longToolResult = () => ({ role: "toolResult", content: "x".repeat(6_000), timestamp: Date.now() });
+		const turn = (n) => [userTurn("做一件事 " + n), { role: "assistant", content: [], toolCalls: [{ function: { arguments: "{}" } }] }, longToolResult(n)];
+		const history = Array.from({ length: 30 }, (_, i) => turn(i)).flat();
+		const plan = autoCompactPlan(history, { thresholdChars: 50_000 });
+		expect(plan.needed).toBe(true);
+		// trimLaneHistory 是收敛工具：验证它能裁到目标以内
+		const diet = trimLaneHistory(history, { maxChars: Math.round(50_000 * 0.75) });
+		expect(diet.after).toBeLessThanOrEqual(Math.round(50_000 * 0.75));
+		expect(diet.before).toBeGreaterThan(diet.after);
+	});
+});
