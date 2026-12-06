@@ -55,6 +55,7 @@ export const {
 	listSuperagentNotifications: listNotifications,
 	listSuperagentTickets: listTickets,
 	listSuperagentEvaluations: listEvaluations,
+	promoteSuperagentEvaluation: promoteEvaluation,
 	submitSuperagentTicket,
 	recoverInterruptedSuperagentTickets,
 	recoverQueuedSuperagentTickets,
@@ -72,5 +73,6 @@ export {
 	listTickets as listSuperagentTickets,
 	listEvaluations as listSuperagentEvaluations,
 	reviewEvaluation as reviewSuperagentEvaluation,
+	promoteEvaluation as promoteSuperagentEvaluation,
 	acknowledgeNotification as acknowledgeSuperagentNotification,
 };

@@ -46,8 +46,10 @@ export function listSuperagentTickets(db: DatabaseSync, state?: string): Record<
 }
 
 export function listSuperagentEvaluations(db: DatabaseSync): Record<string, unknown>[] {
+	// Inferred candidates carry their payload in policy_json; the review UI needs the text and the
+	// recorded verification facts to render the card and to know why a candidate is still pending.
 	return db.prepare(`SELECT id, source, thread_id AS threadId, policy_revision AS policyRevision,
-		state, result FROM work_evaluations ORDER BY rowid DESC LIMIT 200`).all() as Record<string, unknown>[];
+		state, result, policy_json AS policyJson FROM work_evaluations ORDER BY rowid DESC LIMIT 200`).all() as Record<string, unknown>[];
 }
 
 export function acknowledgeSuperagentNotification(db: DatabaseSync, sequence: number, threadId: string): boolean {

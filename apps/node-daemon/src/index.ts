@@ -84,7 +84,7 @@ import { installProviderStreamTrace } from "./provider-stream-trace.js";
 import { getConfiguredWorkerProfiles, saveWorkerProfileIdentities } from "./worker-profile-config.js";
 import { createVideo, generateImage, getMediaCapabilities, getVideo } from "./media-ops.js";
 import { batchProbeProviderModels, fetchProviderRemoteModels, getProviderAuthStatus, pingModelProvider, probeModelCapabilities, providerLogin, providerLogout } from "./provider-ops.js";
-import { acknowledgeSuperagentNotification, closeSuperagentTicket, enqueueSuperagentFollowUp, ensureTicketMonitor, listSuperagentEvaluations, listSuperagentNotifications, listSuperagentTickets, manageSuperagentInput, recoverInterruptedSuperagentTickets, recoverQueuedSuperagentTickets, reviewSuperagentEvaluation, stopSuperagentTicket, submitSuperagentTicket } from "./work-ops.js";
+import { acknowledgeSuperagentNotification, closeSuperagentTicket, enqueueSuperagentFollowUp, ensureTicketMonitor, listSuperagentEvaluations, listSuperagentNotifications, listSuperagentTickets, manageSuperagentInput, recoverInterruptedSuperagentTickets, recoverQueuedSuperagentTickets, reviewSuperagentEvaluation, stopSuperagentTicket, submitSuperagentTicket, promoteSuperagentEvaluation } from "./work-ops.js";
 import { createFilesystemCapabilityTools, type JevApprovalRequest } from "./agent/capability-gateway.js";
 import { beginCoordinatorTurn, memberTools, parkCoordinatorIfSwarmExists, pruneOrphanSwarmArtifacts, routeSwarmCommand, setSwarmSessionEventEmitter, settleCoordinatorTurn, swarmAcknowledge, swarmActivity, swarmCoordinatorModel, swarmAdopt, swarmAdoptions, swarmAdd, swarmDiscard, swarmKill, swarmPark, swarmPost, swarmRead, swarmRelease, swarmSnapshot, swarmStatus, swarmWait, swarmWorktrees, withSwarmTools } from "./swarm-ops.js";
 import { beginLanPairing, getLanStatus, publishLanEvent, revokeLanDevices, setLanEnabled, startLanServer, stopLanServer } from "./lan.js";
@@ -1610,6 +1610,12 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					case "list_superagent_evaluations":
 						respond(socket, id, listSuperagentEvaluations());
 						break;
+					case "superagent_promote_evaluation": {
+						const evalId = typeof op.evalId === "string" ? op.evalId : "";
+						const outcome = promoteSuperagentEvaluation(evalId);
+						respond(socket, id, outcome);
+						break;
+					}
 					case "superagent_review_evaluation":
 						respond(socket, id, reviewSuperagentEvaluation(typeof op.evalId === "string" ? op.evalId : "", op.dismiss === true));
 						break;

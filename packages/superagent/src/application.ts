@@ -49,7 +49,32 @@ function listSuperagentTickets(state?: string): { tickets: Record<string, unknow
 }
 
 function listSuperagentEvaluations(): { evaluations: Record<string, unknown>[] } {
-	return { evaluations: repository.listEvaluations() };
+	return {
+		evaluations: repository.listEvaluations().map((entry) => {
+			const policy = json(entry.policyJson) as { title?: string; text?: string; verification?: Record<string, boolean> } | null;
+			return {
+				...entry,
+				// Flattened for the review card: the UI should not have to parse JSON to decide whether
+				// a candidate is verifiable, and the three recorded facts are the decision.
+				title: typeof policy?.title === "string" ? policy.title : null,
+				text: typeof policy?.text === "string" ? policy.text : null,
+				verification: policy?.verification ?? null,
+			};
+		}),
+	};
+}
+
+/** Promote an inferred candidate; the repository enforces the stored verification facts. */
+function promoteSuperagentEvaluation(evaluationId: string): { accepted: true; ticket: { id: string; title: string } } {
+	assertNodeWritesEnabled();
+	const result = repository.promoteCandidate(evaluationId, {
+		ticketId: `cand-${randomUUID()}`,
+		assignmentId: `asg-${randomUUID()}`,
+		title: `Promoted candidate ${evaluationId.slice(0, 8)}`,
+		profileId: "coding",
+		createdAt: new Date().toISOString(),
+	});
+	return { accepted: true, ticket: result.ticket };
 }
 
 /** Admit a local explicit request and execute it in an isolated Pi worktree. */
@@ -208,6 +233,7 @@ return {
 	submitSuperagentTicket, recoverInterruptedSuperagentTickets, recoverQueuedSuperagentTickets,
 	reviewSuperagentEvaluation, acknowledgeSuperagentNotification, manageSuperagentInput,
 	enqueueSuperagentFollowUp, closeSuperagentTicket, stopSuperagentTicket,
+	promoteSuperagentEvaluation,
 	ensureTicketMonitor,
 };
 }

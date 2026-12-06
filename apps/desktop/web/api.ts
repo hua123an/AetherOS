@@ -552,7 +552,8 @@ const res = isMacOS
 	listSuperagentNotifications: (after = 0) => call<{ notifications: Array<{ sequence: number; threadId: string; payload: string; acknowledged: boolean }> }>("list_superagent_notifications", { after }),
 	manageSuperagentInput: (ticketId: string, text: string, inputId: string) => call<{ accepted: boolean }>("superagent_manage_input", { ticketId, text, inputId }),
 	closeSuperagentTicket: (ticketId: string) => call<{ success: boolean }>("superagent_close_ticket", { ticketId }),
-	listSuperagentEvaluations: () => call<{ evaluations: Array<{ id: string; threadId: string; source: string; state: string; result?: string | null; policyRevision: number }> }>("list_superagent_evaluations"),
+	listSuperagentEvaluations: () => call<{ evaluations: Array<{ id: string; threadId: string; source: string; state: string; result?: string | null; policyRevision: number; policyJson?: string; title?: string | null; text?: string | null; verification?: Record<string, boolean> | null }> }>("list_superagent_evaluations"),
+	promoteSuperagentEvaluation: (evalId: string) => call<{ accepted: boolean; ticket: { id: string; title: string } }>("superagent_promote_evaluation", { evalId }),
 	reviewSuperagentEvaluation: (evalId: string, dismiss = false) => call<{ success: boolean }>("superagent_review_evaluation", { evalId, dismiss }),
 	superagentFollowUp: (conversationId: string, ticketId: string, text: string, inputId: string) =>
 		call<{ accepted: boolean; inputId: string; duplicate: boolean; input?: { state: string; result?: string | null } }>("superagent_follow_up", { conversationId, ticketId, text, inputId }),
