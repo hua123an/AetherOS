@@ -1348,9 +1348,10 @@ async function handleRequest(socket: Socket, line: string): Promise<void> {
 					case "swarm_kill": respond(socket, id, await swarmKill(String(op.sessionId ?? ""), String(op.member ?? ""))); break;
 					case "swarm_worktrees": respond(socket, id, await swarmWorktrees(String(op.sessionId ?? ""))); break;
 					case "create_workspace_worktree":
+						// `op.name` is the operation name, so the worktree label travels as `label`.
 						respond(socket, id, await createWorkspaceWorktree({
 							cwd: String(op.cwd ?? ""),
-							...(typeof op.name === "string" ? { name: op.name } : {}),
+							...(typeof op.label === "string" ? { name: op.label } : {}),
 							...(typeof op.sessionId === "string" ? { sessionId: op.sessionId } : {}),
 							...(typeof op.baseBranch === "string" ? { baseBranch: op.baseBranch } : {}),
 						}));
