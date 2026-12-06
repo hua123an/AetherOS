@@ -41,15 +41,28 @@ SKIP_PREFIXES = ("task-ses", "nope", "subagent")
 
 
 def sessions_dir():
-    base = os.environ.get("OPENPI_DIR") or os.path.join(os.path.expanduser("~"), ".openpi")
+    base = os.environ.get("OPENPI_DIR") or os.path.join(os.path.expanduser("~"), ".aether")
     return os.path.join(base, "sessions")
 
 
 def socket_path():
+    """Where the running daemon listens.
+
+    The desktop app owns its socket: it lives under Application Support, not next to the data
+    directory, and `~/.aether/aether.sock` is a leftover from the earlier Tauri build that nothing
+    listens on any more. Pointing here by default means `run_fixed` works without an env var.
+    """
     env = os.environ.get("OPENPI_SOCKET_PATH")
     if env:
         return env
-    return os.path.join(os.path.dirname(sessions_dir()), "openpi.sock")
+    default = os.path.join(
+        os.path.expanduser("~"), "Library", "Application Support",
+        "@aether", "desktop", "aether-node.sock",
+    )
+    if os.path.exists(default):
+        return default
+    # Fall back to the legacy location so old setups still behave as before.
+    return os.path.join(os.path.dirname(sessions_dir()), "aether.sock")
 
 
 def run_fixed(prompt, cwd, timeout):
