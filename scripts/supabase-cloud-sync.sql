@@ -1,4 +1,4 @@
--- OpenPI 云端账号数据同步 —— Supabase 建表 + RLS（第一期）
+-- AetherOS 云端账号数据同步 —— Supabase 建表 + RLS（第一期）
 -- 在目标 Supabase 项目的 SQL Editor 里整段执行一次即可（可重复执行）。
 --
 -- 设计要点：

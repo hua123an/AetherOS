@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "AetherOS desktop app: Electron shell with React frontend",
-  "homepage": "https://github.com/janehuaan/OpenPI",
+  "homepage": "https://github.com/hua123an/aetheros",
   "author": {
     "name": "Jane Huaan",
     "email": "huaan@users.noreply.github.com"

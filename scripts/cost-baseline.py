@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end cost baseline for OpenPI agent turns.
+"""End-to-end cost baseline for AetherOS agent turns.
 
 A green test suite only proves correctness; it says nothing about how many tokens
 or LLM round-trips a turn costs. That is how a system can pass every test while
@@ -316,7 +316,7 @@ def compare(rows, baseline_path, threshold):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="OpenPI end-to-end cost baseline")
+    ap = argparse.ArgumentParser(description="AetherOS end-to-end cost baseline")
     ap.add_argument("--limit", type=int, help="only the N most recent sessions")
     ap.add_argument("--since", help="only sessions modified on/after YYYY-MM-DD")
     ap.add_argument("--sid", help="only sessions whose id contains this string")
