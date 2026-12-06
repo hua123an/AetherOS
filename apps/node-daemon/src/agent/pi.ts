@@ -1437,14 +1437,17 @@ export type PiTurnOptions = PiSessionOptions & {
 /**
  * Where a turn's Pi session runs.
  *
- * Interactive turns run in the daemon process. The isolated worker costs a process round trip plus
- * a fresh `createPiSession` per turn, which measured **+4.3s of first-token latency** against a mock
- * provider that streamed in 6.2s: 4801ms to the first delta through the worker versus 521ms in
- * process, with the provider's own duration identical in both. A user waiting on a reply cannot pay
- * that; the isolation it buys (per-turn RSS/CPU budget, crash containment) still applies to the
- * autonomous paths — task runs, swarm workers and gateway actions keep the worker.
+ * Interactive turns used to run in the daemon process because the worker path paid a fresh
+ * `createPiSession` per turn: measured **+4.3s of first-token latency** (4801ms versus 521ms
+ * against a mock provider that streamed in 6.2s). That measurement predates the warm interactive
+ * pool in `pi-worker-host.ts`, which keeps the process and its Pi session alive between turns,
+ * checks a compatibility key plus the assistant-tail digest before reuse, and falls back to a
+ * pre-booted standby worker. Reuse removes the cost the old trade-off was paying for, so the
+ * default is now the isolated worker: a synchronous throw or an OOM inside a turn can no longer
+ * take down the daemon and every other conversation with it.
  *
- * `AETHER_PI_INTERACTIVE_WORKER=1` restores worker isolation for interactive turns.
+ * `AETHER_PI_INTERACTIVE_WORKER=0` restores in-process execution for interactive turns (escape
+ * hatch for a machine where spawning is restricted, or for bisecting a worker-only regression).
  */
 export function resolveTurnExecution(
 	executionSource: string,
@@ -1452,7 +1455,7 @@ export function resolveTurnExecution(
 ): "in-process" | "worker" {
 	const env = options.env ?? process.env;
 	if (options.workerChild || env.AETHER_PI_WORKER_CHILD === "1") return "in-process";
-	if (executionSource === "interactive_session") return env.AETHER_PI_INTERACTIVE_WORKER === "1" ? "worker" : "in-process";
+	if (executionSource === "interactive_session") return env.AETHER_PI_INTERACTIVE_WORKER === "0" ? "in-process" : "worker";
 	return "worker";
 }
 
