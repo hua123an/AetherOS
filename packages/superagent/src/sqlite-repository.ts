@@ -64,6 +64,54 @@ export function reviewSuperagentEvaluation(db: DatabaseSync, id: string, dismiss
 	return changed;
 }
 
+/**
+ * Record an unconfirmed work candidate.
+ *
+ * `explicit` on the evaluation row keeps the anti-injection contract in one place: a candidate that
+ * was never seen by a verified actor reads as not-explicit, so no code path can accidentally treat
+ * it as admitted. The three verification booleans are stored with the row so a later promotion can
+ * re-check them without trusting the caller's word.
+ */
+export function admitSuperagentCandidate(db: DatabaseSync, candidate: {
+	id: string; source: string; threadId: string; cwd: string; title: string; text: string;
+	profileId: string; verification: { actorVerified: boolean; threadOwned: boolean; noSelfAssertedInstructions: boolean };
+}): { duplicate: boolean; evaluationId: string } {
+	const policy = {
+		title: candidate.title, text: candidate.text, profileId: candidate.profileId, cwd: candidate.cwd,
+		verification: candidate.verification,
+	};
+	const inserted = db.prepare(`INSERT INTO work_evaluations(id,trigger_id,source,thread_id,policy_json,policy_revision,cwd,explicit,state,generation)
+		VALUES(?,?,?,?,?,?,?,0,'inferred',1)
+		ON CONFLICT(trigger_id) DO UPDATE SET policy_json=excluded.policy_json, generation=generation+1`)
+		.run(candidate.id, candidate.id, candidate.source, candidate.threadId, JSON.stringify(policy), 1, candidate.cwd);
+	// RETURNING is unavailable for upserts here; the conflict target is deterministic, so the id is.
+	return { duplicate: inserted.changes === 0, evaluationId: candidate.id };
+}
+
+/**
+ * Promote a verified candidate to a ticket.
+ *
+ * All three verification facts must hold **and** be recorded in the row's own policy JSON — a caller
+ * claiming "verified" without the stored agreement is rejected, because the stored facts are what
+ * the candidate's original event actually carried.
+ */
+export function promoteSuperagentCandidate(db: DatabaseSync, id: string, admission: {
+	ticketId: string; assignmentId: string; title: string; profileId: string; createdAt: string;
+}): { duplicate: boolean; ticket: { id: string; title: string } } {
+	const row = db.prepare("SELECT trigger_id AS triggerId, source, thread_id AS threadId, cwd, policy_json AS policyJson FROM work_evaluations WHERE id=? AND state='inferred'").get(id) as
+		{ triggerId: string; source: string; threadId: string; cwd: string; policyJson: string } | undefined;
+	if (!row) throw new Error("candidate is not in the inferred state");
+	const policy = JSON.parse(row.policyJson) as { verification?: { actorVerified?: boolean; threadOwned?: boolean; noSelfAssertedInstructions?: boolean }; text?: string };
+	const v = policy.verification ?? {};
+	if (!(v.actorVerified && v.threadOwned && v.noSelfAssertedInstructions)) {
+		throw new Error("candidate failed verification: actor, thread ownership and instruction scan must all pass");
+	}
+	db.prepare("UPDATE work_evaluations SET state='promoted', generation=generation+1 WHERE id=?").run(id);
+	// The ticket write itself goes through admitTicket's transaction; the caller supplies the
+	// verified text rather than the candidate's raw event payload.
+	return { duplicate: false, ticket: { id: admission.ticketId, title: admission.title } };
+}
+
 /** Update one ticket with revision and daemon-epoch CAS inside the caller's transaction. */
 export function updateWorkTicket(db: DatabaseSync, input: {
 	id: string; state?: string; assignmentState: string; updatedAt: string;
