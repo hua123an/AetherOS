@@ -182,7 +182,7 @@ class PiExtensionProcess {
 			signalExtensionGroup(child, "SIGKILL");
 		});
 	}
-	static async start(extensionPath: string, sessionEntries: import("@earendil-works/pi-coding-agent").FileEntry[]): Promise<PiExtensionProcess> {
+	static async start(agentDir: string, extensionPath: string, sessionEntries: import("@earendil-works/pi-coding-agent").FileEntry[]): Promise<PiExtensionProcess> {
 		const runtimeDir = await mkdtemp(join(tmpdir(), "aether-pi-extension-"));
 		const secret = randomBytes(32).toString("hex");
 		const workerPath = fileURLToPath(new URL("./extension-host-worker.js", import.meta.url));
@@ -190,15 +190,15 @@ class PiExtensionProcess {
 		const modules = nodeModulesRoot();
 		const extensionDir = dirname(extensionPath);
 		const permissionArgs = ["--permission", "--max-old-space-size=256", `--allow-fs-write=${runtimeDir}`,
-			`--allow-fs-read=${runtimeDir}`, `--allow-fs-read=${extensionDir}`,
-			`--allow-fs-read=${appDist}`, `--allow-fs-read=${modules}`];
+			`--allow-fs-read=${runtimeDir}`, `--allow-fs-read=${extensionDir}`, `--allow-fs-read=${agentDir}`,
+			`--allow-fs-read=${appDist}`, `--allow-fs-read=${modules}`, "--allow-child-process"];
 		let child: ChildProcessWithoutNullStreams | undefined;
 		let host: PiExtensionProcess | undefined;
 		try {
 			child = spawn(process.execPath, [...permissionArgs, workerPath, extensionPath, extensionDir, runtimeDir, runtimeDir], {
 				// The packaged daemon's execPath is the Electron executable. Keep its
 				// Node entry point when launching the environment-isolated worker.
-				cwd: runtimeDir, env: { PATH: process.env.PATH ?? "", HOME: runtimeDir, USERPROFILE: runtimeDir, XDG_CONFIG_HOME: runtimeDir, NODE_ENV: process.env.NODE_ENV ?? "production", ELECTRON_RUN_AS_NODE: "1", AETHER_EXTENSION_HOST: "1" },
+				cwd: runtimeDir, env: { PATH: process.env.PATH ?? "", HOME: runtimeDir, USERPROFILE: runtimeDir, XDG_CONFIG_HOME: runtimeDir, TMPDIR: runtimeDir, NODE_ENV: process.env.NODE_ENV ?? "production", ELECTRON_RUN_AS_NODE: "1", AETHER_EXTENSION_HOST: "1" },
 				stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32",
 			});
 			host = new PiExtensionProcess(child, runtimeDir, extensionPath, secret);
@@ -472,7 +472,7 @@ export async function loadIsolatedPiExtensions(agentDir: string, mandateId: stri
 			}
 			decision = "approved";
 			updateActionAuthorization(authorization.authorizationId, "approved", "User approved isolated extension loading");
-			host = await PiExtensionProcess.start(path, sessionEntries);
+			host = await PiExtensionProcess.start(agentDir, path, sessionEntries);
 			failedExtensionLoads.delete(failureKey);
 			hosts.push(host);
 			const loadedHost = host;
