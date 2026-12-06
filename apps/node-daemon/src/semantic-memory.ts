@@ -14,9 +14,19 @@ const MODEL = "Xenova/bge-small-zh-v1.5";
 export const EMBEDDING_MODEL_NAME = "bge-small-zh-v1.5";
 export const INDEX_VERSION = `${MODEL}:chunks-v1`;
 
+/**
+ * Cosine similarity below which an embedding match is not a match.
+ *
+ * This is a *cosine* value from `bge-small-zh-v1.5`, in [-1, 1]. It is unrelated to the character
+ * n-gram threshold in `memory-ops.ts` even though the two numbers once happened to coincide; tying
+ * them together would mean tuning one silently retunes the other. Keep them separate and name the
+ * unit.
+ */
+export const VECTOR_COSINE_MIN_SIMILARITY = 0.42;
+
 /** Single source of truth for retrieval thresholds & limits (audit fix: was scattered magic numbers). */
 export const MEMORY_RETRIEVAL_CONFIG = {
-	vectorMinSimilarity: 0.42,
+	vectorMinSimilarity: VECTOR_COSINE_MIN_SIMILARITY,
 	rrfK: 60,
 	rrfVectorWeight: 1.15,
 	vectorTopK: 16,

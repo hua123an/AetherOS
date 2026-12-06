@@ -112,7 +112,9 @@ export function MemorySurface({
 	onDelete(memoryType: string, key: string): void;
 }) {
 	const [activeDomain, setActiveDomain] = useState<"user" | "knowledge" | "experience">("user");
-	const [showMemoryManagement, setShowMemoryManagement] = useState(false);
+	// Governance is a first-class part of the memory surface, not a hidden diagnostic: it holds the
+	// only UI for memory visibility, cross-agent access and rollback, so it starts expanded.
+	const [showMemoryManagement, setShowMemoryManagement] = useState(true);
 	const [knowledgeTab, setKnowledgeTab] = useState<"handbook" | "index" | "entries">("handbook");
 	const [experienceTab, setExperienceTab] = useState<"skills" | "rollout" | "harness">("skills");
 	const [personalMemories, setPersonalMemories] = useState<PersonalMemoryRecord[]>([]);
@@ -376,13 +378,26 @@ export function MemorySurface({
 					>
 						<RefreshCw size={14} className={refreshing ? "spin" : undefined} />
 					</button>
-					<button type="button" className="button secondary" aria-expanded={showMemoryManagement} onClick={() => setShowMemoryManagement(value => !value)}>权限与版本</button>
+					<button
+						type="button"
+						className="button secondary"
+						aria-expanded={showMemoryManagement}
+						aria-controls="memory-governance"
+						title="记忆的可见范围、跨智能体授权与历史版本回滚"
+						onClick={() => setShowMemoryManagement(value => !value)}
+					>
+						{showMemoryManagement ? "收起治理" : "记忆治理"}
+					</button>
 					<button type="button" className="button secondary rail-toggle" onClick={onOpenSidebar}>
 						<Menu size={15} />
 					</button>
 				</div>
 			</header>
-			{showMemoryManagement && <MemoryGovernancePanel workspace={workspace ?? ""} />}
+			{showMemoryManagement && (
+				<div id="memory-governance">
+					<MemoryGovernancePanel workspace={workspace ?? ""} />
+				</div>
+			)}
 
 			{notice && (
 				<div

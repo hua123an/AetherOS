@@ -1,3 +1,12 @@
+
+/**
+ * How similar two session focuses must be to count as the same recurring task.
+ *
+ * `textSimilarity` is character-bigram overlap (Jaccard), not an embedding distance: 0.42 here means
+ * "shares about two fifths of its bigrams", which is a much looser bar than the same number would be
+ * as a cosine score. Do not unify the two constants — they are different units.
+ */
+const RECURRENCE_BIGRAM_SIMILARITY = 0.42;
 import { rankMemoryCandidates, type MemoryCandidate } from "./memory-ranking.js";
 import { recordMemoryRevision, canReadMemory, setMemoryAccess, listMemoryRevisions, normalizeMemoryAttribution, type MemoryAttribution } from "./memory-governance.js";
 import { queryMemoryGraph, textSimilarity, touchRecalledMemories } from "./mem-engine.js";
@@ -802,7 +811,7 @@ const summaryIndex = ["# AetherOS 记忆索引", "", `最近沉淀：${handbookS
 		for (let i = 0; i < summaries.length; i += 1) {
 			const item = summaries[i]!;
 			const recurringPeers = summaries.filter(
-				(peer, j) => j !== i && textSimilarity(item.focus, peer.focus) >= 0.42,
+				(peer, j) => j !== i && textSimilarity(item.focus, peer.focus) >= RECURRENCE_BIGRAM_SIMILARITY,
 			);
 			if (recurringPeers.length === 0) continue;
 			const combinedDecisions = [...new Set([...item.decisions, ...recurringPeers.flatMap((p) => p.decisions)])].slice(0, 8);

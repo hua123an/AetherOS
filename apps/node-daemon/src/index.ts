@@ -405,7 +405,7 @@ async function runTaskWorker(task: Record<string, unknown>, runId: string, contr
 				const stepRunId = createStepRun(runId, "__task__");
 				try {
 					const { maxMemoryMb, maxCpuSeconds, ...turnBudget } = taskTurnBudget(runId);
-					const result = await runPiTurn({ cwd, prompt, tools, codingMode: true, executionSource: "task_runtime", signal: controller.signal, uiSessionId: stepRunId, budget: turnBudget, maxMemoryMb, maxCpuSeconds, onMemorySample: reportMemorySample, onCpuSample: createCpuSampleReporter(), onUsage: (usage) => recordTaskRunUsage(runId, usage), ...(model ? { model } : {}), onEvent: (event) => { recordTaskTrace(runId, stepRunId, event); emitSessionEvent(runId, event); } });
+					const result = await runPiTurn({ cwd, prompt, tools, codingMode: true, executionSource: "task_runtime", signal: controller.signal, uiSessionId: stepRunId, stepRunId, budget: turnBudget, maxMemoryMb, maxCpuSeconds, onMemorySample: reportMemorySample, onCpuSample: createCpuSampleReporter(), onUsage: (usage) => recordTaskRunUsage(runId, usage), ...(model ? { model } : {}), onEvent: (event) => { recordTaskTrace(runId, stepRunId, event); emitSessionEvent(runId, event); } });
 					persistMemoryPeak();
 					summaries.push(result.text);
 					await appendFile(stdoutPath, `${result.text}\n`, { encoding: "utf8", mode: 0o600 });
@@ -432,7 +432,7 @@ async function runTaskWorker(task: Record<string, unknown>, runId: string, contr
 				await appendFile(stdoutPath, `\n>>> [Step ${index + 1}/${steps.length}: ${step.title} (${step.id})] <<<\nPrompt: ${step.prompt}\n\n`, { encoding: "utf8", mode: 0o600 });
 				try {
 					const { maxMemoryMb, maxCpuSeconds, ...turnBudget } = taskTurnBudget(runId);
-					const result = await runPiTurn({ cwd, prompt: step.prompt, tools, codingMode: true, executionSource: "task_runtime", history, signal: controller.signal, uiSessionId: stepRunId, budget: turnBudget, maxMemoryMb, maxCpuSeconds, onMemorySample: reportMemorySample, onCpuSample: createCpuSampleReporter(), onUsage: (usage) => recordTaskRunUsage(runId, usage), ...(model ? { model } : {}), onEvent: (event) => { recordTaskTrace(runId, stepRunId, event); emitSessionEvent(runId, event); } });
+					const result = await runPiTurn({ cwd, prompt: step.prompt, tools, codingMode: true, executionSource: "task_runtime", history, signal: controller.signal, uiSessionId: stepRunId, stepRunId, budget: turnBudget, maxMemoryMb, maxCpuSeconds, onMemorySample: reportMemorySample, onCpuSample: createCpuSampleReporter(), onUsage: (usage) => recordTaskRunUsage(runId, usage), ...(model ? { model } : {}), onEvent: (event) => { recordTaskTrace(runId, stepRunId, event); emitSessionEvent(runId, event); } });
 					persistMemoryPeak();
 					const output = result.text.trim();
 					summaries.push(`Step '${step.title}': ${output}`);

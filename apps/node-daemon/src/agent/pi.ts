@@ -245,7 +245,22 @@ export type PiSessionOptions = {
 	onCheckpointMessage?: (message: AgentMessage) => Promise<void>;
 	jevSessionId?: string;
 	onJevEvent?: (event: Record<string, unknown>) => void;
+	/**
+	 * Identity of the conversation this turn belongs to.
+	 *
+	 * It is the UI's routing key, Pi's in-memory session id, and the memory scope/owner. A task
+	 * step is not a conversation: it has a `stepRunId` that identifies a row in `task_step_runs` and
+	 * must never be handed out as if it were a chat session, because every consumer above would then
+	 * treat a task step as a user-visible conversation (and the memory ledger as its owner).
+	 */
 	uiSessionId?: string;
+	/**
+	 * Identifier of a task step run, when this turn executes as part of a scheduled task.
+	 *
+	 * Kept separate from `uiSessionId` so trace rows, step bookkeeping and event routing can use a
+	 * task id while the memory scope and authorization fall back to the owning conversation.
+	 */
+	stepRunId?: string;
 	onUiRequest?: (event: unknown) => void;
 	onProviderStatus?: (event: ProviderRetryStatusEvent) => void;
 	onMcpServerState?: (state: { scope: string; digest: string; connectionId: string; state: import("../mcp-config.js").McpServerState }) => void;
@@ -1389,7 +1404,22 @@ export type PiTurnOptions = PiSessionOptions & {
 	onSession?: (session: AgentSession) => void;
 	onSessionControl?: (control: PiSessionControl) => void;
 	onEvent?: (event: AgentSessionEvent) => void;
+	/**
+	 * Identity of the conversation this turn belongs to.
+	 *
+	 * It is the UI's routing key, Pi's in-memory session id, and the memory scope/owner. A task
+	 * step is not a conversation: it has a `stepRunId` that identifies a row in `task_step_runs` and
+	 * must never be handed out as if it were a chat session, because every consumer above would then
+	 * treat a task step as a user-visible conversation (and the memory ledger as its owner).
+	 */
 	uiSessionId?: string;
+	/**
+	 * Identifier of a task step run, when this turn executes as part of a scheduled task.
+	 *
+	 * Kept separate from `uiSessionId` so trace rows, step bookkeeping and event routing can use a
+	 * task id while the memory scope and authorization fall back to the owning conversation.
+	 */
+	stepRunId?: string;
 	onUiRequest?: (event: unknown) => void;
 	budget?: PiRunBudget;
 	onUsage?: (usage: ReturnType<ReturnType<typeof createRunGovernance>["usage"]>) => void;
@@ -1665,7 +1695,13 @@ function shouldReuseWarmInProcessSession(
 }
 
 export async function runPiTurnInProcess(options: PiTurnOptions) {
-	const { prompt, images, signal, onSession, onSessionControl, onEvent, onUsage, uiSessionId, authorizationSessionId, onUiRequest, onCheckpointMessage, budget, agentDepth = 0, workerChild = false, onMandateReady, workerProfileId, workerProfileName, ...sessionOptions } = options;
+	const { prompt, images, signal, onSession, onSessionControl, onEvent, onUsage, uiSessionId: declaredUiSessionId, stepRunId, authorizationSessionId, onUiRequest, onCheckpointMessage, budget, agentDepth = 0, workerChild = false, onMandateReady, workerProfileId, workerProfileName, ...sessionOptions } = options;
+	// A task step has no conversation of its own. Anything that needs a session identity (memory
+	// scope, warm-session key, approval owner) must use the conversation that owns the task; only
+	// trace/bookkeeping may use the step id. Falling back to the step id keeps older callers that
+	// still pass it as `uiSessionId` working, while new callers state the intent explicitly.
+	const uiSessionId = declaredUiSessionId ?? stepRunId;
+	const traceSessionId = stepRunId ?? declaredUiSessionId;
 	if (!Number.isInteger(agentDepth) || agentDepth < 0 || agentDepth > 2) {
 		throw new Error("Pi child-agent recursion limit exceeded (maximum depth is 2)");
 	}
