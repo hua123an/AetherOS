@@ -112,6 +112,18 @@ export async function getAppSettings(): Promise<JsonObject> {
 	return { piPermissionMode: "bypass", ...await readFileObject("settings.json"), ...await readFileObject("app_settings.json") };
 }
 
+/**
+ * Whether a chat turn may run in its own process (Settings → Agent → 交互执行位置).
+ *
+ * Defaults to true: the warm pool removed the per-turn session setup that made in-process the
+ * faster choice. Stored as `interactiveWorker` so the switch survives restarts and applies to the
+ * next turn without restarting the daemon; `AETHER_PI_INTERACTIVE_WORKER` still pins a machine.
+ */
+export async function interactiveWorkerEnabled(): Promise<boolean> {
+	const settings = await getAppSettings();
+	return settings.interactiveWorker !== false;
+}
+
 const appSettingsSyncedToCore = [
 	"defaultModel", "defaultProvider", "reviewer", "defaultThinkingLevel", "defaultMode",
 	"autoCompact", "autoMemory", "reserveTokens", "desktopNotifications", "notificationThresholdSec",

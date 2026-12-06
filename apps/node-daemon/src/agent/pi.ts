@@ -45,7 +45,7 @@ import { loadMcpTools, resolveMcpTurnWaitMs } from "./mcp-tools.js";
 import { wrapJevTools } from "../jev-runtime.js";
 import { assertActionAuthorizationExecutable, authorizeAction, beginExecutionMandate, closeExecutionMandate, digestActionArguments, registerMandateRevocationHandler, updateActionAuthorization, type MandateOutcome } from "../authorization-ops.js";
 import { buildRuntimeContextAsync } from "../context-builder.js";
-import { getAppSettings, getUserProfile } from "../conversation-config.js";
+import { getAppSettings, getUserProfile, interactiveWorkerEnabled } from "../conversation-config.js";
 import { buildPersonaSection, createPersonaContextExtension } from "./persona-context.js";
 import { tryAutomaticToolApproval } from "../approval-policy.js";
 import { recallContextMemory, type ContextMemoryRecord } from "../memory-ops.js";
@@ -1446,16 +1446,21 @@ export type PiTurnOptions = PiSessionOptions & {
  * default is now the isolated worker: a synchronous throw or an OOM inside a turn can no longer
  * take down the daemon and every other conversation with it.
  *
- * `AETHER_PI_INTERACTIVE_WORKER=0` restores in-process execution for interactive turns (escape
- * hatch for a machine where spawning is restricted, or for bisecting a worker-only regression).
+ * `AETHER_PI_INTERACTIVE_WORKER` still pins a machine at launch (0 = in-process, 1 = worker), and
+ * the `interactiveWorker` app setting is the switch a user flips in Settings → Agent.
  */
 export function resolveTurnExecution(
 	executionSource: string,
-	options: { workerChild?: boolean; env?: Pick<NodeJS.ProcessEnv, "AETHER_PI_WORKER_CHILD" | "AETHER_PI_INTERACTIVE_WORKER"> } = {},
+	options: { workerChild?: boolean; interactiveWorker?: boolean; env?: Pick<NodeJS.ProcessEnv, "AETHER_PI_WORKER_CHILD" | "AETHER_PI_INTERACTIVE_WORKER"> } = {},
 ): "in-process" | "worker" {
 	const env = options.env ?? process.env;
 	if (options.workerChild || env.AETHER_PI_WORKER_CHILD === "1") return "in-process";
-	if (executionSource === "interactive_session") return env.AETHER_PI_INTERACTIVE_WORKER === "0" ? "in-process" : "worker";
+	if (executionSource === "interactive_session") {
+		// An explicit environment value wins: it is how a machine is pinned before settings load.
+		if (env.AETHER_PI_INTERACTIVE_WORKER === "0") return "in-process";
+		if (env.AETHER_PI_INTERACTIVE_WORKER === "1") return "worker";
+		return options.interactiveWorker === false ? "in-process" : "worker";
+	}
 	return "worker";
 }
 
@@ -1483,7 +1488,12 @@ export async function runPiTurn(options: PiTurnOptions) {
 	const endForeground = executionSource === "interactive_session" ? beginForegroundTurn() : () => undefined;
 	let settled = false;
 	try {
-		const result = resolveTurnExecution(executionSource, { workerChild: observed.workerChild }) === "in-process"
+		const execution = resolveTurnExecution(executionSource, {
+			workerChild: observed.workerChild,
+			// Only interactive turns consult the switch; every other source always takes the worker.
+			...(executionSource === "interactive_session" ? { interactiveWorker: await interactiveWorkerEnabled() } : {}),
+		});
+		const result = execution === "in-process"
 			? await runPiTurnInProcess(observed)
 			: await runPiTurnInWorker(observed);
 		settled = true;
